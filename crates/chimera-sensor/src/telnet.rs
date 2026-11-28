@@ -234,6 +234,12 @@ impl TelnetDecoy {
         sensor.decoy = "telnet".into();
         sensor.profile = config.profile.clone();
         let limiter = ConnectionLimiter::new(config.max_sessions, config.max_sessions_per_source);
+        // The raw input contains every password typed. When passwords are not to be stored in the clear, keep no raw
+        // bytes at all (the hash and byte counts are still recorded).
+        let raw_input_max_bytes = match password_mode {
+            PasswordMode::Plain => raw_input_max_bytes,
+            PasswordMode::Sha256 | PasswordMode::Omit => 0,
+        };
         Self {
             config,
             sensor,

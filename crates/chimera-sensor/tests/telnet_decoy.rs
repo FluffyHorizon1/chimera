@@ -233,20 +233,38 @@ async fn handles_pipelined_credentials_and_negotiation() {
 }
 
 #[tokio::test]
-async fn sha256_mode_keeps_no_plaintext_password() {
-    let h = start(fast_config(), PasswordMode::Sha256).await;
-    let mut s = TcpStream::connect(h.addr).await.unwrap();
-    s.write_all(b"root\r\nS3cret-Pass\r\n").await.unwrap();
-    let mut seen = Vec::new();
-    read_until(&mut s, &mut seen, b"Login incorrect").await;
-    drop(s);
-    let mut h = h;
-    let _start = h.next().await;
-    let attempt = h.next().await;
-    let json = serde_json::to_string(&attempt).unwrap();
-    assert!(json.contains("\"mode\":\"sha256\""));
-    assert!(!json.contains("S3cret-Pass"));
-    h.stop().await;
+async fn non_plain_modes_store_no_plaintext_password_anywhere() {
+    for (mode, tag) in [
+        (PasswordMode::Sha256, "\"mode\":\"sha256\""),
+        (PasswordMode::Omit, "\"mode\":\"omit\""),
+    ] {
+        let mut h = start(fast_config(), mode).await;
+        let mut s = TcpStream::connect(h.addr).await.unwrap();
+        s.write_all(b"root\r\nS3cret-Pass\r\n").await.unwrap();
+        let mut seen = Vec::new();
+        read_until(&mut s, &mut seen, b"Login incorrect").await;
+        drop(s);
+        // Collect the whole session, including session.end with its raw-input capture.
+        let mut events = Vec::new();
+        loop {
+            let e = h.next().await;
+            let done = e.kind() == "session.end";
+            events.push(e);
+            if done {
+                break;
+            }
+        }
+        let json: String = events
+            .iter()
+            .map(|e| serde_json::to_string(e).unwrap())
+            .collect();
+        assert!(json.contains(tag));
+        assert!(!json.contains("S3cret-Pass"), "{mode:?}: plaintext leaked");
+        let end = session_end(&events);
+        assert_eq!(end.raw_input.captured_bytes, 0, "{mode:?}: raw bytes kept");
+        assert_eq!(end.raw_input.total_bytes, 19);
+        h.stop().await;
+    }
 }
 
 #[tokio::test]

@@ -77,7 +77,7 @@ and `seq` 0, and no other events.
 | `duration_ms` | integer | Session length |
 | `bytes_in`, `bytes_out` | integer | Bytes received and sent |
 | `auth_attempts` | integer | Attempts recorded in the session |
-| `raw_input.b64` | string | Base64 of the first `captured_bytes` bytes received, Telnet framing included |
+| `raw_input.b64` | string | Base64 of the first `captured_bytes` bytes received, Telnet framing included. Empty (`captured_bytes` 0) when the password mode is not `plain`, because raw input contains the passwords. |
 | `raw_input.captured_bytes` | integer | Bytes captured |
 | `raw_input.total_bytes` | integer | Bytes received in total |
 | `raw_input.sha256` | hex string | SHA-256 over all `total_bytes` bytes, for grouping identical payloads |
