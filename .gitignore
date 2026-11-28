@@ -1,0 +1,17 @@
+# Cargo build output
+/target/
+**/*.rs.bk
+
+# Event spools and local configuration: captured data contains personal data
+# (attacker IP addresses) and must never be committed.
+spool/
+*.jsonl
+chimera.toml
+!chimera.example.toml
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db

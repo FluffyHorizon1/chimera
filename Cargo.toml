@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+members = ["crates/chimera-event"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license-file = "LICENSE"
+publish = false
+repository = "https://github.com/FluffyHorizon1/chimera"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unwrap_used = "warn"

@@ -1,0 +1,14 @@
+chimera
+Copyright (c) 2026 Secured Cyber Solutions Ltd. All rights reserved.
+
+This repository is proprietary software of Secured Cyber Solutions Ltd, licensed under the
+Secured Cyber Solutions Proprietary Software Licence v1.0 (see LICENSE).
+SPDX-License-Identifier: LicenseRef-SCS-Proprietary-1.0
+
+Third-party components
+----------------------
+No third-party source code is included in this repository.
+
+The Rust crates this project depends on are fetched from crates.io at build time and are
+listed, with exact versions, in Cargo.lock. Each is licensed under its own terms (for the
+crates currently used, MIT and/or Apache-2.0).
