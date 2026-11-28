@@ -1,0 +1,16 @@
+//! Chimera sensor: decoy services that record attacker interactions as [`chimera_event::Event`]s.
+//!
+//! Safety rules (see `docs/DESIGN.md` §2) that every module here follows:
+//!
+//! - attacker input is parsed as bytes by bounded state machines and is never executed, evaluated, used as a path or
+//!   forwarded;
+//! - decoys only accept connections; nothing in this crate opens an outbound connection;
+//! - every per-connection resource is bounded, and the event queue drops rather than blocks;
+//! - captured data is stored only as inert JSON, base64 and hashes.
+
+pub mod capture;
+pub mod config;
+pub mod limits;
+pub mod sink;
+pub mod spool;
+pub mod telnet;

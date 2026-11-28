@@ -1,0 +1,270 @@
+//! Sensor configuration (TOML). Every limit has a safe default; see `chimera.example.toml`.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use chimera_event::{Environment, PasswordMode};
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub sensor: SensorConfig,
+    #[serde(default)]
+    pub spool: SpoolConfig,
+    #[serde(default)]
+    pub capture: CaptureConfig,
+    /// The Telnet decoy runs when this table is present.
+    pub telnet: Option<TelnetConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SensorConfig {
+    pub sensor_id: String,
+    pub deployment_id: String,
+    /// `lab` (default) or `production`. Only `production` data is eligible for training.
+    #[serde(default)]
+    pub environment: Environment,
+    /// Capacity of the queue between decoys and the spool writer.
+    #[serde(default = "default_queue_capacity")]
+    pub queue_capacity: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SpoolConfig {
+    /// Directory for `events-YYYY-MM-DD.jsonl` files.
+    pub dir: PathBuf,
+    /// Daily files older than this many days (by UTC file date) are deleted. 0 keeps only today's file.
+    pub retention_days: u32,
+    /// Size cap for one day's file; events beyond it are dropped and counted.
+    pub max_daily_bytes: u64,
+}
+
+impl Default for SpoolConfig {
+    fn default() -> Self {
+        Self {
+            dir: PathBuf::from("spool"),
+            retention_days: 30,
+            max_daily_bytes: 256 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct CaptureConfig {
+    /// `plain`, `sha256` or `omit`.
+    pub password: PasswordMode,
+    /// Raw input bytes kept per session in `session.end` (all bytes are hashed).
+    pub raw_input_max_bytes: usize,
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        Self {
+            password: PasswordMode::Plain,
+            raw_input_max_bytes: 4096,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct TelnetConfig {
+    /// Listen address. Defaults to loopback; exposing the decoy is an explicit choice.
+    pub listen: SocketAddr,
+    /// Persona name recorded in events.
+    pub profile: String,
+    /// Shown in the `<hostname> login:` prompt.
+    pub hostname: String,
+    /// Optional text sent before the first prompt. `\n` is sent as CR LF.
+    pub banner: String,
+    pub max_attempts: u32,
+    pub idle_timeout_secs: u64,
+    pub session_timeout_secs: u64,
+    pub max_sessions: usize,
+    pub max_sessions_per_source: usize,
+    pub max_line_bytes: usize,
+    pub max_session_bytes: u64,
+    /// Delay before `Login incorrect`, as real systems do.
+    pub failure_delay_ms: u64,
+}
+
+impl Default for TelnetConfig {
+    fn default() -> Self {
+        Self {
+            listen: SocketAddr::from(([127, 0, 0, 1], 2323)),
+            profile: "generic-router".into(),
+            hostname: "router".into(),
+            banner: String::new(),
+            max_attempts: 3,
+            idle_timeout_secs: 30,
+            session_timeout_secs: 120,
+            max_sessions: 256,
+            max_sessions_per_source: 4,
+            max_line_bytes: 256,
+            max_session_bytes: 16 * 1024,
+            failure_delay_ms: 1000,
+        }
+    }
+}
+
+impl TelnetConfig {
+    pub fn idle_timeout(&self) -> Duration {
+        Duration::from_secs(self.idle_timeout_secs)
+    }
+
+    pub fn session_timeout(&self) -> Duration {
+        Duration::from_secs(self.session_timeout_secs)
+    }
+
+    pub fn failure_delay(&self) -> Duration {
+        Duration::from_millis(self.failure_delay_ms)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=10).contains(&self.max_attempts),
+            "telnet.max_attempts must be 1..=10"
+        );
+        ensure!(
+            (1..=4096).contains(&self.max_line_bytes),
+            "telnet.max_line_bytes must be 1..=4096"
+        );
+        ensure!(
+            (1..=1024 * 1024).contains(&self.max_session_bytes),
+            "telnet.max_session_bytes must be 1..=1048576"
+        );
+        ensure!(
+            (1..=65_536).contains(&self.max_sessions),
+            "telnet.max_sessions must be 1..=65536"
+        );
+        ensure!(
+            self.max_sessions_per_source >= 1,
+            "telnet.max_sessions_per_source must be at least 1"
+        );
+        ensure!(
+            (1..=3600).contains(&self.idle_timeout_secs),
+            "telnet.idle_timeout_secs must be 1..=3600"
+        );
+        ensure!(
+            (1..=3600).contains(&self.session_timeout_secs),
+            "telnet.session_timeout_secs must be 1..=3600"
+        );
+        ensure!(
+            self.failure_delay_ms <= 10_000,
+            "telnet.failure_delay_ms must be at most 10000"
+        );
+        ensure!(
+            !self.hostname.is_empty()
+                && self.hostname.len() <= 64
+                && self
+                    .hostname
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'),
+            "telnet.hostname must be 1-64 characters of [A-Za-z0-9.-]"
+        );
+        ensure!(
+            self.banner.len() <= 2048,
+            "telnet.banner must be at most 2048 bytes"
+        );
+        ensure!(
+            !self
+                .banner
+                .chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\t'),
+            "telnet.banner must not contain control characters other than newline and tab"
+        );
+        Ok(())
+    }
+}
+
+fn default_queue_capacity() -> usize {
+    4096
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading config {}", path.display()))?;
+        Self::parse(&text).with_context(|| format!("in config {}", path.display()))
+    }
+
+    pub fn parse(text: &str) -> Result<Self> {
+        let config: Self = toml::from_str(text)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for (name, value) in [
+            ("sensor.sensor_id", &self.sensor.sensor_id),
+            ("sensor.deployment_id", &self.sensor.deployment_id),
+        ] {
+            ensure!(
+                !value.is_empty()
+                    && value.len() <= 128
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b)),
+                "{name} must be 1-128 characters of [A-Za-z0-9-_.:]"
+            );
+        }
+        ensure!(
+            (1..=1_000_000).contains(&self.sensor.queue_capacity),
+            "sensor.queue_capacity must be 1..=1000000"
+        );
+        ensure!(
+            self.capture.raw_input_max_bytes <= 64 * 1024,
+            "capture.raw_input_max_bytes must be at most 65536"
+        );
+        ensure!(
+            self.spool.max_daily_bytes >= 4096,
+            "spool.max_daily_bytes must be at least 4096"
+        );
+        match &self.telnet {
+            Some(t) => t.validate()?,
+            None => bail!("no decoy configured: add a [telnet] table"),
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimal_config_uses_safe_defaults() {
+        let c = Config::parse(
+            "[sensor]\nsensor_id = \"lab-01\"\ndeployment_id = \"scs-lab\"\n[telnet]\n",
+        )
+        .unwrap();
+        assert_eq!(c.sensor.environment, Environment::Lab);
+        let t = c.telnet.unwrap();
+        assert!(t.listen.ip().is_loopback());
+        assert_eq!(t.max_attempts, 3);
+        assert_eq!(c.spool.retention_days, 30);
+        assert_eq!(c.capture.password, PasswordMode::Plain);
+    }
+
+    #[test]
+    fn example_config_is_valid() {
+        let text = include_str!("../../../chimera.example.toml");
+        Config::parse(text).unwrap();
+    }
+
+    #[test]
+    fn rejects_unknown_fields_and_bad_limits() {
+        let base = "[sensor]\nsensor_id = \"a\"\ndeployment_id = \"b\"\n";
+        assert!(Config::parse(&format!("{base}[telnet]\nmax_atempts = 3\n")).is_err());
+        assert!(Config::parse(&format!("{base}[telnet]\nmax_attempts = 0\n")).is_err());
+        assert!(Config::parse(&format!("{base}[telnet]\nhostname = \"a b\"\n")).is_err());
+        assert!(Config::parse(&format!("{base}[telnet]\nbanner = \"\\u001b[2J\"\n")).is_err());
+        assert!(Config::parse(base).is_err(), "no decoy configured");
+    }
+}
