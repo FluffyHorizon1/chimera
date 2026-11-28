@@ -200,6 +200,9 @@ pub enum EventBody {
     /// A session ended. Carries the session summary.
     #[serde(rename = "session.end")]
     SessionEnd(SessionEnd),
+    /// One HTTP request received by an HTTP decoy, and the status it was answered with.
+    #[serde(rename = "http.request")]
+    HttpRequest(HttpRequest),
 }
 
 impl EventBody {
@@ -209,6 +212,7 @@ impl EventBody {
             Self::SessionRejected(_) => "session.rejected",
             Self::AuthAttempt(_) => "auth.attempt",
             Self::SessionEnd(_) => "session.end",
+            Self::HttpRequest(_) => "http.request",
         }
     }
 }
@@ -240,6 +244,10 @@ pub enum RejectReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRejected {
     pub reason: RejectReason,
+    /// Rejections of the same source that were not reported individually since its previous `session.rejected`
+    /// event (the sensor reports at most one per source per minute).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub suppressed: u64,
 }
 
 /// Attacker-supplied text, stored as data.
@@ -311,6 +319,10 @@ pub enum EndReason {
     ByteLimit,
     SensorShutdown,
     IoError,
+    /// The peer sent something the decoy could not parse as its protocol (HTTP).
+    ProtocolError,
+    /// The per-connection request limit was reached (HTTP keep-alive).
+    MaxRequests,
 }
 
 /// A bounded prefix of the raw bytes the peer sent, protocol framing included.
@@ -372,10 +384,71 @@ pub struct SessionEnd {
     /// Present for Telnet sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telnet: Option<TelnetFingerprint>,
+    /// Present for HTTP sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<HttpSummary>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpSummary {
+    /// Complete requests answered in the session.
+    pub requests: u32,
+}
+
+/// One request header, as received (name case preserved).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpHeader {
+    pub name: CapturedText,
+    pub value: CapturedText,
+    /// Set when the value was withheld because it carries credentials (the `Authorization` header when passwords
+    /// are not stored in the clear). `value.text` is then empty.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub redacted: bool,
+}
+
+/// A bounded prefix of a request body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpBody {
+    /// The `Content-Length` the client declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_length: Option<u64>,
+    /// Base64 (standard alphabet, padded) of the bytes captured.
+    pub b64: String,
+    pub captured_bytes: u64,
+    /// Lowercase hex SHA-256 of the captured bytes.
+    pub sha256: String,
+    /// The body was longer than the decoy captures.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    /// The body was withheld because it carried a password that is not stored in the clear. `b64` is then empty.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub redacted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpRequest {
+    /// 1-based request number within the session.
+    pub request: u32,
+    pub method: CapturedText,
+    /// Request target as sent (path and query), not decoded.
+    pub target: CapturedText,
+    pub version: CapturedText,
+    pub headers: Vec<HttpHeader>,
+    /// Set when the client sent more headers than the decoy records.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub headers_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<HttpBody>,
+    /// HTTP status the decoy answered with.
+    pub status: u16,
 }
 
 fn is_false(b: &bool) -> bool {
     !*b
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[cfg(test)]
@@ -505,6 +578,7 @@ mod tests {
                     }],
                     options_truncated: false,
                 }),
+                http: None,
             }),
         );
         let line = serde_json::to_string(&event).unwrap();

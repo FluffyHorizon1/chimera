@@ -61,7 +61,7 @@ impl Drop for SessionGuard {
 }
 
 // The map holds plain counters, so a panic elsewhere cannot leave it logically inconsistent; recover from poisoning.
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
