@@ -18,6 +18,128 @@ pub struct Config {
     pub capture: CaptureConfig,
     /// The Telnet decoy runs when this table is present.
     pub telnet: Option<TelnetConfig>,
+    /// The HTTP admin-panel decoy runs when this table is present.
+    pub http: Option<HttpConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct HttpConfig {
+    /// Listen address. Defaults to loopback; exposing the decoy is an explicit choice.
+    pub listen: SocketAddr,
+    /// Persona name recorded in events.
+    pub profile: String,
+    /// Value of the `Server` response header.
+    pub server_header: String,
+    /// Title of the login page and the Basic-auth realm.
+    pub title: String,
+    /// Requests answered on one keep-alive connection before it is closed.
+    pub max_requests: u32,
+    pub idle_timeout_secs: u64,
+    pub session_timeout_secs: u64,
+    pub max_sessions: usize,
+    pub max_sessions_per_source: usize,
+    /// Request line plus headers.
+    pub max_head_bytes: usize,
+    pub max_headers: usize,
+    /// Body bytes read and captured per request; a longer body is cut and the connection closed.
+    pub max_body_bytes: usize,
+    pub max_session_bytes: u64,
+    /// Delay before answering a login attempt.
+    pub failure_delay_ms: u64,
+}
+
+impl Default for HttpConfig {
+    fn default() -> Self {
+        Self {
+            listen: SocketAddr::from(([127, 0, 0, 1], 8080)),
+            profile: "generic-router-admin".into(),
+            server_header: "httpd".into(),
+            title: "Router Login".into(),
+            max_requests: 8,
+            idle_timeout_secs: 15,
+            session_timeout_secs: 60,
+            max_sessions: 256,
+            max_sessions_per_source: 8,
+            max_head_bytes: 8 * 1024,
+            max_headers: 64,
+            max_body_bytes: 8 * 1024,
+            max_session_bytes: 64 * 1024,
+            failure_delay_ms: 500,
+        }
+    }
+}
+
+impl HttpConfig {
+    pub fn idle_timeout(&self) -> Duration {
+        Duration::from_secs(self.idle_timeout_secs)
+    }
+
+    pub fn session_timeout(&self) -> Duration {
+        Duration::from_secs(self.session_timeout_secs)
+    }
+
+    pub fn failure_delay(&self) -> Duration {
+        Duration::from_millis(self.failure_delay_ms)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=100).contains(&self.max_requests),
+            "http.max_requests must be 1..=100"
+        );
+        ensure!(
+            (256..=65_536).contains(&self.max_head_bytes),
+            "http.max_head_bytes must be 256..=65536"
+        );
+        ensure!(
+            (1..=256).contains(&self.max_headers),
+            "http.max_headers must be 1..=256"
+        );
+        ensure!(
+            self.max_body_bytes <= 1024 * 1024,
+            "http.max_body_bytes must be at most 1048576"
+        );
+        ensure!(
+            (1..=4 * 1024 * 1024).contains(&self.max_session_bytes),
+            "http.max_session_bytes must be 1..=4194304"
+        );
+        ensure!(
+            (1..=65_536).contains(&self.max_sessions),
+            "http.max_sessions must be 1..=65536"
+        );
+        ensure!(
+            self.max_sessions_per_source >= 1,
+            "http.max_sessions_per_source must be at least 1"
+        );
+        ensure!(
+            (1..=3600).contains(&self.idle_timeout_secs),
+            "http.idle_timeout_secs must be 1..=3600"
+        );
+        ensure!(
+            (1..=3600).contains(&self.session_timeout_secs),
+            "http.session_timeout_secs must be 1..=3600"
+        );
+        ensure!(
+            self.failure_delay_ms <= 10_000,
+            "http.failure_delay_ms must be at most 10000"
+        );
+        // Both values are written into responses (a header and HTML), so restrict them to inert printable text.
+        for (name, value) in [
+            ("http.server_header", &self.server_header),
+            ("http.title", &self.title),
+        ] {
+            ensure!(
+                !value.is_empty()
+                    && value.len() <= 64
+                    && value
+                        .bytes()
+                        .all(|b| (b' '..=b'~').contains(&b) && !b"<>&\"'\\".contains(&b)),
+                "{name} must be 1-64 printable ASCII characters without <>&\"'\\"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -226,9 +348,20 @@ impl Config {
             self.spool.max_daily_bytes >= 4096,
             "spool.max_daily_bytes must be at least 4096"
         );
-        match &self.telnet {
-            Some(t) => t.validate()?,
-            None => bail!("no decoy configured: add a [telnet] table"),
+        if let Some(t) = &self.telnet {
+            t.validate()?;
+        }
+        if let Some(h) = &self.http {
+            h.validate()?;
+        }
+        if let (Some(t), Some(h)) = (&self.telnet, &self.http) {
+            ensure!(
+                t.listen != h.listen,
+                "telnet.listen and http.listen must differ"
+            );
+        }
+        if self.telnet.is_none() && self.http.is_none() {
+            bail!("no decoy configured: add a [telnet] and/or [http] table");
         }
         Ok(())
     }
@@ -266,5 +399,23 @@ mod tests {
         assert!(Config::parse(&format!("{base}[telnet]\nhostname = \"a b\"\n")).is_err());
         assert!(Config::parse(&format!("{base}[telnet]\nbanner = \"\\u001b[2J\"\n")).is_err());
         assert!(Config::parse(base).is_err(), "no decoy configured");
+        assert!(Config::parse(&format!("{base}[http]\ntitle = \"<script>\"\n")).is_err());
+        assert!(
+            Config::parse(&format!("{base}[http]\nserver_header = \"a\\r\\nX: y\"\n")).is_err()
+        );
+        assert!(
+            Config::parse(&format!(
+                "{base}[telnet]\nlisten = \"127.0.0.1:9000\"\n[http]\nlisten = \"127.0.0.1:9000\"\n"
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn http_only_config_is_accepted_with_loopback_default() {
+        let c =
+            Config::parse("[sensor]\nsensor_id = \"a\"\ndeployment_id = \"b\"\n[http]\n").unwrap();
+        assert!(c.telnet.is_none());
+        assert!(c.http.unwrap().listen.ip().is_loopback());
     }
 }

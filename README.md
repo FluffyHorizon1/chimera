@@ -15,9 +15,14 @@ make no outbound connections and bound every resource. See [`docs/DESIGN.md`](do
 
 ## Status
 
-Phase 0 (foundation). One decoy exists: a low-interaction **Telnet** decoy. It records login attempts, client
-option negotiation and bounded raw input, and always refuses the login. Events are written to a local JSON Lines
-spool, with a daily size cap and automatic retention pruning.
+Phase 1 in progress. Two low-interaction decoys exist. Both always refuse the login and bound every resource.
+
+- **Telnet:** records login attempts, client option negotiation and bounded raw input.
+- **HTTP admin panel:** serves a static login page and a Basic-auth challenge. It records every request (line,
+  headers, bounded body) and every credential submitted through a form, a query string or `Authorization: Basic`.
+
+Events are written to a local JSON Lines spool, with a daily size cap and automatic retention pruning. Rejected
+connections are reported at most once per source per minute.
 
 - Architecture and phase plan: [`docs/DESIGN.md`](docs/DESIGN.md)
 - Event format: [`docs/EVENT_SCHEMA.md`](docs/EVENT_SCHEMA.md)
@@ -39,7 +44,8 @@ cargo run -p chimera-sensor -- check-config --config chimera.toml
 cargo run -p chimera-sensor -- run --config chimera.toml
 ```
 
-The decoy listens on `127.0.0.1:2323` by default, and events are written under `spool/`. To expose the decoy,
+Each decoy runs when its table (`[telnet]`, `[http]`) is present in the configuration. Both listen on loopback by
+default (`127.0.0.1:2323` and `127.0.0.1:8080`), and events are written under `spool/`. To expose a decoy,
 follow the deployment guidance in [`docs/DESIGN.md`](docs/DESIGN.md) §7:
 
 - run it as an unprivileged user on an isolated host;

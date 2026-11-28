@@ -4,24 +4,21 @@
 //! `Login incorrect`. It never grants a session, never echoes attacker input back, never executes anything and opens
 //! no outbound connections. Every session is bounded in time, bytes, line length and attempts.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use chimera_event::{
     AuthAttempt, EndReason, Endpoint, Event, EventBody, PasswordMode, SensorInfo, SessionEnd,
-    SessionRejected, SessionStart, TelnetCommand, TelnetFingerprint, TelnetOption, Transport,
+    SessionStart, TelnetCommand, TelnetFingerprint, TelnetOption, Transport,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
-use tokio::task::JoinSet;
 use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::capture::{self, RawRecorder};
 use crate::config::TelnetConfig;
-use crate::limits::ConnectionLimiter;
+use crate::server::{self, Common, Decoy, io_end_reason, stopped};
 use crate::sink::EventSink;
 
 /// Maximum option negotiations recorded per session for the fingerprint.
@@ -216,11 +213,9 @@ impl LineAssembler {
 /// Everything a Telnet session needs. Shared by all sessions of one listener.
 pub struct TelnetDecoy {
     pub config: TelnetConfig,
-    pub sensor: SensorInfo,
     pub password_mode: PasswordMode,
     pub raw_input_max_bytes: usize,
-    pub sink: EventSink,
-    limiter: ConnectionLimiter,
+    common: Common,
 }
 
 impl TelnetDecoy {
@@ -233,7 +228,12 @@ impl TelnetDecoy {
     ) -> Self {
         sensor.decoy = "telnet".into();
         sensor.profile = config.profile.clone();
-        let limiter = ConnectionLimiter::new(config.max_sessions, config.max_sessions_per_source);
+        let common = Common::new(
+            sensor,
+            sink,
+            config.max_sessions,
+            config.max_sessions_per_source,
+        );
         // The raw input contains every password typed. When passwords are not to be stored in the clear, keep no raw
         // bytes at all (the hash and byte counts are still recorded).
         let raw_input_max_bytes = match password_mode {
@@ -242,81 +242,33 @@ impl TelnetDecoy {
         };
         Self {
             config,
-            sensor,
             password_mode,
             raw_input_max_bytes,
-            sink,
-            limiter,
+            common,
         }
     }
 
     /// Accept connections until `shutdown` becomes `true`, then wait for open sessions to finish (they end promptly
     /// with reason `sensor_shutdown`).
-    pub async fn serve(
-        self: Arc<Self>,
-        listener: TcpListener,
-        mut shutdown: watch::Receiver<bool>,
-    ) {
-        let mut sessions = JoinSet::new();
-        let session_shutdown = shutdown.clone();
-        loop {
-            tokio::select! {
-                () = stopped(&mut shutdown) => break,
-                accepted = listener.accept() => match accepted {
-                    Ok((stream, peer)) => self.admit(stream, peer, &session_shutdown, &mut sessions),
-                    Err(e) => {
-                        // Typically resource exhaustion (EMFILE); back off rather than spin.
-                        tracing::warn!(error = %e, "telnet: accept failed");
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                },
-                Some(_) = sessions.join_next(), if !sessions.is_empty() => {}
-            }
-        }
-        while sessions.join_next().await.is_some() {}
-    }
-
-    fn admit(
-        self: &Arc<Self>,
-        stream: TcpStream,
-        peer: SocketAddr,
-        shutdown: &watch::Receiver<bool>,
-        sessions: &mut JoinSet<()>,
-    ) {
-        let src = Endpoint::from(peer);
-        let dst = stream
-            .local_addr()
-            .map(Endpoint::from)
-            .unwrap_or_else(|_| Endpoint::from(self.config.listen));
-        match self.limiter.try_acquire(src.ip) {
-            Ok(guard) => {
-                let decoy = Arc::clone(self);
-                let shutdown = shutdown.clone();
-                sessions.spawn(async move {
-                    let _guard = guard;
-                    Session::new(&decoy, src, dst).run(stream, shutdown).await;
-                });
-            }
-            Err(reason) => {
-                tracing::debug!(src = %src.ip, ?reason, "telnet: connection rejected");
-                self.sink.emit(Event::new(
-                    self.sensor.clone(),
-                    Uuid::now_v7(),
-                    0,
-                    src,
-                    dst,
-                    EventBody::SessionRejected(SessionRejected { reason }),
-                ));
-                drop(stream);
-            }
-        }
+    pub async fn serve(self: Arc<Self>, listener: TcpListener, shutdown: watch::Receiver<bool>) {
+        server::serve(self, listener, shutdown).await;
     }
 }
 
-/// Resolves once shutdown is requested (or the controller has gone away).
-async fn stopped(shutdown: &mut watch::Receiver<bool>) {
-    // The returned guard is not `Send`; drop it here rather than hold it across an await point.
-    let _ = shutdown.wait_for(|stop| *stop).await.map(drop);
+impl Decoy for TelnetDecoy {
+    fn common(&self) -> &Common {
+        &self.common
+    }
+
+    async fn session(
+        self: Arc<Self>,
+        stream: TcpStream,
+        src: Endpoint,
+        dst: Endpoint,
+        shutdown: watch::Receiver<bool>,
+    ) {
+        Session::new(&self, src, dst).run(stream, shutdown).await;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -353,7 +305,7 @@ impl<'a> Session<'a> {
 
     fn emit(&mut self, body: EventBody) {
         let event = Event::new(
-            self.decoy.sensor.clone(),
+            self.decoy.common.sensor.clone(),
             self.id,
             self.seq,
             self.src,
@@ -361,14 +313,14 @@ impl<'a> Session<'a> {
             body,
         );
         self.seq += 1;
-        self.decoy.sink.emit(event);
+        self.decoy.common.sink.emit(event);
     }
 
     async fn send(&mut self, stream: &mut TcpStream, bytes: &[u8]) -> Step {
         stream
             .write_all(bytes)
             .await
-            .map_err(|_| EndReason::IoError)?;
+            .map_err(|e| io_end_reason(&e))?;
         self.bytes_out += bytes.len() as u64;
         Ok(())
     }
@@ -422,6 +374,7 @@ impl<'a> Session<'a> {
             auth_attempts: attempts,
             raw_input: raw.finish(),
             telnet: Some(decoder.into_fingerprint()),
+            http: None,
         }));
     }
 
@@ -462,7 +415,7 @@ impl<'a> Session<'a> {
                 read = tokio::time::timeout(wait, stream.read(&mut buf)) => match read {
                     Err(_) if Instant::now() >= deadline => return Err(EndReason::SessionTimeout),
                     Err(_) => return Err(EndReason::IdleTimeout),
-                    Ok(Err(_)) => return Err(EndReason::IoError),
+                    Ok(Err(e)) => return Err(io_end_reason(&e)),
                     Ok(Ok(0)) => return Err(EndReason::ClientClosed),
                     Ok(Ok(n)) => n,
                 },
