@@ -35,8 +35,13 @@ password = "plain"
 raw_input_max_bytes = 4096
 
 [telnet]
-# Loopback by default. To expose the decoy, bind 0.0.0.0:2323 and forward port 23 to it in the
-# host firewall; do not run the sensor as root/Administrator.
+# Loopback only by default. "listen" must be an IP address with a port; hostnames are rejected.
+# Any non-loopback address (0.0.0.0, ::, a LAN, link-local or public address, or an IPv4-mapped form
+# of one) is refused unless this table also sets expose = true. Exposing a decoy invites hostile
+# traffic: read "Exposing a decoy" in README.md first (isolated host, unprivileged user, default-deny
+# egress, port forwarding instead of running as root/Administrator). Example opt-in, shown commented:
+# EXPOSE: listen = "192.0.2.10:2323"
+# EXPOSE: expose = true
 listen = "127.0.0.1:2323"
 profile = "generic-router"
 hostname = "router"
@@ -51,7 +56,9 @@ max_session_bytes = 16384
 failure_delay_ms = 1000
 
 [http]
-# Loopback by default. Do not expose the decoy without following docs/DESIGN.md section 7.
+# Loopback only by default; exposure works as for [telnet] above and needs expose = true here too.
+# EXPOSE: listen = "192.0.2.10:8080"
+# EXPOSE: expose = true
 listen = "127.0.0.1:8080"
 profile = "generic-router-admin"
 server_header = "httpd"
