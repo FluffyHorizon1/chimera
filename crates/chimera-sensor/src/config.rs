@@ -886,7 +886,7 @@ mod tests {
             assert!(err.contains("issue #19"), "{err}");
         }
         parse(&format!(
-            "{base}[telnet]\nhostname = \"edge-gw-01\"\nbanner = \"Authorised use only.\"\n[http]\ntitle = \"Admin Console\"\n"
+            "{base}[telnet]\nhostname = \"edge-gw-01\"\nbanner = \"Authorised use only. Compass Bay passage relay; bypass disabled.\"\n[http]\ntitle = \"Admin Console\"\n"
         ))
         .unwrap();
     }

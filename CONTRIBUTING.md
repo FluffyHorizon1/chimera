@@ -48,7 +48,7 @@ This covers banners, hostnames, page titles, server headers, example configs, pa
 
 - **No planted credentials.** Every login on a chimera decoy fails; there are no accounts to plant. Persona text
   (`telnet.banner`, `telnet.hostname`, `http.title`, `http.server_header`) must not mention a password, secret,
-  token, API key or credential, contain a `user:password@` pair, or carry a key-like string. The sensor refuses
+  token, API key or credential (matched as whole words, so `compass` or `passage` are fine; `pass:` is not), contain a `user:password@` pair, or carry a key-like string. The sensor refuses
   such a configuration at start-up (`crates/chimera-sensor/src/persona.rs`).
 - **Keys.** Never commit a private key, token or key file (`*.pem`, `*.key`, `*.p12`, `id_*`, `.env`, …). Keys are
   generated per deployment (`chimera-sensor gen-key`, `signing-key rotate`). Tests use only the published TEST-ONLY
