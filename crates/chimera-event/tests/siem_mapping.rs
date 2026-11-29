@@ -1,0 +1,297 @@
+//! The SIEM `CorrEvent` mapping (#12): the published table and examples (`schemas/siem-mapping.v1.json`) match the
+//! reference implementation (`chimera_event::siem_mapping`), every kind is mapped, and nothing maps to `critical`.
+//!
+//! Regenerate the table with `CHIMERA_BLESS_SCHEMA=1 cargo test -p chimera-event --test siem_mapping`.
+#![allow(clippy::unwrap_used)]
+
+use std::path::{Path, PathBuf};
+
+use chimera_event::siem_mapping::{
+    CorrEvent, MAX_DETAIL_BYTES, MAX_EVENT_SEVERITY, MAX_TARGET_USER_BYTES, SOURCE, Severity,
+    category, feeds_correlation, mapping_table, suggested_severity, to_corr_event,
+};
+use chimera_event::{Environment, Event, EventBody, KINDS, PasswordMode, json_schema};
+use serde_json::{Value, json};
+
+/// The `device_id` derived from the published `sensor_id` (docs/SHIPPING.md).
+const DEVICE_ID: i32 = 1_988_090_721;
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn table_path() -> PathBuf {
+    root().join("schemas/siem-mapping.v1.json")
+}
+
+fn read(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// The published examples, by kind, in `KINDS` order.
+fn examples() -> Vec<(String, Event)> {
+    KINDS
+        .iter()
+        .map(|kind| {
+            let rel = format!("schemas/examples/{kind}.json");
+            let value: Value = serde_json::from_str(&read(&root().join(&rel))).unwrap();
+            (rel, Event::from_json(&value.to_string()).unwrap())
+        })
+        .collect()
+}
+
+/// Every golden record (`tests/golden`, #11): all kinds, optional fields and enumerated values.
+fn golden_events() -> Vec<Event> {
+    KINDS
+        .iter()
+        .flat_map(|kind| {
+            read(&Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/golden/{kind}.jsonl")))
+                .lines()
+                .map(|l| Event::from_json(l).unwrap())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn generated() -> Value {
+    let mut table = mapping_table();
+    table["examples"] = examples()
+        .into_iter()
+        .map(|(input, event)| {
+            json!({"input": input, "device_id": DEVICE_ID, "corr_event": to_corr_event(&event, DEVICE_ID)})
+        })
+        .collect();
+    table
+}
+
+#[test]
+fn committed_table_matches_the_reference_mapping() {
+    let generated = generated();
+    if std::env::var_os("CHIMERA_BLESS_SCHEMA").is_some() {
+        std::fs::write(
+            table_path(),
+            serde_json::to_string_pretty(&generated).unwrap() + "\n",
+        )
+        .unwrap();
+    }
+    let committed: Value = serde_json::from_str(&read(&table_path())).unwrap();
+    assert_eq!(
+        committed, generated,
+        "schemas/siem-mapping.v1.json is stale: regenerate it with CHIMERA_BLESS_SCHEMA=1"
+    );
+}
+
+#[test]
+fn severity_serialises_to_exactly_the_siem_strings() {
+    for (s, text, rank) in [
+        (Severity::Low, "low", 1),
+        (Severity::Medium, "medium", 2),
+        (Severity::High, "high", 3),
+        (Severity::Critical, "critical", 4),
+    ] {
+        assert_eq!(serde_json::to_value(s).unwrap(), json!(text));
+        assert_eq!(s.as_str(), text);
+        assert_eq!(s.rank(), rank);
+        assert_eq!(serde_json::from_value::<Severity>(json!(text)).unwrap(), s);
+    }
+    for bad in ["Low", "HIGH", "info", "warning", ""] {
+        assert!(
+            serde_json::from_value::<Severity>(json!(bad)).is_err(),
+            "{bad}"
+        );
+    }
+    assert_eq!(MAX_EVENT_SEVERITY, Severity::High);
+}
+
+#[test]
+fn every_kind_has_a_mapping_in_the_table() {
+    let table: Value = serde_json::from_str(&read(&table_path())).unwrap();
+    for kind in KINDS {
+        assert!(
+            table["kinds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|k| k["kind"] == *kind),
+            "{kind} has no mapping"
+        );
+    }
+    for k in table["kinds"].as_array().unwrap() {
+        assert!(KINDS.contains(&k["kind"].as_str().unwrap()), "{k}");
+        assert_ne!(k["severity"], "critical", "{k}");
+        assert!(
+            ["low", "medium", "high"].contains(&k["severity"].as_str().unwrap()),
+            "{k}"
+        );
+    }
+}
+
+/// No event maps to `critical` (or above the cap), and the Rust mapping agrees with the table, for every golden
+/// record and every published example.
+#[test]
+fn nothing_maps_to_critical_and_the_table_agrees() {
+    let table: Value = serde_json::from_str(&read(&table_path())).unwrap();
+    let events: Vec<Event> = golden_events()
+        .into_iter()
+        .chain(examples().into_iter().map(|(_, e)| e))
+        .chain(examples().into_iter().filter_map(|(_, mut e)| {
+            // An attempt without a password (user name only).
+            let EventBody::AuthAttempt(a) = &mut e.body else {
+                return None;
+            };
+            a.password.mode = PasswordMode::LengthOnly;
+            a.password.length = 0;
+            a.password.hmac_sha256 = None;
+            a.password.key_id = None;
+            Some(e)
+        }))
+        .collect();
+    assert!(events.len() >= 20);
+    let mut categories = std::collections::BTreeSet::new();
+    for event in &events {
+        let severity = suggested_severity(event);
+        assert!(severity <= MAX_EVENT_SEVERITY, "{}", event.kind());
+        assert_ne!(severity, Severity::Critical);
+        let ce = to_corr_event(event, DEVICE_ID);
+        assert_ne!(serde_json::to_value(&ce).unwrap()["severity"], "critical");
+        let entry = table["kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|k| k["kind"] == event.kind() && k["category"] == category(event))
+            .unwrap_or_else(|| panic!("no table entry for {} / {}", event.kind(), category(event)));
+        assert_eq!(entry["severity"], severity.as_str());
+        categories.insert(category(event));
+    }
+    // Every table row is exercised by some record.
+    assert_eq!(categories.len(), table["kinds"].as_array().unwrap().len());
+    // And the examples in the table cover every kind.
+    assert_eq!(table["examples"].as_array().unwrap().len(), KINDS.len());
+}
+
+#[test]
+fn sensors_send_no_severity() {
+    let schema = json_schema().to_string();
+    assert!(
+        !schema.contains("\"severity\""),
+        "the wire schema must not have a severity field"
+    );
+    for event in golden_events() {
+        let line = serde_json::to_string(&event).unwrap();
+        assert!(!line.contains("\"severity\""), "{line}");
+    }
+}
+
+#[test]
+fn credential_submission_is_high_and_a_bare_attempt_medium() {
+    let mut event = examples()
+        .into_iter()
+        .find(|(_, e)| e.kind() == "auth.attempt")
+        .unwrap()
+        .1;
+    assert_eq!(suggested_severity(&event), Severity::High);
+    let EventBody::AuthAttempt(a) = &mut event.body else {
+        unreachable!()
+    };
+    a.password.length = 0;
+    assert_eq!(suggested_severity(&event), Severity::Medium);
+    assert_eq!(category(&event), "deception.auth.attempt");
+}
+
+#[test]
+fn corr_event_fields_follow_the_spec() {
+    for (_, event) in examples() {
+        let ce: CorrEvent = to_corr_event(&event, DEVICE_ID);
+        assert_eq!(ce.device_id, DEVICE_ID);
+        assert_eq!(ce.source, SOURCE);
+        assert_eq!(ce.machine_ip, event.dst.ip.to_string());
+        assert_eq!(ce.indicator, event.src.ip.to_string());
+        assert_eq!(
+            i128::from(ce.timestamp_ms) * 1_000_000,
+            event.ts.unix_timestamp_nanos()
+        );
+        let detail: Value = serde_json::from_str(&ce.detail).unwrap();
+        assert_eq!(detail["event_id"], event.event_id.to_string());
+        assert_eq!(detail["kind"], event.kind());
+        match &event.body {
+            EventBody::AuthAttempt(a) => assert_eq!(ce.target_user, a.username.text),
+            _ => assert_eq!(ce.target_user, ""),
+        }
+    }
+}
+
+#[test]
+fn lab_events_do_not_feed_correlation() {
+    for (_, mut event) in examples() {
+        event.sensor.environment = Environment::Lab;
+        assert!(!feeds_correlation(&event));
+        event.sensor.environment = Environment::Production;
+        assert!(feeds_correlation(&event));
+    }
+}
+
+/// The CorrEvent never carries a plaintext password, raw input, a body or header values, and stays bounded
+/// whatever the attacker sent.
+#[test]
+fn corr_event_carries_no_secrets_and_is_bounded() {
+    for mut event in golden_events() {
+        let secrets: Vec<String> = match &mut event.body {
+            EventBody::AuthAttempt(a) => {
+                assert!(a.password.value.is_none() || a.password.mode == PasswordMode::Plain);
+                a.password.value.iter().map(|v| v.text.clone()).collect()
+            }
+            EventBody::SessionEnd(e) => vec![e.raw_input.b64.clone()],
+            EventBody::HttpRequest(h) => h
+                .body
+                .iter()
+                .map(|b| b.b64.clone())
+                .chain(h.headers.iter().map(|x| x.value.text.clone()))
+                .collect(),
+            _ => vec![],
+        };
+        let ce = serde_json::to_string(&to_corr_event(&event, DEVICE_ID)).unwrap();
+        for secret in secrets.iter().filter(|s| s.len() >= 4) {
+            assert!(!ce.contains(secret.as_str()), "{secret} leaked into {ce}");
+        }
+    }
+    // Hostile, oversized text: escaping multiplies control characters six-fold.
+    let mut event = examples()
+        .into_iter()
+        .find(|(_, e)| e.kind() == "http.request")
+        .unwrap()
+        .1;
+    event.sensor.profile = "\u{1}".repeat(4000);
+    event.sensor.decoy = "é".repeat(3000);
+    if let EventBody::HttpRequest(h) = &mut event.body {
+        h.target.text = "\u{7}\"\\".repeat(5000);
+        h.method.text = "\u{2}".repeat(500);
+    }
+    let ce = to_corr_event(&event, DEVICE_ID);
+    assert!(ce.detail.len() <= MAX_DETAIL_BYTES, "{}", ce.detail.len());
+    let detail: Value = serde_json::from_str(&ce.detail).unwrap();
+    assert_eq!(detail["kind"], "http.request");
+    let mut auth = examples()
+        .into_iter()
+        .find(|(_, e)| e.kind() == "auth.attempt")
+        .unwrap()
+        .1;
+    if let EventBody::AuthAttempt(a) = &mut auth.body {
+        a.username.text = "ü".repeat(1000);
+    }
+    let ce = to_corr_event(&auth, DEVICE_ID);
+    assert!(ce.target_user.len() <= MAX_TARGET_USER_BYTES);
+    assert!(ce.target_user.chars().all(|c| c == 'ü'));
+}
+
+/// The example in docs/SIEM_MAPPING.md is the generated one.
+#[test]
+fn documented_example_is_current() {
+    let doc = read(&root().join("docs/SIEM_MAPPING.md"));
+    let auth = &generated()["examples"][2];
+    assert_eq!(auth["input"], "schemas/examples/auth.attempt.json");
+    let text = serde_json::to_string_pretty(&auth["corr_event"]).unwrap();
+    assert!(
+        doc.contains(&text),
+        "docs/SIEM_MAPPING.md must contain the generated auth.attempt CorrEvent:\n{text}"
+    );
+}
