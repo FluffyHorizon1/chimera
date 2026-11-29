@@ -30,6 +30,11 @@ optional field does not break older consumers of `chimera.event/1`. (`deny_unkno
 it is also incompatible with the flattened `kind`/`data` body.) A missing required field, a malformed value, an
 unknown `kind` or an unsupported `schema` is rejected.
 
+The typed reader `Event::from_json` only knows the kinds of its own crate version, so it returns
+`ParseError::Invalid` for a newer `kind` (for example `http.request` read by a build that predates it). A consumer
+that follows the rule above treats that error on a record whose `schema` is `chimera.event/1` as "skip this record",
+not as a fatal error.
+
 ### Severity and the SIEM
 
 `chimera.event/1` carries no severity field. Severity is assigned on the SIEM side when an event is mapped to the

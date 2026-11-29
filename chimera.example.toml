@@ -38,7 +38,7 @@ max_session_bytes = 16384
 failure_delay_ms = 1000
 
 [http]
-# Loopback by default. To expose the decoy, bind 0.0.0.0:8080 and forward port 80 to it.
+# Loopback by default. Do not expose the decoy without following docs/DESIGN.md section 7.
 listen = "127.0.0.1:8080"
 profile = "generic-router-admin"
 server_header = "httpd"

@@ -389,6 +389,8 @@ pub struct SessionEnd {
     pub http: Option<HttpSummary>,
 }
 
+/// HTTP part of a session summary.
+/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HttpSummary {
     /// Complete requests answered in the session.
@@ -396,6 +398,7 @@ pub struct HttpSummary {
 }
 
 /// One request header, as received (name case preserved).
+/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HttpHeader {
     pub name: CapturedText,
@@ -407,6 +410,7 @@ pub struct HttpHeader {
 }
 
 /// A bounded prefix of a request body.
+/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HttpBody {
     /// The `Content-Length` the client declared.
@@ -425,6 +429,8 @@ pub struct HttpBody {
     pub redacted: bool,
 }
 
+/// One HTTP request received by an HTTP decoy (`http.request`).
+/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HttpRequest {
     /// 1-based request number within the session.
