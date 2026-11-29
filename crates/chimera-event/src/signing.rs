@@ -239,6 +239,13 @@ pub fn verify_record_with_key(line: &str, key: &VerifyingKey) -> Result<Verified
     Ok(Verified { event, key_id })
 }
 
+/// Check that `sig` (the value of a record's `sig` member) is well formed: an object with a known `alg`, a valid
+/// `key_id` and a `value` that decodes to a 64-byte signature. No key lookup and no cryptographic verification; for
+/// forwarders such as `chimera-ship` that must not pass on records the SIEM would reject outright.
+pub fn check_sig_format(sig: &Value) -> Result<(), VerifyError> {
+    parse_sig(sig).map(|_| ())
+}
+
 fn parse_sig(sig: &Value) -> Result<(String, ed25519_dalek::Signature), VerifyError> {
     let sig: Signature =
         serde_json::from_value(sig.clone()).map_err(|_| VerifyError::MalformedSig)?;

@@ -12,6 +12,11 @@
 //! any change would invalidate its signature (#57): a signed record with `omit` cannot be repaired, so it is skipped
 //! and counted as invalid. Signing sensors never write `omit`.
 //!
+//! Only signed records go to production ingest (#14): a record whose `sensor.environment` is `production` and that has
+//! no `sig`, or a `sig` that is not well formed (unknown `alg`, invalid `key_id`, `value` not a 64-byte base64url
+//! signature), is skipped and counted. The shipper checks the format only; the SIEM verifies the signature against
+//! the enrolled key. `lab` records may be unsigned.
+//!
 //! The shipper forwards only this sensor's records: a record whose `sensor.sensor_id` is not the identity the
 //! shipper reports to the SIEM (see [`crate::identity`]), or has none, is skipped and counted (#74). Sending it under
 //! this sensor's `device_id` would attribute another sensor's events to this one.
@@ -53,6 +58,8 @@ pub struct Skipped {
     pub truncated: u64,
     /// A record of another sensor: `sensor.sensor_id` missing or not [`Limits::sensor_id`].
     pub foreign_sensor: u64,
+    /// A `production` record without a well-formed `sig` (#14): the SIEM does not ingest those as production data.
+    pub unsigned_production: u64,
     /// The file at the saved position disappeared (retention) before it was fully shipped.
     pub missing_files: u64,
 }
@@ -151,6 +158,7 @@ enum Prepared {
     Invalid,
     Oversized,
     Foreign,
+    UnsignedProduction,
     Record { bytes: Vec<u8>, normalised: bool },
 }
 
@@ -176,6 +184,18 @@ fn prepare(mut line: Vec<u8>, max: usize, sensor_id: Option<&str>) -> Prepared {
             != Some(expected)
     {
         return Prepared::Foreign;
+    }
+    let production = value
+        .get("sensor")
+        .and_then(|s| s.get("environment"))
+        .and_then(|e| e.as_str())
+        == Some("production");
+    if production
+        && value
+            .get("sig")
+            .is_none_or(|sig| chimera_event::signing::check_sig_format(sig).is_err())
+    {
+        return Prepared::UnsignedProduction;
     }
     let signed = value.get("sig").is_some();
     let mode = value
@@ -278,6 +298,10 @@ pub fn read_chunk(dir: &Path, start: Option<&Position>, limits: Limits) -> io::R
                         Prepared::Oversized => {
                             tracing::warn!(file = %name, offset, "skipping spool record over the 64 KiB event limit");
                             chunk.skipped.oversized += 1;
+                        }
+                        Prepared::UnsignedProduction => {
+                            tracing::warn!(file = %name, offset, "skipping production spool record without a well-formed signature");
+                            chunk.skipped.unsigned_production += 1;
                         }
                         Prepared::Foreign => {
                             tracing::warn!(file = %name, offset, "skipping spool record whose sensor.sensor_id is not this sensor's identity");
@@ -622,5 +646,47 @@ mod tests {
         assert_eq!(c.end.unwrap().offset, body.len() as u64);
         // Without an expected identity (unit tests only) nothing is filtered.
         assert_eq!(read_chunk(d.path(), None, lim()).unwrap().records.len(), 6);
+    }
+
+    #[test]
+    fn skips_and_counts_production_records_without_a_well_formed_sig() {
+        let d = tempfile::tempdir().unwrap();
+        let sig = |key_id: &str, value: &str| {
+            format!(r#","sig":{{"alg":"ed25519","key_id":"{key_id}","value":"{value}"}}"#)
+        };
+        let good_sig = sig("ed25519:00112233445566778899aabbccddeeff", &"A".repeat(86));
+        let rec = |env: &str, n: usize, extra: &str| {
+            format!(
+                r#"{{"schema":"chimera.event/1","kind":"session.start","n":{n},"sensor":{{"environment":"{env}"}}{extra}}}"#
+            )
+        };
+        let shipped = [
+            rec("lab", 0, ""),        // lab may be unsigned
+            rec("lab", 1, &good_sig), // and may be signed
+            rec("production", 2, &good_sig),
+        ];
+        let body = [
+            shipped[0].clone(),
+            rec("production", 10, ""),
+            shipped[1].clone(),
+            rec("production", 11, r#","sig":null"#),
+            rec("production", 12, &sig("bad key", &"A".repeat(86))),
+            rec("production", 13, &sig("k", &"A".repeat(85))),
+            rec("production", 14, &sig("k", &format!("{}=", "A".repeat(85)))),
+            rec(
+                "production",
+                15,
+                r#","sig":{"alg":"rsa","key_id":"k","value":"x"}"#,
+            ),
+            shipped[2].clone(),
+        ]
+        .join("\n")
+            + "\n";
+        write(d.path(), "events-2026-11-28.jsonl", &body);
+        let c = read_chunk(d.path(), None, lim()).unwrap();
+        assert_eq!(strs(&c), shipped);
+        assert_eq!(c.skipped.unsigned_production, 6);
+        assert_eq!(c.skipped.invalid, 0);
+        assert_eq!(c.end.unwrap().offset, body.len() as u64);
     }
 }
