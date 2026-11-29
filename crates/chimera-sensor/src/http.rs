@@ -446,7 +446,7 @@ impl HttpDecoy {
         // Raw input contains any password submitted; see the Telnet decoy.
         let raw_input_max_bytes = match password_mode {
             PasswordMode::Plain => raw_input_max_bytes,
-            PasswordMode::Sha256 | PasswordMode::Omit => 0,
+            PasswordMode::Sha256 | PasswordMode::LengthOnly | PasswordMode::HmacSha256 => 0,
         };
         let pages = Pages::new(&config.title);
         Self {

@@ -16,8 +16,9 @@ retention_days = 30
 max_daily_bytes = 268435456   # 256 MiB
 
 [capture]
-# "plain", "sha256" or "omit". See docs/DESIGN.md (data protection, open question 5).
-# With "sha256" or "omit", no raw input bytes are kept either (raw input contains the passwords).
+# "plain", "sha256" or "none" ("omit" is still accepted). See docs/DESIGN.md (data protection, open question 5).
+# With "sha256" or "none", no raw input bytes are kept either (raw input contains the passwords).
+# The keyed-hash mode "hmac_sha256" is defined in docs/EVENT_SCHEMA.md but not implemented yet (issue #24).
 password = "plain"
 raw_input_max_bytes = 4096
 

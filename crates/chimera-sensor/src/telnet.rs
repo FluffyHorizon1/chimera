@@ -238,7 +238,7 @@ impl TelnetDecoy {
         // bytes at all (the hash and byte counts are still recorded).
         let raw_input_max_bytes = match password_mode {
             PasswordMode::Plain => raw_input_max_bytes,
-            PasswordMode::Sha256 | PasswordMode::Omit => 0,
+            PasswordMode::Sha256 | PasswordMode::LengthOnly | PasswordMode::HmacSha256 => 0,
         };
         Self {
             config,

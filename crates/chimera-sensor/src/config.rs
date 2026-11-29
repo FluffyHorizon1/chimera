@@ -179,7 +179,7 @@ impl Default for SpoolConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct CaptureConfig {
-    /// `plain`, `sha256` or `omit`.
+    /// `plain`, `sha256` or `none` (`omit` is still accepted). `hmac_sha256` is rejected until #24 implements it.
     pub password: PasswordMode,
     /// Raw input bytes kept per session in `session.end` (all bytes are hashed).
     pub raw_input_max_bytes: usize,
@@ -341,6 +341,10 @@ impl Config {
             "sensor.queue_capacity must be 1..=1000000"
         );
         ensure!(
+            self.capture.password != PasswordMode::HmacSha256,
+            "capture.password = \"hmac_sha256\" is not implemented yet; use \"plain\", \"sha256\" or \"none\""
+        );
+        ensure!(
             self.capture.raw_input_max_bytes <= 64 * 1024,
             "capture.raw_input_max_bytes must be at most 65536"
         );
@@ -409,6 +413,23 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn password_modes_parse_and_unimplemented_hmac_is_rejected() {
+        let base = "[sensor]\nsensor_id = \"a\"\ndeployment_id = \"b\"\n[telnet]\n";
+        for (value, mode) in [
+            ("plain", PasswordMode::Plain),
+            ("sha256", PasswordMode::Sha256),
+            ("none", PasswordMode::LengthOnly),
+            ("omit", PasswordMode::LengthOnly),
+        ] {
+            let c = Config::parse(&format!("{base}[capture]\npassword = \"{value}\"\n")).unwrap();
+            assert_eq!(c.capture.password, mode, "{value}");
+        }
+        let err =
+            Config::parse(&format!("{base}[capture]\npassword = \"hmac_sha256\"\n")).unwrap_err();
+        assert!(format!("{err:#}").contains("not implemented"), "{err:#}");
     }
 
     #[test]

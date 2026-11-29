@@ -73,6 +73,7 @@ fn main() -> Result<()> {
 async fn run(config: Config) -> Result<()> {
     let sensor = SensorInfo {
         sensor_id: config.sensor.sensor_id.clone(),
+        display_name: None,
         deployment_id: config.sensor.deployment_id.clone(),
         environment: config.sensor.environment,
         decoy: String::new(),

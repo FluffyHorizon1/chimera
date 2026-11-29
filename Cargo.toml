@@ -21,8 +21,10 @@ unwrap_used = "warn"
 chimera-event = { path = "crates/chimera-event" }
 anyhow = "1"
 base64 = "0.22"
+boon = "0.6"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 clap = { version = "4", features = ["derive"] }
+schemars = { version = "1", default-features = false, features = ["derive", "std", "uuid1"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

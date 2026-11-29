@@ -87,7 +87,6 @@ fn malformed_input_is_rejected() {
         mutate(|v| v["src"]["ip"] = "999.0.0.1".into()),
         mutate(|v| v["dst"]["port"] = 70000.into()),
         mutate(|v| v["seq"] = (-1).into()),
-        mutate(|v| v["kind"] = "auth.success".into()),
         mutate(|v| v["sensor"]["environment"] = "staging".into()),
         mutate(|v| {
             v.as_object_mut().unwrap().remove("data");
@@ -113,4 +112,13 @@ fn unknown_fields_are_ignored_for_forward_compat() {
     });
     let event = Event::from_json(&line).expect("unknown fields must be tolerated");
     assert_eq!(event, Event::from_json(golden_line()).unwrap());
+}
+
+#[test]
+fn unknown_kind_is_reported_as_skippable() {
+    let line = mutate(|v| v["kind"] = "auth.success".into());
+    assert!(matches!(
+        Event::from_json(&line),
+        Err(ParseError::UnknownKind(k)) if k == "auth.success"
+    ));
 }
