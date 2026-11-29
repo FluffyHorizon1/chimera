@@ -5,7 +5,8 @@
 //! the vectors, regenerate the file with `CHIMERA_BLESS_SCHEMA=1 cargo test -p chimera-event --test
 //! signature_vectors` and review the diff.
 //!
-//! The signing and verification here are test code: sensor-side signing, key lifecycle and SIEM enrolment are #57.
+//! The signing and verification here are an independent test implementation on purpose; the library's own signer and
+//! verifier (`chimera_event::signing`) are checked against the same file in `tests/signing.rs`.
 #![allow(clippy::unwrap_used)]
 
 use std::path::{Path, PathBuf};

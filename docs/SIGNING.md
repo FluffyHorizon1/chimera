@@ -1,0 +1,125 @@
+# Event signing: keys, enrolment, rotation and revocation
+
+Every `chimera.event/1` record that `chimera-sensor` writes carries `sig`: an Ed25519 signature by that sensor's own
+key (issue #57). The wire format, the signing input (RFC 8785 canonical JSON without `sig`) and the verifying steps
+are specified in [EVENT_SCHEMA.md](EVENT_SCHEMA.md#signatures-sig); the design is recorded in
+[ADR 0002](adr/0002-event-signing.md). This page is the operator and SIEM procedure.
+
+Owner decision: per-event, per-sensor signatures are **required before production ingest**, on top of mutual TLS and
+the agent-protocol HMAC. The SIEM ingests a `production` event as production data only if its signature verifies
+against a key enrolled for that event's `sensor.sensor_id` and `tenant`.
+
+## The key
+
+- **Generation.** On first start (or on the first `chimera-sensor signing-key show`) the sensor generates an Ed25519
+  key from the operating system's random number generator and stores it in `<state_dir>/signing-key`
+  (`[sensor] state_dir`, default `state`), next to `sensor-id`.
+- **Storage.** The file is created owner-only (`0600`, in a `0700` directory) with an atomic, no-clobber write. On
+  Unix a key file that any group or other user can read or write is refused (`chmod 600` fixes it). On Windows,
+  restrict the state directory's ACL to the service account. Run the sensor as an unprivileged user.
+- **Binding.** The file records the `sensor_id` it belongs to. A key file from another sensor, or one left over after
+  the identity was reset, stops the sensor; so does a corrupt file. Neither is ever replaced automatically.
+- **Handling.** The private key is never printed, logged or written to events. In memory it is held only by the
+  signer and zeroized on drop.
+- **`key_id`.** Derived from the public key: `ed25519:` plus the first 16 bytes of SHA-256 of the 32-byte public key,
+  in lowercase hex (for example `ed25519:43f6e033f1fa7a0daf2883afaa0b6612` for the public test-only key). It is
+  deterministic, so the SIEM can recompute it from the public key, and every new key has a new `key_id`.
+- **Backups.** Back up the state directory with the configuration, and protect the backup like the key itself.
+  Cloning a state directory to another host clones the identity *and* the key: give each sensor its own.
+
+## Enrolment
+
+1. On the sensor host:
+
+   ```sh
+   chimera-sensor signing-key show --config chimera.toml
+   ```
+
+   prints one JSON object per line (creating the identity and key on first use):
+
+   ```json
+   {"alg":"ed25519","key_id":"ed25519:<32 hex>","public_key":"<43 characters of base64url>","sensor_id":"<uuid>","status":"active","tenant":"<tenant>"}
+   ```
+
+   `public_key` is the raw 32-byte Ed25519 public key in unpadded base64url. During a rotation a second line with
+   `"status":"pending"` follows.
+
+2. Hand the record to the SIEM operator over an authenticated channel. The SIEM:
+   - checks that `key_id` equals the value recomputed from `public_key` (see above) and that the key is not a
+     small-order point;
+   - maps its `device_id` to `sensor_id` (see [EVENT_SCHEMA.md](EVENT_SCHEMA.md#sensor-identity-and-enrolment));
+   - stores `key_id` → (`public_key`, `sensor_id`, `tenant`) in its key registry, state `active`.
+
+3. Only then set `environment = "production"` and start (or restart) the sensor. The SIEM rejects production events
+   whose `key_id` is unknown, revoked, or bound to another sensor or tenant.
+
+`chimera-sensor check-config` shows the `sensor_id`, the active `key_id` and any pending key without creating
+anything.
+
+## Rotation (planned)
+
+Rotation is two-step so that the old and new keys overlap at the SIEM and no event is ever signed with a key the SIEM
+does not know.
+
+1. **Create the next key.**
+
+   ```sh
+   chimera-sensor signing-key rotate --config chimera.toml
+   ```
+
+   creates `<state_dir>/signing-key.next` and prints its enrolment record (`"status":"pending"`). The running sensor
+   keeps signing with the active key. Running `rotate` again prints the same pending key.
+
+2. **Enrol the new key** at the SIEM as above, *alongside* the old one. Both are now accepted.
+
+3. **Activate it.**
+
+   ```sh
+   chimera-sensor signing-key activate --config chimera.toml
+   ```
+
+   replaces `signing-key` with the pending key (atomic rename) and prints the new record with `"retires_key_id"`, the
+   old `key_id`. Restart the sensor: from then on every new event carries the new `key_id`. The old private key is
+   no longer stored on the sensor.
+
+4. **Retire the old key at the SIEM.** Events written before the restart are still in the spool with the old
+   `key_id` and are shipped later, so the SIEM does not delete the old key at once. It moves it to state `retired`:
+   - a retired key still verifies events, but only those with `ts` before the retirement time (the activation
+     time, or the first event seen under the new `key_id`), so the backlog is ingested and nothing newer is accepted;
+   - it is removed once the shipper has caught up, and at the latest after the sensor's unshipped-data ceiling
+     (`[spool] unshipped_max_days`), after which no older record can arrive.
+
+   `chimera-sensor verify --public-key <old key> FILE...` checks old spool files against a retired key.
+
+Rotate on a schedule chosen by the deployment owner, when an operator with access to the state directory leaves, and
+whenever the key may have been exposed (then follow revocation instead).
+
+## Revocation (key compromise)
+
+If the private key may be known to anyone else:
+
+1. **Revoke** its `key_id` at the SIEM immediately. From then on the SIEM rejects every event signed with it as
+   production data, including events still in the spool: their authenticity can no longer be established.
+2. Stop the sensor, then `signing-key rotate`, enrol the new key, `signing-key activate` and start the sensor. (The
+   overlap in the planned procedure is not needed: the old key must not be trusted for anything.)
+3. Investigate the host: a stolen signing key usually means a compromised sensor, whose identity, capture key and
+   spool should be treated as compromised too. Re-identifying the sensor means deleting `sensor-id` *and*
+   `signing-key` and enrolling both anew.
+
+Never reuse a revoked key, and never copy a key between sensors.
+
+## Verifying spool files
+
+```sh
+chimera-sensor verify --config chimera.toml spool/events-2026-11-29.jsonl      # this sensor's active and pending keys
+chimera-sensor verify --public-key <base64url> spool/events-2026-11-28.jsonl   # any enrolled public key
+```
+
+prints `N verified, M failed` per file and exits non-zero if any record fails. It checks signatures only; the
+enrolment binding (`sensor_id`, `tenant`) is the SIEM's check. Rust consumers can use
+`chimera_event::signing::verify_record`, which implements the full verifying steps including the binding.
+
+## Test keys
+
+The key in `schemas/test-vectors/chimera.event.v1.sig.json` is public and test-only. Never enrol it. Tests generate
+fresh keys per run; no other key material is committed.

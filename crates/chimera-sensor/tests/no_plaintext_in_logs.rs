@@ -24,7 +24,7 @@ const T: Duration = Duration::from_secs(10);
 
 fn sensor() -> SensorInfo {
     SensorInfo {
-        sensor_id: "test-sensor".into(),
+        sensor_id: common::TEST_SENSOR_ID.into(),
         display_name: None,
         deployment_id: "test".into(),
         environment: Environment::Lab,

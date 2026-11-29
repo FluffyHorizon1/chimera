@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use chimera_event::{Event, JSON_SCHEMA_ID};
 use chimera_sensor::capture::{CaptureKey, PasswordPolicy};
+use chimera_sensor::signing::{self, EventSigner};
 use zeroize::Zeroizing;
 
 /// TEST-ONLY key id and key (bytes 0x00..=0x1f, published in docs/EVENT_SCHEMA.md). Never use them in a deployment.
@@ -17,6 +18,15 @@ pub fn keyed() -> PasswordPolicy {
     PasswordPolicy::HmacSha256(Arc::new(
         CaptureKey::new(TEST_ONLY_KEY_ID.into(), Zeroizing::new(key)).unwrap(),
     ))
+}
+
+/// `sensor_id` of the test sensors (a fixed version 4 UUID).
+pub const TEST_SENSOR_ID: &str = "3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93";
+
+/// A freshly generated signing key for [`TEST_SENSOR_ID`], stored in `state_dir`.
+pub fn test_signer(state_dir: &Path) -> Arc<EventSigner> {
+    let id = uuid::Uuid::parse_str(TEST_SENSOR_ID).unwrap();
+    Arc::new(signing::load_or_create(state_dir, id).unwrap().signer)
 }
 
 /// The policies that must not store plaintext.

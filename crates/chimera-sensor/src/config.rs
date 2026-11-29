@@ -285,8 +285,9 @@ pub struct SensorConfig {
     /// SIEM tenant written into every event (`tenant`, required): a lowercase slug, see
     /// [`chimera_event::TENANT_PATTERN`].
     pub tenant: String,
-    /// `lab` (default) or `production`. Only `production` data is eligible for training. `production` is refused
-    /// until the sensor signs events (#57), because the SIEM requires signatures on production events.
+    /// `lab` (default) or `production`. Only `production` data is eligible for training. The sensor signs every event
+    /// (#57); the SIEM ingests `production` events only when the signature verifies against the key enrolled for
+    /// this sensor and tenant.
     #[serde(default)]
     pub environment: Environment,
     /// Capacity of the queue between decoys and the spool writer.
@@ -650,11 +651,6 @@ impl Config {
             "sensor.tenant must be 1-63 characters of [a-z0-9-], starting and ending with a letter or digit"
         );
         ensure!(
-            self.sensor.environment != Environment::Production,
-            "sensor.environment = \"production\" needs per-event signatures, which the sensor does not implement \
-             yet (issue #57); use \"lab\""
-        );
-        ensure!(
             (1..=1_000_000).contains(&self.sensor.queue_capacity),
             "sensor.queue_capacity must be 1..=1000000"
         );
@@ -998,11 +994,13 @@ mod tests {
     }
 
     #[test]
-    fn production_is_refused_until_events_are_signed() {
+    fn production_is_accepted_now_that_events_are_signed() {
         let text = "[sensor]\nname = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n\
                     environment = \"production\"\n[telnet]\n";
-        let err = parse(text).unwrap_err();
-        assert!(format!("{err:#}").contains("#57"), "{err:#}");
+        assert_eq!(
+            parse(text).unwrap().sensor.environment,
+            Environment::Production
+        );
     }
 
     const BASE: &str = "[sensor]\nname = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n";
@@ -1247,11 +1245,10 @@ mod tests {
     }
 
     #[test]
-    fn exposure_does_not_bypass_the_production_refusal() {
+    fn production_still_requires_explicit_exposure() {
         let text = "[sensor]\nname = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n\
-                    environment = \"production\"\n[telnet]\nlisten = \"0.0.0.0:2323\"\nexpose = true\n";
-        let err = parse(text).unwrap_err();
-        assert!(format!("{err:#}").contains("#57"), "{err:#}");
+                    environment = \"production\"\n[telnet]\nlisten = \"0.0.0.0:2323\"\n";
+        assert!(parse(text).is_err());
     }
 
     #[test]

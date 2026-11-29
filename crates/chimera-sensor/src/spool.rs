@@ -23,13 +23,14 @@ use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
 use crate::config::SpoolConfig;
+use crate::signing::EventSigner;
 
 #[derive(Debug, Default)]
 pub struct SpoolStats {
     pub written: AtomicU64,
     /// Events dropped because the day's file reached `max_daily_bytes`.
     pub dropped_cap: AtomicU64,
-    /// Events dropped because they could not be serialised or written.
+    /// Events dropped because they could not be serialised, signed or written.
     pub dropped_error: AtomicU64,
     /// Spool files deleted by retention (any reason).
     pub retention_deleted_files: AtomicU64,
@@ -359,10 +360,14 @@ struct Day {
 }
 
 /// Run the writer until every [`crate::sink::EventSink`] is dropped and the queue is drained.
+///
+/// Every event is signed with `signer` (#57) as it is serialised; an event that cannot be signed is dropped and
+/// counted in [`SpoolStats::dropped_error`], never written unsigned.
 pub async fn run_writer(
     config: SpoolConfig,
     mut rx: mpsc::Receiver<Event>,
     stats: Arc<SpoolStats>,
+    signer: Arc<EventSigner>,
 ) -> io::Result<()> {
     create_dir(&config.dir)?;
     let policy = RetentionPolicy::from_config(&config);
@@ -400,10 +405,10 @@ pub async fn run_writer(
 
         let mut buf = Vec::with_capacity(batch.len() * 512);
         for event in batch.drain(..) {
-            let mut line = match serde_json::to_vec(&event) {
+            let mut line = match signer.sign_line(&event) {
                 Ok(line) => line,
                 Err(e) => {
-                    tracing::error!(error = %e, "could not serialise event");
+                    tracing::error!(error = %format!("{e:#}"), kind = event.kind(), "could not sign event; dropped");
                     stats.dropped_error.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }

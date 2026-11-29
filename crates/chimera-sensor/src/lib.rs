@@ -20,6 +20,7 @@ pub mod identity;
 pub mod key;
 pub mod limits;
 pub mod server;
+pub mod signing;
 pub mod sink;
 pub mod spool;
 pub mod telnet;

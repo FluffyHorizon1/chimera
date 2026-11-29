@@ -37,7 +37,7 @@ struct Harness {
 
 fn sensor() -> SensorInfo {
     SensorInfo {
-        sensor_id: "test-sensor".into(),
+        sensor_id: common::TEST_SENSOR_ID.into(),
         display_name: None,
         deployment_id: "test".into(),
         environment: Environment::Lab,
@@ -449,7 +449,12 @@ async fn spool_writes_parseable_json_lines() {
     };
     let (sink, rx) = EventSink::channel(64);
     let stats = Arc::new(SpoolStats::default());
-    let writer = tokio::spawn(run_writer(spool.clone(), rx, Arc::clone(&stats)));
+    let writer = tokio::spawn(run_writer(
+        spool.clone(),
+        rx,
+        Arc::clone(&stats),
+        common::test_signer(&dir.path().join("state")),
+    ));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -493,13 +498,26 @@ async fn spool_writes_parseable_json_lines() {
         events.iter().map(Event::kind).collect::<Vec<_>>(),
         ["session.start", "auth.attempt", "session.end"]
     );
-    // Every spooled record carries the configured tenant and, until signing lands (#57), no signature.
+    // Every spooled record carries the configured tenant and a signature by the sensor's key (#57) that verifies
+    // over the exact bytes in the spool, bound to this sensor and tenant.
+    let signer = common::test_signer(&dir.path().join("state"));
+    let enrolled = chimera_event::signing::EnrolledKey {
+        public_key: signer.verifying_key(),
+        sensor_id: common::TEST_SENSOR_ID.into(),
+        tenant: TENANT.into(),
+    };
     for line in text.lines() {
         let v: serde_json::Value = serde_json::from_str(line).unwrap();
         assert_eq!(v["tenant"], TENANT, "{line}");
-        assert!(v.get("sig").is_none(), "{line}");
+        assert_eq!(v["sig"]["key_id"], signer.key_id(), "{line}");
+        let verified = chimera_event::signing::verify_record(line, |id| {
+            (id == signer.key_id()).then(|| enrolled.clone())
+        })
+        .unwrap_or_else(|e| panic!("{e}: {line}"));
+        assert_eq!(verified.key_id, signer.key_id());
     }
-    assert!(events.iter().all(|e| e.tenant == TENANT && e.sig.is_none()));
+    assert!(events.iter().all(|e| e.tenant == TENANT && e.sig.is_some()));
+    Validator::new().check_all(&events);
     // Control characters in attacker input are escaped in the spool, not written raw.
     assert!(!text.contains('\x1b'));
     assert_eq!(

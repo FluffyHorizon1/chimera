@@ -31,7 +31,7 @@ const T: Duration = Duration::from_secs(10);
 
 fn sensor() -> SensorInfo {
     SensorInfo {
-        sensor_id: "test-sensor".into(),
+        sensor_id: common::TEST_SENSOR_ID.into(),
         display_name: None,
         deployment_id: "test".into(),
         environment: Environment::Lab,
@@ -68,7 +68,12 @@ async fn flood(limits: LimitsConfig) -> (usize, usize, Arc<SpoolStats>) {
     };
     let (sink, rx) = EventSink::channel(32_768);
     let stats = Arc::new(SpoolStats::default());
-    let writer = tokio::spawn(run_writer(spool.clone(), rx, Arc::clone(&stats)));
+    let writer = tokio::spawn(run_writer(
+        spool.clone(),
+        rx,
+        Arc::clone(&stats),
+        common::test_signer(&dir.path().join("state")),
+    ));
     let mut common = Common::new("test-tenant".into(), sensor(), sink, 256, 8);
     common.set_admission(Arc::new(Admission::new(&limits)));
 
