@@ -123,9 +123,17 @@ possible and are removed on `event_id` by the SIEM. A crash or restart at any po
 moves past a record that was not confirmed.
 
 Lines that are skipped rather than shipped, and counted: not a `chimera.event/1` JSON object; over 64 KiB; a record
-of another sensor (`sensor.sensor_id` missing or not this sensor's, see [Device identity](#device-identity)); the
-unterminated last line of a spool file the sensor has finished with (crash mid-write). A line the sensor is still
-writing is never consumed.
+of another sensor (`sensor.sensor_id` missing or not this sensor's, see [Device identity](#device-identity)); a
+`production` record without a well-formed signature (see below); the unterminated last line of a spool file the sensor
+has finished with (crash mid-write). A line the sensor is still writing is never consumed.
+
+**Only signed records go to production ingest (#14).** A record whose `sensor.environment` is `production` is shipped
+only if it has a `sig` that is well formed: `alg` `ed25519`, a valid `key_id` (1-128 characters of `[A-Za-z0-9._:-]`)
+and a `value` that decodes as unpadded base64url to a 64-byte signature (`chimera_event::signing::check_sig_format`).
+Anything else is skipped, logged and counted in `skipped_unsigned_production`. The sensor signs every event (#57), so
+this should stay 0; alert on any increase. The shipper does not verify the signature itself: it has no key registry,
+and the SIEM verifies every production record against the key enrolled for its `sensor_id` and `tenant`. `lab`
+records may be unsigned and are shipped either way.
 
 ## Retention and the shipper cursor
 
@@ -201,6 +209,7 @@ The shipper carries no severity: the SIEM assigns severity when it maps an event
   the shipper forwards records as written; tests ship the signed test vectors and check them byte for byte. The one
   rewrite the shipper makes, legacy `omit` to `none`, would invalidate a signature, so it applies only to unsigned
   records from builds that predate signing. A signed record with `omit` (which no signing sensor writes) is skipped
-  and counted as invalid rather than rewritten.
+  and counted as invalid rather than rewritten. An unsigned `production` record is skipped before that rewrite is
+  considered.
 - **TLS options not mirrored.** The SIEM agent's CRL and OCSP-stapling options are not implemented; certificate
   pinning (`cert_pin_sha256`) and server-name checking are.

@@ -4,8 +4,8 @@
 //!   A crash, shutdown, write error or timeout before that leaves the cursor where it was, and the same records are
 //!   sent again after reconnecting (duplicates are possible; receivers deduplicate on `event_id`). No record is
 //!   skipped except those counted in [`ShipStats`] (not a `chimera.event/1` record, over 64 KiB, truncated tail of a
-//!   finished file, a record of another sensor, or a spool file deleted before it was shipped: by sensor retention without `ship_state_dir`, or
-//!   by its hard ceiling).
+//!   finished file, a record of another sensor, a production record without a well-formed signature, or a spool
+//!   file deleted before it was shipped: by sensor retention without `ship_state_dir`, or by its hard ceiling).
 //! - Batches respect all three SIEM limits: 64 KiB per record, 256 KiB per payload, 32 records.
 //! - Failures back off exponentially with jitter, up to `backoff_max_ms`.
 //! - The only outbound connections are the ones the [`Connector`] opens to the configured endpoint.
@@ -38,6 +38,8 @@ pub struct ShipStats {
     pub skipped_truncated: AtomicU64,
     /// Records of another sensor (`sensor.sensor_id` is not this sensor's identity), or without a `sensor_id`.
     pub skipped_foreign_sensor: AtomicU64,
+    /// `production` records without a well-formed `sig` (#14). The sensor signs every event, so alert on any increase.
+    pub skipped_unsigned_production: AtomicU64,
     pub missing_files: AtomicU64,
     pub normalised_omit: AtomicU64,
 }
@@ -134,6 +136,9 @@ pub async fn run<C: Connector>(
         stats
             .skipped_foreign_sensor
             .fetch_add(s.foreign_sensor, Ordering::Relaxed);
+        stats
+            .skipped_unsigned_production
+            .fetch_add(s.unsigned_production, Ordering::Relaxed);
         stats
             .missing_files
             .fetch_add(s.missing_files, Ordering::Relaxed);

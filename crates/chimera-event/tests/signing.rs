@@ -413,3 +413,32 @@ fn verifier_never_panics_on_mutated_input() {
         }
     }
 }
+
+#[test]
+fn check_sig_format_accepts_only_well_formed_sigs() {
+    use chimera_event::signing::check_sig_format;
+    let good = json!({"alg": "ed25519", "key_id": "ed25519:00112233445566778899aabbccddeeff", "value": "A".repeat(86)});
+    assert_eq!(check_sig_format(&good), Ok(()));
+    let mut bad = vec![
+        json!(null),
+        json!("sig"),
+        json!({}),
+        json!({"alg": "ed25519", "key_id": "k"}),
+    ];
+    for (field, value) in [
+        ("alg", json!("rsa")),
+        ("key_id", json!("")),
+        ("key_id", json!("bad key")),
+        ("value", json!("A".repeat(85))),
+        ("value", json!("A".repeat(87))),
+        ("value", json!(format!("{}+", "A".repeat(85)))),
+        ("value", json!(86)),
+    ] {
+        let mut v = good.clone();
+        v[field] = value;
+        bad.push(v);
+    }
+    for v in bad {
+        assert_eq!(check_sig_format(&v), Err(VerifyError::MalformedSig), "{v}");
+    }
+}

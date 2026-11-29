@@ -448,3 +448,52 @@ async fn deprecated_device_id_must_equal_the_derived_one() {
     let batches = siem.state.batches.lock().unwrap().clone();
     assert!(batches.iter().all(|b| b.device_id == device_id()));
 }
+
+#[tokio::test]
+async fn production_records_without_a_well_formed_sig_are_not_shipped() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../schemas/test-vectors/chimera.event.v1.sig.json"
+    ))
+    .unwrap();
+    let signed_production = vectors["vectors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["signed_event_line"].as_str().unwrap().to_owned())
+        .find(|l| l.contains(r#""environment":"production""#))
+        .unwrap();
+    let production = |seq: u32, sig: Option<serde_json::Value>| {
+        let mut v: serde_json::Value = serde_json::from_str(&event_line(seq)).unwrap();
+        v["sensor"]["environment"] = "production".into();
+        if let Some(sig) = sig {
+            v["sig"] = sig;
+        }
+        v.to_string()
+    };
+    let lab = event_line(0);
+    let pki = Pki::generate();
+    let siem = MockSiem::start(&pki).await;
+    let work = tempfile::tempdir().unwrap();
+    let spool = work.path().join("spool");
+    append(
+        &spool,
+        DAY1,
+        &[
+            lab.clone(),
+            production(1, None),
+            production(
+                2,
+                Some(serde_json::json!({"alg": "ed25519", "key_id": "k", "value": "short"})),
+            ),
+            signed_production.clone(),
+        ],
+    );
+
+    let run = start(siem.config(&pki, spool, work.path().join("state")));
+    assert!(wait_until(10, || siem.state.records().len() >= 2).await);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let stats = run.stop().await;
+    assert_eq!(siem.state.records(), [lab, signed_production]);
+    assert_eq!(ShipStats::get(&stats.skipped_unsigned_production), 2);
+    assert_eq!(ShipStats::get(&stats.skipped_invalid), 0);
+}
