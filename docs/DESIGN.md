@@ -1,0 +1,233 @@
+# Chimera design
+
+Status: draft for review. Owner decisions that are still open are collected in [Open questions](#open-questions).
+
+## 1. Purpose
+
+Chimera (also called Lure) is a deception grid. It runs decoy network services that look like real systems, records
+how attackers interact with them, and emits each interaction as a structured event.
+
+The events serve two goals:
+
+1. **Training data for a shared model.** Chimera collects *real, observed* attacker behaviour. Nothing it emits is
+   fabricated. Together with verified open sources, this data trains a private, non-public model (the "big brain",
+   not yet named). Every SecureSeaHorse SIEM deployment draws on that model to cut false positives and missed
+   threats on client networks.
+2. **High-confidence detection.** A decoy inside a client network has no legitimate users, so any interaction with it
+   is a strong signal. These events go to the client's SecureSeaHorse SIEM as alerts.
+
+Non-goals:
+
+- Chimera does not attack back, scan, or contact attacker infrastructure.
+- It does not emulate a full operating system.
+- It does not run attacker code.
+
+## 2. Safety model
+
+Decoys are exposed to hostile traffic on purpose, so they are built to give an attacker nothing to use. These rules
+are binding on every decoy:
+
+| Rule | How it is enforced |
+| --- | --- |
+| **No real shell or execution.** Attacker input is never executed, evaluated, interpreted as a path, or passed to an OS facility. | Decoys are pure state machines over bytes. There are no `std::process` calls and no filesystem access keyed on input. `unsafe_code` is forbidden workspace-wide. |
+| **No pivoting and no third-party harm.** A decoy never opens an outbound connection, resolves a name, or relays traffic. | Decoys only ever `accept()`. Deployment adds a default-deny egress firewall as a second layer (§7). |
+| **No reflection or amplification.** | Decoys use TCP only, with small fixed responses. They never echo attacker input back. |
+| **Bounded resources.** | Every limit has a default: concurrent sessions overall and per source IP, idle and total session time, bytes per session, line length, and login attempts. The event queue is bounded and drops (and counts) rather than blocking. The daily spool file has a size cap. |
+| **Captures are inert.** | Payloads are stored as escaped JSON strings, base64 and SHA-256. Nothing reads a captured payload back to act on it, and spool files are created without execute permission. |
+| **Safe logs.** | Operator logs print attacker strings with `Debug` escaping, so control characters cannot forge log lines or terminal escapes. |
+| **Safe defaults.** | Decoys bind to loopback unless the configuration says otherwise, and the default `environment` is `lab`. |
+
+Interaction level: this phase builds **low-interaction** decoys only. They capture the handshake, banners, credentials
+and pre-authentication input, and authentication always fails. A medium-interaction "emulated shell" (fake responses,
+still with no execution) yields richer data but also more risk and more fingerprinting surface, so it is deferred and
+needs a separate decision (Q6).
+
+## 3. Architecture
+
+```
+            hostile traffic
+                  │
+     ┌────────────▼────────────┐   chimera-sensor (one process per host)
+     │ decoy listeners          │   telnet (built), ssh-auth, http-admin, ... (planned)
+     │  bounded state machines  │
+     └────────────┬────────────┘
+                  │ Event (chimera.event/1), bounded channel, drop on full
+     ┌────────────▼────────────┐
+     │ spool writer             │   events-YYYY-MM-DD.jsonl, 0600, size cap,
+     │  + retention pruning     │   files older than retention_days deleted
+     └────────────┬────────────┘
+                  │ (phase 2) shipper: batched, sequenced, signed; mTLS
+     ┌────────────▼────────────┐
+     │ collector (SCS-run)      │──── pseudonymise / minimise ────► training store ─► big brain
+     └────────────┬────────────┘                                     (+ verified open sources)
+                  │ per-client routing
+                  ▼
+        SecureSeaHorse SIEM (client)  ◄──── model artefacts / scores from big brain
+```
+
+Crates:
+
+- `chimera-event` defines the event schema. It has no I/O and is shared by the sensor, shipper, collector and any
+  SIEM-side adapter.
+- `chimera-sensor` contains the decoys, the spool writer, retention, configuration and the `chimera-sensor` binary.
+- Later: `chimera-ship`, the shipper and collector protocol, and `chimera-siem`, the adapter to the SecureSeaHorse
+  agent protocol.
+
+The sensor writes to a local spool first, so a network or collector outage never loses data or stalls a decoy.
+
+## 4. Event schema (summary)
+
+The full specification is in `docs/EVENT_SCHEMA.md`, which lands with the first decoy. Events are JSON Lines, one
+object per line, UTF-8.
+
+```jsonc
+{
+  "schema": "chimera.event/1",
+  "event_id": "0193f1c2-…",          // UUIDv7, time-ordered
+  "ts": "2026-11-28T18:40:12.345Z",  // UTC, RFC 3339, ms
+  "sensor": { "sensor_id": "…", "deployment_id": "…", "environment": "production|lab",
+              "decoy": "telnet", "profile": "…", "software": "chimera-sensor 0.1.0" },
+  "session_id": "…",                 // UUIDv7, groups one connection
+  "seq": 2,                          // order within the session
+  "src": { "ip": "203.0.113.7", "port": 51234 },
+  "dst": { "ip": "198.51.100.2", "port": 23 },
+  "kind": "auth.attempt",
+  "data": { … kind-specific … }
+}
+```
+
+Kinds in v1:
+
+- `session.start`
+- `session.rejected` (over a limit)
+- `auth.attempt`
+- `session.end` (with duration, byte counts, end reason, client protocol fingerprint, and a bounded raw-input capture
+  with its hash)
+
+Design choices:
+
+- **`environment` separates real from test data at the source.** Lab and CI traffic is tagged `lab`, and the training
+  pipeline accepts only `production`. This keeps the "real data only" rule enforceable instead of a matter of
+  convention.
+- **Provenance in every record.** `sensor`, `software` and `schema` together make every training example traceable to
+  the deployment and code version that produced it.
+- **Versioning.** Additive fields keep `/1`. A removal, rename or change of meaning bumps the version. Consumers reject
+  unknown major versions.
+- **Mapping to the SIEM.** The SIEM's normalised bus is `CorrEvent {device_id, timestamp_ms, source, category,
+  severity, machine_ip, target_user, indicator, detail}`. Chimera events map onto it as follows:
+  - `source = "chimera"`
+  - `category = "deception.<kind>"`
+  - `machine_ip = src.ip`
+  - `target_user = username`
+  - `indicator = src.ip`
+  - `detail` = the compact JSON of the event
+
+  OCSF (on the SIEM's own roadmap) is a natural later export target, and the field names were chosen to map cleanly.
+
+## 5. Integration with SecureSeaHorse SIEM
+
+Findings from reading `SecureSeaHorseSIEM/server` (read-only):
+
+- The only live ingestion path is the agent protocol:
+  - TCP port 65432 with mutual TLS 1.2+.
+  - A binary v2 header (`0xDEADBEEF`, version, `msg_type`, length, HMAC-SHA256 keyed from TLS exported keying
+    material).
+  - Payloads are pipe- and newline-delimited text reports, for example `SESS|…`.
+  - The dispatch switch handles message types 0x00 to 0x07. 0x0A (`SIGMA_HIT`) is reserved, and 0x09 and 0x0B are
+    defined but unhandled.
+- The syslog ingestor (UDP 514, TLS 6514) is declared but not implemented.
+- The REST API has no ingest route.
+- Devices are keyed by an integer `device_id` and auto-register on first sight.
+- ML today is an in-process Extended Isolation Forest over seven telemetry features, plus a beaconing scorer.
+  Analyst dispositions are stored as future supervised labels.
+- The roadmap lists a v7.0 "deception / canary engine", per-tenant thresholds and an FP retraining loop (v5.3), and
+  OCSF normalisation.
+
+Proposed integration (phase 2, needs a SIEM-side change and Q3):
+
+- **Detection path:** Chimera speaks the existing agent protocol v2 as a new report type, for example `0x0C
+  DECEPTION`. The payload is a pipe-delimited report in the house style, or one compact `chimera.event/1` JSON line
+  per record. It reuses mTLS and the per-packet HMAC, so the SIEM gains no new unauthenticated listener. The handler
+  maps to `CorrEvent` (above) and raises an alert at high severity, because decoy hits are low-false-positive by
+  construction.
+- **Model path:** the big brain consumes the collector's training store, not the SIEM. The SIEM consumes the model's
+  outputs: thresholds, scores, IoC lists and, later, model weights. This covers both options in Q1, standalone or
+  in-SIEM.
+
+## 6. Data protection (UK GDPR)
+
+Captured source IP addresses, and some usernames and passwords, are personal data. A password may be a real person's
+credential taken from a breach list. Chimera's handling:
+
+- **Lawful basis.**
+  - Legitimate interests in network and information security. UK GDPR Recital 49 names this explicitly.
+  - SCS should record a Legitimate Interests Assessment and a DPIA before the first production deployment.
+- **Roles.** These need a decision (Q4) and must be written into client contracts:
+  - On a client network, the client is likely the controller and SCS the processor.
+  - For the shared training store, SCS is likely a controller in its own right, because data from many clients is
+    combined into one model.
+- **Minimisation.**
+  - Decoys record only what the protocol exchange contains, plus connection metadata.
+  - Capture is bounded in size.
+  - Password capture is configurable (`plain`, `sha256` or `omit`).
+- **Retention.**
+  - The local spool keeps identifiable raw events for `retention_days`, 30 by default. Daily files older than that
+    are deleted automatically at start-up and at each UTC day rollover.
+  - The collector and training store hold pseudonymised data only:
+    - The IP is replaced by a keyed HMAC, with the key held by SCS and rotated.
+    - Coarse context (/24 or /48, ASN, country) is kept as features.
+    - The clear IP stays only in the client's SIEM, under the client's own retention.
+  - Training sets record which pseudonymised records they used, so a deletion can be honoured on the next retrain.
+- **Security.**
+  - Spool files are owner-only (0600 on Unix).
+  - Transport to the collector uses mTLS (phase 2).
+  - Real captures are never committed to this repository or used in tests.
+- **Rights and transparency.**
+  - Requests from data subjects are rare and hard to verify for IP addresses.
+  - A documented process and a privacy notice entry are still needed.
+- **International transfers.** Client data leaving the UK, or collectors outside it, need a transfer mechanism (Q4).
+
+## 7. Deployment guidance (initial)
+
+- Run the sensor as an unprivileged user in a dedicated VM or container with nothing else on it.
+- Bind to a high port and forward 23→2323 with the host firewall, rather than running as root.
+- Apply a default-deny egress firewall. The sensor needs no outbound access until the shipper exists, and then only
+  to the collector.
+- Keep the decoy host apart from real assets: a separate VLAN or DMZ for internal decoys, and a separate cloud
+  account for internet-facing ones.
+- Set `environment = "production"` only on real deployments.
+
+## 8. Phases
+
+| Phase | Scope | Exit criteria |
+| --- | --- | --- |
+| **0. Foundation** (this pass) | Workspace, CI, design, event schema v1, Telnet low-interaction decoy, JSONL spool with retention. | Decoy records auth attempts end to end; tests and CI green. |
+| **1. More decoys** | SSH auth-only decoy (KEX, client version and HASSH-style fingerprint, credentials, always reject), HTTP admin-panel decoy, decoy profiles (banner sets), a per-source rate limit on event volume. | Three decoy types under one sensor; fuzzing of parsers. |
+| **2. Shipping and SIEM** | Shipper (batched, sequenced, signed, resumable, mTLS) and collector; SIEM agent-protocol adapter and SIEM-side `DECEPTION` handler; sensor health and tamper heartbeats. | Events visible as SIEM alerts in a lab SIEM; no loss across an outage. |
+| **3. Training pipeline** | Collector-side pseudonymisation and minimisation, training store, dataset versioning and lineage, feature extraction, ingestion of verified open sources (with licence and provenance checks), labelling with SIEM analyst dispositions. | A reproducible dataset build; DPIA signed off. |
+| **4. Grid operations** | Fleet configuration, decoy rotation and anti-fingerprinting, canary tokens and credentials, internal-network deployment templates. | Managed rollout to a pilot client. |
+
+## Open questions
+
+1. **Big brain placement.** Standalone service, or inside the SIEM? The design keeps either open (§5). This affects
+   whether model outputs ship as artefacts or as a scoring API.
+2. **Name.** The model is unnamed. Chimera and Lure are both in use for this tool, so which goes in the product
+   name?
+3. **SIEM change.** Is adding a `DECEPTION` message type to the agent protocol acceptable? The alternatives are to
+   implement the declared syslog ingestor and send CEF/RFC 5424, or to add an authenticated JSON ingest route. How
+   should sensors get a `device_id`?
+4. **GDPR roles and contracts.** Controller and processor split per client, SCS's controller role for the shared
+   store, the retention periods (30 days is a placeholder), the pseudonymisation key holder, and data residency for
+   collectors. Who owns the DPIA?
+5. **Credential capture default.** `plain` gives the most useful data, because common passwords are the signal, but
+   it stores possibly real third-party credentials. Hashing low-entropy passwords protects little, because they are
+   easy to reverse. The default is `plain` for now. Confirm, or switch to `sha256` or `omit`, perhaps per
+   environment.
+6. **Interaction level.** Should a later phase add a medium-interaction emulated shell (no execution) for
+   post-login behaviour, or stay low-interaction and get post-login data some other way?
+7. **Internal versus internet decoys.** Internal decoys on a client network will capture *internal* addresses that
+   may identify employees. Do those events go to the shared training store at all, or only to the client's SIEM?
+8. **Open sources.** Which feeds count as "verified", and do their licences allow training a commercial model?
+9. **Licence wording.** The SCS licence (copied from the qpuforge text; the atomforge copy was not available on the
+   build machine to compare) forbids using the Software to train ML models (§3(f)). That binds third parties, not
+   SCS, but confirm the wording suits a tool whose output is training data.
