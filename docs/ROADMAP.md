@@ -5,7 +5,7 @@ Status: draft for review. Owner: Chimera PM. Last updated 2026-11-29.
 This roadmap takes Chimera (codename Lure) from its current Phase 0 foundation to a release-ready sensor. It
 complements [`DESIGN.md`](DESIGN.md), which stays the source of truth for architecture, the safety model and data
 protection, and [`EVENT_SCHEMA.md`](EVENT_SCHEMA.md), which specifies the wire format. Each item below is tracked as a
-GitHub issue under the matching milestone.
+GitHub issue carrying the matching milestone label.
 
 Items marked **Owner decision** need a decision from the repository owner (Finnian Bond) before anyone acts on them:
 releases, deployments, repository settings or visibility, exposing decoys to the internet, and anything that costs
@@ -140,7 +140,7 @@ Decoys face hostile traffic on purpose. In addition to the binding rules in DESI
 - **Sandboxing.** Evaluate OS sandboxing for the sensor process (for example seccomp or Landlock on Linux) once the
   syscall surface is stable.
 - **No real credentials.** Decoy personas, banners and any planted credentials are synthetic. Nothing in the repo or a
-  decoy profile may be a working credential for any real system. Secret scanning runs in CI.
+  decoy profile may be a working credential for any real system.
 - **Egress control.** The sensor makes no outbound connections until the shipper exists, then only to the collector.
   Deployment guidance ships default-deny egress rules, and a test asserts the decoys never connect out.
 - **Bind defaults.** Listeners default to loopback. Binding to a non-loopback address must be an explicit,
@@ -154,18 +154,21 @@ Decoys face hostile traffic on purpose. In addition to the binding rules in DESI
 
 ### M0 Foundations & CI
 
+Issues: #5–#9 (label `M0 Foundations & CI`).
+
 Goal: one coherent `main`, a gating CI pipeline, and the agreed crate layout and schema types to build on.
 
 - Re-land the HTTP admin-panel decoy and shared decoy server (PR #3) on `main`, without dropping `docs/DESIGN.md`.
 - CI: add `cargo audit` and `cargo deny` (advisories, licences, bans, sources) with a checked-in `deny.toml`; keep
   `fmt --check`, `clippy -D warnings`, `test`.
 - CI hardening: pin actions by commit SHA, pin the toolchain (`rust-toolchain.toml`) and an MSRV, cache builds,
-  least-privilege workflow permissions, Dependabot for Cargo and Actions.
+  least-privilege workflow permissions.
 - Crate layout: decide and implement the workspace structure (section 2).
 - `chimera.event/1` schema types in `chimera-event`, agreed with the SIEM team (spec pending).
-- **Owner decision:** branch protection and required status checks on `main` (repository settings).
 
 ### M1 Event schema & SIEM integration
+
+Issues: #10–#14 (label `M1 Event schema & SIEM`).
 
 Goal: a published, machine-checkable schema and an agreed, authenticated path into the SIEM.
 
@@ -183,11 +186,13 @@ Goal: a published, machine-checkable schema and an agreed, authenticated path in
 
 ### M2 Decoy hardening & isolation
 
+Issues: #15–#24 (label `M2 Decoy hardening & isolation`).
+
 - Explicit opt-in and validation for non-loopback binds.
 - Per-source event-rate limits and event-volume budgets.
 - Hardened service unit and sandboxing evaluation for the sensor process.
 - Egress control: reference firewall rules and a no-outbound-connections test.
-- No-real-credentials policy and secret scanning in CI.
+- No-real-credentials policy and checks for decoy personas.
 - Review input validation and resource bounds in the Telnet and HTTP parsers.
 - Review spool storage permissions and handling on all supported platforms.
 - SSH auth-only decoy.
@@ -195,6 +200,8 @@ Goal: a published, machine-checkable schema and an agreed, authenticated path in
 - **Owner decision:** default password capture mode (DESIGN Q5).
 
 ### M3 Observability & configuration
+
+Issues: #25–#28 (label `M3 Observability & config`).
 
 - Structured logging: optional JSON output, consistent field names, attacker data always escaped.
 - Metrics endpoint (loopback by default): sessions, rejections, events written and dropped, queue depth, spool bytes.
@@ -204,6 +211,8 @@ Goal: a published, machine-checkable schema and an agreed, authenticated path in
 
 ### M4 Testing & fuzzing
 
+Issues: #29–#34 (label `M4 Testing & fuzzing`).
+
 - `cargo-fuzz` targets: Telnet and HTTP parsers, config parsing, event deserialisation.
 - Scheduled fuzzing in CI with a stored corpus.
 - End-to-end test of the sensor binary: start, connect, check spool output against the JSON Schema.
@@ -212,6 +221,8 @@ Goal: a published, machine-checkable schema and an agreed, authenticated path in
 - Load and soak tests for the session and event limits.
 
 ### M5 Security review & docs
+
+Issues: #35–#41 (label `M5 Security review & docs`).
 
 - Threat model (STRIDE) for sensor, spool, shipper and SIEM path.
 - Internal security review checklist, run before each release candidate. (This is an internal review, not an
@@ -225,6 +236,8 @@ Goal: a published, machine-checkable schema and an agreed, authenticated path in
 
 ### M6 Packaging & release-ready
 
+Issues: #42–#49 (label `M6 Packaging & release-ready`).
+
 - Release build profile, version stamping, reproducible builds.
 - Container image: minimal, non-root, read-only root filesystem.
 - Linux packaging with the hardened service unit.
@@ -234,7 +247,16 @@ Goal: a published, machine-checkable schema and an agreed, authenticated path in
 - **Owner decision:** first release, publishing channels and any registry or hosting costs.
 - **Owner decision:** first production or internet-facing deployment (pilot).
 
-## 7. Definition of production-ready
+## 7. Owner decisions: repository settings
+
+These are repository settings, so they are not tracked as issues. They are listed here for the owner:
+
+- Branch protection on `main` with required status checks (fmt, clippy, test, audit, deny).
+- Dependabot (version and security updates) for Cargo and GitHub Actions.
+- Secret scanning and push protection.
+- GitHub private vulnerability reporting (see the SECURITY.md issue).
+
+## 8. Definition of production-ready
 
 - `main` builds; CI (fmt, clippy, test, audit, deny) is required and green.
 - Schema published with JSON Schema, examples and compatibility tests; SIEM path agreed and demonstrated in a lab.
