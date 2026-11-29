@@ -231,7 +231,7 @@ pub fn suggested_severity(event: &Event) -> Severity {
         | EventBody::SessionRejected(_)
         | EventBody::SessionEnd(_)
         | EventBody::HttpRequest(_) => Severity::Low,
-        // PROVISIONAL (#123): a sensor-health signal, never a security one.
+        // #123 (agreed): a sensor-health signal for the SIEM's health view, never a security one.
         EventBody::SensorHealth(_) => Severity::Low,
         // Credential submission, or an attempt without a password (for example a user name only). Repeated
         // submissions are `high` only through the SIEM's repeat rules.
@@ -241,7 +241,7 @@ pub fn suggested_severity(event: &Event) -> Severity {
 
 /// Whether the event may feed SIEM correlation and alerting: only `production` events. `lab` events are stored and
 /// shown, never alerted on. (The SIEM additionally requires a verified signature, which it alone can check.)
-/// `sensor.health` (PROVISIONAL, #123) never feeds correlation, alerts or response.
+/// `sensor.health` (#123, agreed) never feeds correlation, alerts or response: it is shown in the SIEM's health view.
 pub fn feeds_correlation(event: &Event) -> bool {
     event.sensor.environment == Environment::Production
         && !matches!(event.body, EventBody::SensorHealth(_))
@@ -411,7 +411,7 @@ pub fn to_corr_event(event: &Event, device_id: i32) -> CorrEvent {
         EventBody::AuthAttempt(a) => prefix(&a.username.text, MAX_TARGET_USER_BYTES).to_owned(),
         _ => String::new(),
     };
-    // A sensor-wide event (PROVISIONAL, #123) involves no connection: no addresses to report.
+    // A sensor-wide event (#123) involves no connection: no addresses to report.
     let sensor_wide = matches!(event.body, EventBody::SensorHealth(_));
     let addr = |a: IpAddr| if sensor_wide { String::new() } else { ip(a) };
     CorrEvent {
@@ -498,8 +498,8 @@ pub fn mapping_table() -> Value {
              "meaning": "session summary"},
             {"kind": "http.request", "category": "deception.http.request", "severity": "low",
              "meaning": "HTTP request to a decoy (the SIEM's content rules may raise it, at most to medium); detail.target is the path only"},
-            {"kind": "sensor.health", "category": "deception.sensor.health", "severity": "low", "provisional": true,
-             "meaning": "PROVISIONAL (#123): sensor-wide counts of events the sensor lost; a sensor-health signal that never feeds correlation, alerts or response; machine_ip and indicator are empty"},
+            {"kind": "sensor.health", "category": "deception.sensor.health", "severity": "low", "field_rev": crate::SENSOR_HEALTH_FIELD_REV,
+             "meaning": "sensor-wide counts of events the sensor lost (#123, agreed, counter set field rev 1); a sensor-health signal for the SIEM's health view that never feeds correlation, alerts or response; machine_ip and indicator are empty"},
         ],
     })
 }

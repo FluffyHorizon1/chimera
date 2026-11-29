@@ -239,9 +239,9 @@
     },
     {
       "category": "deception.sensor.health",
+      "field_rev": 1,
       "kind": "sensor.health",
-      "meaning": "PROVISIONAL (#123): sensor-wide counts of events the sensor lost; a sensor-health signal that never feeds correlation, alerts or response; machine_ip and indicator are empty",
-      "provisional": true,
+      "meaning": "sensor-wide counts of events the sensor lost (#123, agreed, counter set field rev 1); a sensor-health signal for the SIEM's health view that never feeds correlation, alerts or response; machine_ip and indicator are empty",
       "severity": "low"
     }
   ],

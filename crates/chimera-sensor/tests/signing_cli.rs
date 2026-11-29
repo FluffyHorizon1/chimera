@@ -144,7 +144,8 @@ fn enrolment_record_rotation_and_verify() {
         chimera_event::EventBody::SessionStart(chimera_event::SessionStart {
             transport: chimera_event::Transport::Tcp,
         }),
-    );
+    )
+    .unwrap();
     let old_line = String::from_utf8(signer.sign_line(&event).unwrap()).unwrap();
     let spool = dir.path().join("events-2026-11-29.jsonl");
     std::fs::write(&spool, format!("{old_line}\n")).unwrap();

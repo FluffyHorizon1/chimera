@@ -15,8 +15,8 @@ use std::sync::Arc;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use chimera_event::{
-    AuthAttempt, CapturedText, EndReason, Endpoint, Event, EventBody, HttpBody, HttpHeader,
-    HttpRequest, HttpSummary, SensorInfo, SessionEnd, SessionStart, Transport,
+    AuthAttempt, CapturedText, EndReason, Endpoint, EventBody, HttpBody, HttpHeader, HttpRequest,
+    HttpSummary, SensorInfo, SessionEnd, SessionStart, Transport,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -518,17 +518,14 @@ impl<'a> Session<'a> {
     }
 
     fn emit(&mut self, body: EventBody) {
-        let event = Event::new(
-            self.decoy.common.tenant.clone(),
-            self.decoy.common.sensor.clone(),
-            self.id,
-            self.seq,
-            self.src,
-            self.dst,
-            body,
-        );
+        let event = self
+            .decoy
+            .common
+            .event(self.id, self.seq, self.src, self.dst, body);
         self.seq += 1;
-        self.decoy.common.emit(event);
+        if let Some(event) = event {
+            self.decoy.common.emit(event);
+        }
     }
 
     async fn send(&mut self, stream: &mut TcpStream, bytes: &[u8]) -> Step {

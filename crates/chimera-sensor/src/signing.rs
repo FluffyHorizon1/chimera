@@ -615,6 +615,7 @@ mod tests {
                 transport: Transport::Tcp,
             }),
         )
+        .unwrap()
     }
 
     fn enrolled(signer: &EventSigner) -> EnrolledKey {

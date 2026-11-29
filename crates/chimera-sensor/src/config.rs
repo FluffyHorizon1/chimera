@@ -34,7 +34,7 @@ pub struct Config {
     /// Local runtime metrics (#25). Off by default.
     #[serde(default)]
     pub metrics: MetricsConfig,
-    /// The sensor-wide `sensor.health` event (PROVISIONAL, #123). Off by default.
+    /// The sensor-wide `sensor.health` event (#123, agreed with the SIEM). Off by default.
     #[serde(default)]
     pub health: HealthConfig,
 }
@@ -78,13 +78,13 @@ impl MetricsConfig {
     }
 }
 
-/// `[health]`: the sensor-wide `sensor.health` event (PROVISIONAL, #123, pending SIEM agreement), which reports
+/// `[health]`: the sensor-wide `sensor.health` event (#123, agreed with the SIEM), which reports
 /// events the sensor lost that no `session.end` can report.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct HealthConfig {
     /// Write a `sensor.health` event at most this often, in seconds, when events were lost since the previous one
-    /// (and once more at shutdown). 0 (the default, while the event is provisional) turns it off; otherwise
+    /// (and once more at shutdown). 0 (the default) turns it off; otherwise
     /// 60..=86400.
     pub event_interval_secs: u64,
 }
@@ -458,7 +458,8 @@ pub const MAX_RAW_INPUT_BYTES: usize = 32 * 1024;
 /// Largest `profile` length. The profile is in every event, so it must stay small (#71).
 pub const MAX_PROFILE_LEN: usize = 64;
 
-/// Check a decoy `profile`: 1-64 characters of `[A-Za-z0-9._:-]`.
+/// Check a decoy `profile`: 1-64 characters of `[A-Za-z0-9._:-]`, and never the reserved
+/// [`chimera_event::SENSOR_WIDE`].
 fn check_profile(section: &str, profile: &str) -> Result<()> {
     ensure!(
         (1..=MAX_PROFILE_LEN).contains(&profile.len())
@@ -466,6 +467,11 @@ fn check_profile(section: &str, profile: &str) -> Result<()> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b)),
         "{section}.profile must be 1-{MAX_PROFILE_LEN} characters of [A-Za-z0-9._:-]"
+    );
+    ensure!(
+        profile != chimera_event::SENSOR_WIDE,
+        "{section}.profile \"{}\" is reserved for sensor-wide sensor.health events (#123)",
+        chimera_event::SENSOR_WIDE
     );
     Ok(())
 }

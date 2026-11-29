@@ -443,26 +443,26 @@ evaluate or interpolate them.
 
 ### `sensor.health`
 
-**PROVISIONAL** (#123, PR #128). A sensor-wide report of events the sensor lost that no `session.end` can report, so
-that the loss is visible in the event stream and not only in local counters. The SIEM has agreed the kind and the
-mapping below; the kind stays provisional until a follow-up adds a field-rev marker for the counter set, so the SIEM
-can whitelist it by revision (as for `events_dropped_oversized`). Off by default while provisional; enabled with
-`[health] event_interval_secs` (60 to 86400). The SIEM recommends turning it on by default with
-`event_interval_secs = 300` once the provisional marker comes off, because reports are sent only when a counter is
-non-zero; that default is an owner decision.
+**Agreed with the SIEM (#123, PR #128), counter set field rev 1.** A sensor-wide report of events the sensor lost
+that no `session.end` can report, so that the loss is visible in the event stream and not only in local counters.
+The SIEM whitelists the counter set by revision (as for `events_dropped_oversized`). Off by default; enabled with
+`[health] event_interval_secs` (60 to 86400; a value under 60 is refused).
 
 It is a sensor-health signal, not a security one. The SIEM maps it as `low`, category `deception.sensor.health`. It
 updates only the per-sensor health view (lab and production, labelled by `environment`) and never feeds correlation,
 alerts, response, or the source-prefix and fingerprint stores. An enrolled-key verification is required to update
 that view, as for every other event (see [SIEM_MAPPING.md](SIEM_MAPPING.md)).
 
-Envelope (any other combination with `kind: sensor.health` fails SIEM v5.2 strict parse):
+Envelope (exact; enforced when the sensor builds the event, by the JSON Schema and by strict parsing in
+`chimera-event`; any other combination with `kind: sensor.health` fails SIEM v5.2 strict parse):
 
 - `session_id`: one per sensor run (a new UUIDv7 at every start), shared by all of the run's `sensor.health`
   events. `seq` counts them from 0. The SIEM tracks `seq` per (`tenant`, `sensor_id`, `session_id`): a gap is shown
   as lost health report(s); a new `session_id` is shown as a sensor restart. Dedup is on `event_id` as usual.
 - `src` and `dst`: exactly `0.0.0.0:0`, because no connection is involved.
-- `sensor.decoy` and `sensor.profile`: exactly `sensor`.
+- `sensor.decoy` and `sensor.profile`: exactly `sensor`. This value is reserved: no decoy event uses it (a decoy
+  `profile` of `sensor` is refused by the configuration), and no decoy can emit `sensor.health`. A record that
+  breaks either rule fails validation.
 - Signed like every event (#57).
 
 When it is sent: at most once per `event_interval_secs`, only if at least one counter is non-zero, and once more at
@@ -470,12 +470,12 @@ shutdown after the queue is drained. It is written even when the day's spool fil
 (it is small and at most one per interval), so that size-cap drops are reported too. The SIEM stores at most one
 `sensor.health` per sensor per 60 s; excess reports are counted, flagged as a sensor-health anomaly, and not stored.
 
-`data` must have at least one of the five known counters below. An empty `data`, or one with only unknown members,
-fails SIEM v5.2 strict parse. Unknown members alongside known ones are ignored and noted in the health view, never
-stored as values. Until the field-rev marker is added, the SIEM cannot whitelist the counter set by revision.
+`data` must have at least one of the five known counters below: the sensor never sends a report without one, and
+an empty `data`, or one with only unknown members, fails validation and SIEM v5.2 strict parse. Unknown members
+alongside known ones are ignored and noted in the health view, never stored as values.
 
-Each counter is the number of events lost **since the previous `sensor.health` of the same run** (or since the
-start), a JSON integer from 1 to 2^32−1. Absent means 0 (never sent as 0). An explicit 0, a negative, a float, a
+Each counter is the number of events lost **since the previous written `sensor.health` of the same run** (or since
+the start), a JSON integer from 1 to 2^32−1. Absent means 0 (never sent as 0). An explicit 0, a negative, a float, a
 string or an out-of-range value fails strict parse and is not coerced. The counter saturates at 2^32−1 rather than
 wrapping; the SIEM shows a value of exactly 2^32−1 as saturated (`>= 4294967295`), not as an exact count. Counts are
 summed as deltas, which matches the sensor's carry-forward rule for lost reports:

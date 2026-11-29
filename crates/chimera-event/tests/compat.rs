@@ -237,42 +237,40 @@ fn cases() -> Vec<(&'static str, Event)> {
         .map(|(i, body)| {
             // Alternate the optional and enumerated envelope fields across records.
             let production = i % 2 == 1;
-            let mut event = Event::new(
-                "scs".into(),
-                sensor(
-                    if production {
-                        Environment::Production
-                    } else {
-                        Environment::Lab
-                    },
-                    (i % 3 != 2).then_some("lab-sensor-01"),
-                ),
-                session,
-                i as u32,
-                Endpoint {
-                    ip: if i % 4 == 3 {
-                        IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7))
-                    } else {
-                        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))
-                    },
-                    port: 51234,
+            let sensor = sensor(
+                if production {
+                    Environment::Production
+                } else {
+                    Environment::Lab
                 },
-                Endpoint {
-                    ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
-                    port: 2323,
-                },
-                body,
+                (i % 3 != 2).then_some("lab-sensor-01"),
             );
-            if matches!(event.body, EventBody::SensorHealth(_)) {
-                // Sensor-wide: no connection and no decoy.
-                let none = Endpoint {
-                    ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                    port: 0,
-                };
-                (event.src, event.dst) = (none, none);
-                event.sensor.decoy = chimera_event::SENSOR_WIDE.into();
-                event.sensor.profile = chimera_event::SENSOR_WIDE.into();
-            }
+            let mut event = match body {
+                // Sensor-wide: no connection and no decoy (#123).
+                EventBody::SensorHealth(health) => {
+                    Event::sensor_health("scs".into(), sensor, session, i as u32, health).unwrap()
+                }
+                body => Event::new(
+                    "scs".into(),
+                    sensor,
+                    session,
+                    i as u32,
+                    Endpoint {
+                        ip: if i % 4 == 3 {
+                            IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7))
+                        } else {
+                            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))
+                        },
+                        port: 51234,
+                    },
+                    Endpoint {
+                        ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
+                        port: 2323,
+                    },
+                    body,
+                )
+                .unwrap(),
+            };
             event.event_id =
                 Uuid::parse_str(&format!("01a22379-f97e-70d0-aba1-66dd24317{i:03x}")).unwrap();
             event.ts = ts;

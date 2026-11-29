@@ -52,9 +52,9 @@ Alert on any increase of `events_dropped_total` with `reason` `error` or `oversi
 of `retention_pruned_unshipped_files_total`; `queue_full` and `daily_cap` drops mean the sensor is overloaded or the
 cap is too small.
 
-### The `sensor.health` event (PROVISIONAL)
+### The `sensor.health` event
 
-With `[health] event_interval_secs` set (60 to 86400; off by default while the event is provisional, #123), the
+With `[health] event_interval_secs` set (60 to 86400; off by default, #123, agreed with the SIEM), the
 sensor also reports lost events in its own event stream as `sensor.health` events, which reach the SIEM like any
 other event. Each one carries the drops since the previous report: queue full, daily cap, errors, oversized drops no
 `session.end` reports, and budget drops. The SIEM has agreed the mapping (`low`, `deception.sensor.health`, health
