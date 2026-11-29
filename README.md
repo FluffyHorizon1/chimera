@@ -58,5 +58,7 @@ Spool files contain personal data (attacker IP addresses). Never commit them.
 
 ## Licence
 
-Copyright (c) 2026 Secured Cyber Solutions Ltd. All rights reserved. Proprietary; see [LICENSE](LICENSE) and
-[NOTICE](NOTICE).
+Copyright (c) 2026 Secured Cyber Solutions Ltd.
+
+Licensed under the Apache License, Version 2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE). The software is
+provided "as is", without warranties or conditions of any kind, as set out in the licence.

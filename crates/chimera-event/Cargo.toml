@@ -3,7 +3,7 @@ name = "chimera-event"
 description = "Chimera event schema: the structured records decoys emit"
 version.workspace = true
 edition.workspace = true
-license-file.workspace = true
+license.workspace = true
 publish.workspace = true
 repository.workspace = true
 

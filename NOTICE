@@ -1,9 +1,8 @@
 chimera
-Copyright (c) 2026 Secured Cyber Solutions Ltd. All rights reserved.
+Copyright (c) 2026 Secured Cyber Solutions Ltd.
 
-This repository is proprietary software of Secured Cyber Solutions Ltd, licensed under the
-Secured Cyber Solutions Proprietary Software Licence v1.0 (see LICENSE).
-SPDX-License-Identifier: LicenseRef-SCS-Proprietary-1.0
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+SPDX-License-Identifier: Apache-2.0
 
 Third-party components
 ----------------------

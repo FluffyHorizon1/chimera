@@ -28,7 +28,7 @@ allow = [
 ]
 confidence-threshold = 0.8
 
-# Workspace crates are proprietary (see LICENSE and NOTICE) and unpublished (`publish = false`), so cargo-deny does not
+# Workspace crates are Apache-2.0 (see LICENSE and NOTICE) and unpublished (`publish = false`), so cargo-deny does not
 # license-check them.
 [licenses.private]
 ignore = true

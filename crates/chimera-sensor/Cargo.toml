@@ -3,7 +3,7 @@ name = "chimera-sensor"
 description = "Chimera sensor: decoy services that record attacker interactions as structured events"
 version.workspace = true
 edition.workspace = true
-license-file.workspace = true
+license.workspace = true
 publish.workspace = true
 repository.workspace = true
 

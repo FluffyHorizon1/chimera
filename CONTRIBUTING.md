@@ -5,11 +5,11 @@ Thank you for helping with chimera. This repository is a **Rust (edition 2024) C
 
 ## Licence
 
-Copyright (c) 2026 Secured Cyber Solutions Ltd. All rights reserved.
+Copyright (c) 2026 Secured Cyber Solutions Ltd.
 
-chimera is proprietary software, licensed under the [Secured Cyber Solutions Proprietary Software Licence v1.0](LICENSE). It is **not open source**: no use, copying, modification or distribution is permitted without written permission from SCS. Third-party components are listed in [NOTICE](NOTICE).
+chimera is licensed under the [Apache License, Version 2.0](LICENSE). Third-party components are listed in [NOTICE](NOTICE).
 
-By contributing, you confirm that you have the right to submit the change and that SCS may use it under that licence.
+By contributing, you confirm that you have the right to submit the change and agree that it is licensed under the Apache License, Version 2.0 (section 5 of the licence).
 
 ## Branch and pull-request workflow
 

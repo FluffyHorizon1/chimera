@@ -228,6 +228,4 @@ credential taken from a breach list. Chimera's handling:
 7. **Internal versus internet decoys.** Internal decoys on a client network will capture *internal* addresses that
    may identify employees. Do those events go to the shared training store at all, or only to the client's SIEM?
 8. **Open sources.** Which feeds count as "verified", and do their licences allow training a commercial model?
-9. **Licence wording.** The SCS licence (copied from the qpuforge text; the atomforge copy was not available on the
-   build machine to compare) forbids using the Software to train ML models (§3(f)). That binds third parties, not
-   SCS, but confirm the wording suits a tool whose output is training data.
+9. **Licence wording.** *Resolved (chimera#40):* the project is licensed under Apache-2.0.
