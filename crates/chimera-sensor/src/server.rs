@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chimera_event::{EndReason, Endpoint, Event, EventBody, SensorInfo, SessionRejected};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -208,8 +208,8 @@ pub(crate) async fn stopped(shutdown: &mut watch::Receiver<bool>) {
 ///
 /// A peer that stops reading fills the socket buffers and would otherwise block the write forever, holding a session
 /// slot and delaying sensor shutdown. A write that cannot finish in time ends the session like a read that times out.
-pub(crate) async fn write_bounded(
-    stream: &mut TcpStream,
+pub(crate) async fn write_bounded<W: AsyncWrite + Unpin>(
+    stream: &mut W,
     bytes: &[u8],
     idle: Duration,
     deadline: Instant,
@@ -245,23 +245,19 @@ pub(crate) async fn pause_until(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, DuplexStream};
 
-    /// A connected pair whose client side never reads.
-    async fn pair() -> (TcpStream, TcpStream) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap())
-            .await
-            .unwrap();
-        let (server, _) = listener.accept().await.unwrap();
-        (server, client)
+    /// An in-memory pair with a 1 KiB buffer whose reading side is never read, so a larger write stalls the same way
+    /// on every platform (loopback TCP buffers differ widely between them).
+    fn pair() -> (DuplexStream, DuplexStream) {
+        tokio::io::duplex(1024)
     }
 
-    // More than any loopback socket buffers hold, so the write must stall once the peer stops reading.
-    const STALL: usize = 64 * 1024 * 1024;
+    const STALL: usize = 64 * 1024;
 
     #[tokio::test]
     async fn a_peer_that_never_reads_cannot_stall_a_write_past_the_idle_timeout() {
-        let (mut server, _client) = pair().await;
+        let (mut server, _client) = pair();
         let (_stop, mut shutdown) = watch::channel(false);
         let bytes = vec![b'x'; STALL];
         let started = Instant::now();
@@ -279,7 +275,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_stalled_write_ends_at_the_session_deadline() {
-        let (mut server, _client) = pair().await;
+        let (mut server, _client) = pair();
         let (_stop, mut shutdown) = watch::channel(false);
         let bytes = vec![b'x'; STALL];
         let started = Instant::now();
@@ -305,7 +301,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_ends_a_stalled_write_and_a_pause() {
-        let (mut server, _client) = pair().await;
+        let (mut server, _client) = pair();
         let (stop, mut shutdown) = watch::channel(false);
         let bytes = vec![b'x'; STALL];
         let far = Instant::now() + Duration::from_secs(60);
@@ -332,7 +328,7 @@ mod tests {
 
     #[tokio::test]
     async fn small_writes_and_pauses_complete() {
-        let (mut server, mut client) = pair().await;
+        let (mut server, mut client) = pair();
         let (_stop, mut shutdown) = watch::channel(false);
         let deadline = Instant::now() + Duration::from_secs(10);
         write_bounded(
@@ -345,9 +341,7 @@ mod tests {
         .await
         .unwrap();
         let mut buf = [0u8; 5];
-        tokio::io::AsyncReadExt::read_exact(&mut client, &mut buf)
-            .await
-            .unwrap();
+        client.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"hello");
         pause_until(Instant::now() + Duration::from_millis(10), &mut shutdown)
             .await
