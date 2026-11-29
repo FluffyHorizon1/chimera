@@ -215,3 +215,18 @@ New-NetFirewallRule -DisplayName "Chimera sensor: no outbound" -Direction Outbou
 
 The firewall is stateful, so the sensor's replies to inbound decoy sessions are still allowed. Inbound rules for the
 decoy ports are part of the exposure decision and are not shown here.
+
+## What the sensor stores, and for how long (#58)
+
+Everything the sensor captures is inside signed JSON events in the spool (`spool.dir`), with owner-only
+permissions. There is no other data store, and the sensor never writes captured input to separate files. See
+[ADR 0005](adr/0005-decoy-artifacts.md) for the decisions.
+
+- **Credentials:** a keyed hash (HMAC-SHA256) and the length by default; never the password unless
+  `capture.password = "plain"` is set for an approved lab exercise (#24).
+- **Session input:** the length and the keyed hash; the bytes only under `plain`.
+- **HTTP requests:** method, path, selected headers (credential-bearing values withheld) and the body length and
+  keyed hash. Never the body or cookies.
+- **Artifacts:** no uploaded files and no downloaded payloads. Decoys never fetch a URL they are sent.
+- **Retention:** spool files are deleted after `spool.retention_days` (30 by default). Unshipped events are kept at
+  most 60 days when shipping is enabled.
