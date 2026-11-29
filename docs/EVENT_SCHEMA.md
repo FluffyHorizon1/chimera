@@ -345,7 +345,7 @@ the README ("Credential capture").
 Known-answer values, for checking another implementation. The key is **TEST-ONLY** (the bytes `0x00` to `0x1f`)
 and must never be used in a deployment:
 
-| Key (hex) | Password bytes | `length` | `hmac_sha256` |
+| TEST-ONLY key (hex) | Password bytes | `length` | `hmac_sha256` |
 | --- | --- | --- | --- |
 | `000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f` | `hunter2` | 7 | `8629d712da366318588317f3f98c728c71d4819f843d95db8803c019c561c1e7` |
 | same | `pässwörd` (UTF-8) | 10 | `c2d786a6125fad443fe25e59a477ece9ba1ba167b354453317f7ebf36c216f7a` |

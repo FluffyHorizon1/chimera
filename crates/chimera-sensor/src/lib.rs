@@ -19,6 +19,7 @@ pub mod http;
 pub mod identity;
 pub mod key;
 pub mod limits;
+pub mod persona;
 pub mod privilege;
 pub mod redact;
 pub mod server;

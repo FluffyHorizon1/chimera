@@ -14,6 +14,7 @@ use crate::bind::{self, ExposedListener};
 use crate::capture::PasswordPolicy;
 use crate::identity;
 use crate::key;
+use crate::persona;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -154,6 +155,11 @@ impl HttpConfig {
                         .all(|b| (b' '..=b'~').contains(&b) && !b"<>&\"'\\".contains(&b)),
                 "{name} must be 1-64 printable ASCII characters without <>&\"'\\"
             );
+            if let Some(why) = persona::credential_like(value) {
+                bail!(
+                    "{name} {why}; decoy persona text must never carry credentials or secrets (issue #19)"
+                );
+            }
         }
         Ok(())
     }
@@ -606,6 +612,16 @@ impl TelnetConfig {
                 .any(|c| c.is_control() && c != '\n' && c != '\t'),
             "telnet.banner must not contain control characters other than newline and tab"
         );
+        for (name, value) in [
+            ("telnet.hostname", &self.hostname),
+            ("telnet.banner", &self.banner),
+        ] {
+            if let Some(why) = persona::credential_like(value) {
+                bail!(
+                    "{name} {why}; decoy persona text must never carry credentials or secrets (issue #19)"
+                );
+            }
+        }
         Ok(())
     }
 }
@@ -849,6 +865,28 @@ mod tests {
         assert!(err.contains("half of spool.max_daily_bytes"), "{err}");
         parse(&format!(
             "{base}[spool]\nmax_daily_bytes = 4194304\n[limits]\nsource_burst_bytes = 65536\nsource_bytes_per_day = 1048576\n"
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn persona_text_must_not_carry_credentials() {
+        let base = "[sensor]\nname = \"lab-01\"\ndeployment_id = \"scs-lab\"\ntenant = \"scs\"\n";
+        for (section, field, value) in [
+            ("telnet", "banner", "Default password: admin"),
+            ("telnet", "banner", "API key: see sticker"),
+            ("telnet", "hostname", "admin-token-01"),
+            ("http", "title", "admin:admin@router"),
+            ("http", "server_header", "httpd pass 1234"),
+        ] {
+            let err = parse(&format!("{base}[{section}]\n{field} = \"{value}\"\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(&format!("{section}.{field}")), "{err}");
+            assert!(err.contains("issue #19"), "{err}");
+        }
+        parse(&format!(
+            "{base}[telnet]\nhostname = \"edge-gw-01\"\nbanner = \"Authorised use only.\"\n[http]\ntitle = \"Admin Console\"\n"
         ))
         .unwrap();
     }

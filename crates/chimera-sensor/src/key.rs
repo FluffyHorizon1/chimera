@@ -172,6 +172,7 @@ mod tests {
         let path = write(dir.path(), "k", &format!("  {TEST_ONLY_KEY_HEX}\n"));
         let key = load_key_file(&path, KEY_ID).unwrap();
         assert_eq!(key.key_id(), KEY_ID);
+        // HMAC of "hunter2" under the TEST-ONLY key (docs/EVENT_SCHEMA.md).
         assert_eq!(
             key.hmac_hex(b"hunter2"),
             "8629d712da366318588317f3f98c728c71d4819f843d95db8803c019c561c1e7"
