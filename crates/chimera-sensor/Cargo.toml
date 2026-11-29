@@ -14,7 +14,6 @@ workspace = true
 chimera-event = { workspace = true }
 anyhow = { workspace = true }
 base64 = { workspace = true }
-chrono = { workspace = true }
 clap = { workspace = true }
 getrandom = { workspace = true }
 hmac = { workspace = true }
@@ -27,6 +26,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 zeroize = { workspace = true }
+time = { workspace = true }
 
 [dev-dependencies]
 boon = { workspace = true }

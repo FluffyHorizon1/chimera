@@ -23,7 +23,11 @@ fn golden_fixture_parses() {
     assert_eq!(event.seq, 1);
     assert_eq!(event.src.ip.to_string(), "203.0.113.7");
     assert_eq!(event.dst.port, 2323);
-    assert_eq!(event.ts.to_rfc3339(), "2026-11-28T18:45:26.014+00:00");
+    assert_eq!(
+        chimera_event::timestamp::format_rfc3339_millis(event.ts),
+        "2026-11-28T18:45:26.014Z"
+    );
+    assert_eq!(event.ts.unix_timestamp_nanos(), 1_795_891_526_014_000_000);
     match &event.body {
         EventBody::AuthAttempt(a) => {
             assert_eq!(a.username.text, "root");
@@ -121,4 +125,28 @@ fn unknown_kind_is_reported_as_skippable() {
         Event::from_json(&line),
         Err(ParseError::UnknownKind(k)) if k == "auth.success"
     ));
+}
+
+/// #51: every published example keeps its exact `ts` bytes through a parse and re-serialise.
+#[test]
+fn published_examples_round_trip_ts_byte_for_byte() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/examples");
+    let mut seen = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let original: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let event = Event::from_json(&serde_json::to_string(&original).unwrap())
+            .unwrap_or_else(|e| panic!("{}: {e:?}", path.display()));
+        let again = serde_json::to_value(&event).unwrap();
+        assert_eq!(again["ts"], original["ts"], "{}", path.display());
+        let ts = again["ts"].as_str().unwrap();
+        assert_eq!(ts.len(), 24, "{ts}");
+        assert!(ts.ends_with('Z'), "{ts}");
+        seen += 1;
+    }
+    assert!(seen >= 5, "expected the published examples, saw {seen}");
 }

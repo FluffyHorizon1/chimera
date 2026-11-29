@@ -22,7 +22,6 @@ chimera-event = { path = "crates/chimera-event" }
 anyhow = "1"
 base64 = "0.22"
 boon = "0.6"
-chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 clap = { version = "4", features = ["derive"] }
 # Test-vector generation only (already in the tree through ed25519-dalek).
 curve25519-dalek = "5"
@@ -37,6 +36,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
+time = { version = "0.3", default-features = false, features = ["std", "parsing"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "0.8"

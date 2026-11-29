@@ -165,7 +165,7 @@ impl Session for SiemSession {
         let seq = self.ping_seq;
         self.ping_seq = self.ping_seq.wrapping_add(1);
         let ping = Heartbeat {
-            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+            timestamp_ms: chimera_event::timestamp::unix_millis_now(),
             device_id: self.device_id,
             seq,
         }

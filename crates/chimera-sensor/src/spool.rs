@@ -15,8 +15,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use chimera_event::spool::cursor;
+use chimera_event::timestamp::today_utc;
 use chimera_event::{Event, MAX_EVENT_BYTES};
-use chrono::{Days, NaiveDate, Utc};
+use time::Date;
 use tokio::fs::{File, OpenOptions};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
@@ -49,11 +50,11 @@ pub struct SpoolStats {
     pub ship_cursor_errors: AtomicU64,
 }
 
-pub fn file_name(date: NaiveDate) -> String {
+pub fn file_name(date: Date) -> String {
     chimera_event::spool::file_name(date)
 }
 
-fn parse_file_date(name: &str) -> Option<NaiveDate> {
+fn parse_file_date(name: &str) -> Option<Date> {
     chimera_event::spool::parse_file_name(name)
 }
 
@@ -143,7 +144,7 @@ pub struct PruneReport {
 
 struct SpoolFile {
     path: PathBuf,
-    date: NaiveDate,
+    date: Date,
     bytes: u64,
 }
 
@@ -175,7 +176,7 @@ fn read_cursor(state_dir: &Path) -> CursorStatus {
 ///
 /// The cursor only moves forward, so reading a slightly stale cursor while the shipper commits is conservative. A
 /// failed deletion is reported and retried at the next run rather than aborting the run.
-pub fn prune(dir: &Path, today: NaiveDate, policy: &RetentionPolicy) -> io::Result<PruneReport> {
+pub fn prune(dir: &Path, today: Date, policy: &RetentionPolicy) -> io::Result<PruneReport> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
@@ -194,7 +195,7 @@ pub fn prune(dir: &Path, today: NaiveDate, policy: &RetentionPolicy) -> io::Resu
     }
     files.sort_by(|a, b| a.date.cmp(&b.date).then_with(|| a.path.cmp(&b.path)));
 
-    let cutoff = today.checked_sub_days(Days::new(u64::from(policy.retention_days)));
+    let cutoff = today.checked_sub(time::Duration::days(i64::from(policy.retention_days)));
     let mut report = PruneReport {
         deleted: Vec::new(),
         held: Vec::new(),
@@ -214,10 +215,10 @@ pub fn prune(dir: &Path, today: NaiveDate, policy: &RetentionPolicy) -> io::Resu
     report.cursor = read_cursor(&ship.state_dir);
     // Files dated on or after `first_unshipped` are not fully shipped.
     let first_unshipped = match &report.cursor {
-        CursorStatus::At(Some(name)) => parse_file_date(name).unwrap_or(NaiveDate::MIN),
-        _ => NaiveDate::MIN,
+        CursorStatus::At(Some(name)) => parse_file_date(name).unwrap_or(Date::MIN),
+        _ => Date::MIN,
     };
-    let hard_cutoff = today.checked_sub_days(Days::new(u64::from(ship.unshipped_max_days)));
+    let hard_cutoff = today.checked_sub(time::Duration::days(i64::from(ship.unshipped_max_days)));
 
     let mut kept = Vec::new();
     for f in files {
@@ -278,7 +279,7 @@ fn create_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-async fn open_day(dir: &Path, date: NaiveDate) -> io::Result<(File, u64)> {
+async fn open_day(dir: &Path, date: Date) -> io::Result<(File, u64)> {
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
@@ -289,7 +290,7 @@ async fn open_day(dir: &Path, date: NaiveDate) -> io::Result<(File, u64)> {
 }
 
 fn apply_retention(dir: &Path, policy: &RetentionPolicy, stats: &SpoolStats) {
-    match prune(dir, Utc::now().date_naive(), policy) {
+    match prune(dir, today_utc(), policy) {
         Ok(report) => log_report(&report, policy, stats),
         Err(e) => tracing::warn!(error = %e, "retention: pruning failed"),
     }
@@ -397,7 +398,7 @@ pub fn within_event_limit(line: &[u8]) -> bool {
 }
 
 struct Day {
-    date: NaiveDate,
+    date: Date,
     file: File,
     len: u64,
     cap_warned: bool,
@@ -432,7 +433,7 @@ pub async fn run_writer(
                 continue;
             }
         }
-        let today = Utc::now().date_naive();
+        let today = today_utc();
         if day.as_ref().is_none_or(|d| d.date != today) {
             if let Some(mut old) = day.take() {
                 old.file.flush().await?;
@@ -497,8 +498,8 @@ pub async fn run_writer(
 mod tests {
     use super::*;
 
-    fn date(s: &str) -> NaiveDate {
-        NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    fn date(s: &str) -> Date {
+        chimera_event::timestamp::parse_date(s).unwrap()
     }
 
     #[test]
@@ -537,7 +538,7 @@ mod tests {
                 ));
             }
             std::fs::write(dir.join(file_name(d)), text).unwrap();
-            d = d.succ_opt().unwrap();
+            d = d.next_day().unwrap();
         }
     }
 
@@ -891,7 +892,7 @@ mod tests {
             for _ in 0..200 {
                 store_cursor(&writer_state, Some(&file_name(d)));
                 if d < date("2026-10-25") {
-                    d = d.succ_opt().unwrap();
+                    d = d.next_day().unwrap();
                 }
             }
         });
