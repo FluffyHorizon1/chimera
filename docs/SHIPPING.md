@@ -156,6 +156,21 @@ backoff and jitter and resends from the last committed cursor, with the same `ba
 possible and are removed on `event_id` by the SIEM. A crash or restart at any point loses nothing: the cursor never
 moves past a record that was not confirmed.
 
+**Confirmation level (#64): read-level, accepted for production.** The SIEM side and Chimera agreed on #10 and #75
+that `0x0D` has no application-level acknowledgement, as for `0x0C`. Production relies on read-level confirmation
+(the pong above) plus the SIEM's end-to-end check on `batch_seq`:
+
+- A batch that is not confirmed is never committed. It is resent unchanged, with the same `batch_seq`, and the SIEM
+  deduplicates its records on `event_id`. So a resend never creates a gap.
+- A gap (a jump forward in `batch_seq`) can only mean the SIEM read and confirmed a batch that it then failed to
+  process. The SIEM raises a data-loss alert for that device, so such a loss is detected rather than silent.
+- A lower `batch_seq` means the shipper's state was reset; the SIEM re-baselines without an alert.
+
+The mock-SIEM tests cover a confirmed batch, an unconfirmed batch (connection lost, or kept open with no pong until
+the ack timeout) and the resulting duplicate. They also check that `batch_seq` stays gap-free and always carries the
+same records. If the SIEM later offers an ingest-level acknowledgement, the shipper would advance the cursor only on
+that confirmation, a change confined to `transport.rs`.
+
 Lines that are skipped rather than shipped, and counted: not a `chimera.event/1` JSON object; over 64 KiB; a record
 of another sensor (`sensor.sensor_id` missing or not this sensor's, see [Device identity](#device-identity)); a
 `production` record without a well-formed signature (see below); the unterminated last line of a spool file the sensor
@@ -232,8 +247,9 @@ The shipper carries no severity: the SIEM assigns severity when it maps an event
 
 - **SIEM handler.** No released SIEM ingests `0x0D` yet; the payload format above is Chimera's proposal pending the
   handler (SecureSeaHorseSIEM#28).
-- **Confirmation is "read by the SIEM", not "ingested".** Without an application ACK, a SIEM that reads a batch and
-  then fails to process it cannot tell the shipper.
+- **Confirmation is "read by the SIEM", not "ingested"** (accepted, #64). A SIEM that reads a batch and then fails to
+  process it cannot tell the shipper. The loss is still detected, as a `batch_seq` gap that the SIEM alerts on
+  (see [Delivery](#delivery-at-least-once)), but the shipper cannot resend that batch.
 - **Retention ceiling.** With `[spool] ship_state_dir` set, retention keeps unshipped files (see above), but an outage
   longer than the hard ceiling (`unshipped_max_days`, `max_total_bytes`) still deletes unshipped data, loudly and
   counted. Without `ship_state_dir`, retention is by age only.

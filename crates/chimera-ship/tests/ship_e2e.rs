@@ -497,3 +497,69 @@ async fn production_records_without_a_well_formed_sig_are_not_shipped() {
     assert_eq!(ShipStats::get(&stats.skipped_unsigned_production), 2);
     assert_eq!(ShipStats::get(&stats.skipped_invalid), 0);
 }
+
+/// #64: read-level confirmation, as accepted for production. Confirmed batches commit and advance `batch_seq` by
+/// exactly one; a batch the SIEM read but never confirmed (no pong, connection left open) is not committed: after
+/// the ack timeout it is resent unchanged, with the same `batch_seq`, so the SIEM sees a duplicate (deduplicated on
+/// `event_id`) and never a gap. A gap in `batch_seq` therefore only ever means a batch was committed but not
+/// processed, which the SIEM alerts on.
+#[tokio::test]
+async fn confirmed_unconfirmed_and_duplicate_batches_keep_batch_seq_gap_free() {
+    let pki = Pki::generate();
+    let siem = MockSiem::start(&pki).await;
+    siem.state.behaviour.lock().unwrap().silent_after_batch = 1;
+    let work = tempfile::tempdir().unwrap();
+    let spool = work.path().join("spool");
+    let lines: Vec<String> = (0..70).map(event_line).collect();
+    append(&spool, DAY1, &lines);
+
+    let mut config = siem.config(&pki, spool.clone(), work.path().join("state"));
+    config.ship.ack_timeout_secs = 1;
+    let run = start(config);
+    let want: HashSet<String> = event_ids(&lines).into_iter().collect();
+    assert!(
+        wait_until(15, || {
+            event_ids(&siem.state.records())
+                .into_iter()
+                .collect::<HashSet<_>>()
+                == want
+        })
+        .await
+    );
+    let stats = run.stop().await;
+    assert!(ShipStats::get(&stats.delivery_failures) >= 1);
+
+    let batches = siem.state.batches.lock().unwrap().clone();
+    // The unconfirmed first batch was sent again, byte for byte, under the same batch_seq.
+    let first = &batches[0];
+    let resends: Vec<_> = batches
+        .iter()
+        .filter(|b| b.batch_seq == first.batch_seq)
+        .collect();
+    assert!(resends.len() >= 2, "{batches:?}");
+    for b in &resends {
+        assert_eq!(b.records, first.records);
+    }
+    // Every batch_seq always carries the same records, and the distinct values are consecutive: no gap.
+    let mut by_seq = std::collections::BTreeMap::new();
+    for b in &batches {
+        let prev = by_seq.insert(b.batch_seq, b.records.clone());
+        if let Some(prev) = prev {
+            assert_eq!(
+                prev, b.records,
+                "batch_seq {} reused for other records",
+                b.batch_seq
+            );
+        }
+    }
+    let seqs: Vec<u64> = by_seq.keys().copied().collect();
+    for w in seqs.windows(2) {
+        assert_eq!(w[1], w[0] + 1, "gap in batch_seq: {seqs:?}");
+    }
+    // Every event was delivered in exactly one distinct batch.
+    let distinct: Vec<String> = by_seq.values().flatten().cloned().collect();
+    assert_eq!(event_ids(&distinct).len(), lines.len());
+    // The committed cursor matches the last distinct batch_seq.
+    let committed = state::load(&work.path().join("state")).unwrap();
+    assert_eq!(committed.next_batch_seq, *seqs.last().unwrap() + 1);
+}
