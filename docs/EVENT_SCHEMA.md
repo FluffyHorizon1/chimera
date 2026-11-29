@@ -50,7 +50,9 @@ Agreed with the SIEM side (#8) and enforced by the sensor since #71:
   `stopped` summary, for the metrics endpoint in #25), with a rate-limited warning (at most one a minute, with the
   number dropped) that names the kind, the session and the size, never the content. Cutting a signed line would
   invalidate its signature. The session's `session.end` reports the drops in the event stream as
-  `events_dropped_oversized` (PROVISIONAL, #86).
+  `events_dropped_oversized` (**PROVISIONAL since 0.1.0, field rev 1**; #86). Sessions that never emit
+  `session.end` do not report their drops there; those, and other unreportable drops, are counted locally
+  as `oversized_unreported`. A sensor-wide health event for that gap is later work under #25.
 - **Bounded at capture, so drops should not happen.** Each decoy bounds what it puts in an event so that even
   hostile input stays within the limit, using the existing `truncated` flags:
   - `auth.attempt`: credentials are cut at the Telnet line limit (`telnet.max_line_bytes`, at most 4096) or 256
@@ -380,7 +382,7 @@ raises the alert for the attempt (SecureSeaHorseSIEM#28).
 | `telnet.options` | array of `{command, option}` | Negotiations the client sent, in order. `command` is one of `will`, `wont`, `do`, `dont` or `sb`; `option` is the code (0–255). At most 64 entries. |
 | `telnet.options_truncated` | `true`, optional | The client sent more than 64 negotiations |
 | `http.requests` | integer | HTTP sessions only: complete requests answered |
-| `events_dropped_oversized` | integer, optional | **PROVISIONAL (#86), pending SIEM agreement.** Events of this session the sensor dropped because their signed line exceeded the 64 KiB per-event limit (#71); dropped whole, never truncated. Omitted when 0. Set by the spool writer and covered by the signature. Drops that cannot be reported here (the `session.end` itself was dropped, or too many sessions had unreported drops at once) are only counted on the sensor (`oversized_unreported`). Additive within `chimera.event/1`: readers that ignore unknown members are unaffected. |
+| `events_dropped_oversized` | integer, optional | **PROVISIONAL since 0.1.0, field rev 1** (#86). A sensor-health signal, not a security one. Agreed with the SIEM as an informational counter: indexed, shown in detail only when non-zero, and never used to change severity or to feed correlation, alerts or response. Valid only on `session.end`, as a JSON integer from 1 to 2^32−1. Absent means 0. An explicit 0, a negative, a float, a string or an out-of-range value fails strict parse and is not coerced. Counts events of this session the sensor dropped because their signed line exceeded the 64 KiB per-event limit (#71); dropped whole, never truncated. Omitted when 0. Set by the spool writer and covered by the signature. Drops that cannot be reported here — the `session.end` itself was dropped, too many sessions had unreported drops at once, or the session never emitted `session.end` (for example a crash or a killed connection) — are only counted on the sensor (`oversized_unreported`). A sensor-wide health event to cover that gap is later work under #25. Additive within `chimera.event/1`: readers that ignore unknown members are unaffected. |
 
 ### `http.request`
 
@@ -472,8 +474,8 @@ capture), then the SIEM transport (SecureSeaHorseSIEM#28), then wire compatibili
 - **Training labels** (`malicious`, `synthetic`, scanner allowlists, reviewer). `environment` already separates lab
   traffic from production; analyst labels belong downstream of the sensor. Pseudonymising usernames for training is
   part of the data-protection work (#39).
-- **Reporting size-limit drops in the event stream** (#86): `session.end` `events_dropped_oversized`, PROVISIONAL
-  until the SIEM side agrees. A sensor-wide health event remains possible later (#25).
+- **Sensor-wide health event for drops that cannot be tied to a `session.end`** (under #25): covers
+  `oversized_unreported`, including sessions that never emit `session.end`.
   **End-to-end validation of the sensor's own output against the JSON Schema**: #31.
 
 ## Example

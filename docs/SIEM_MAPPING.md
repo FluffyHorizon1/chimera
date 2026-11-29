@@ -63,7 +63,10 @@ For each record of a `0x0D` batch, the SIEM:
 - `auth.attempt`: `method`, `password_mode`, `password_length`, and `password_hmac_sha256` with `password_key_id`
   when the mode is `hmac_sha256`. Never a password value.
 - `session.end`: `reason`, `duration_ms`, `bytes_in`, `auth_attempts`, and `events_dropped_oversized` when it is
-  not 0 (PROVISIONAL, #86: events of the session the sensor dropped for exceeding 64 KiB).
+  present (**PROVISIONAL since 0.1.0, field rev 1**; #86). This is an informational sensor-health counter for
+  events of the session the sensor dropped for exceeding 64 KiB. The SIEM shows it in detail only when
+  non-zero and never uses it to change severity. Strict parse: a JSON integer from 1 to 2^32−1; absent
+  means 0; an explicit 0 or any other value fails parse and is not coerced.
 - `http.request`: `method`, `target` and `status`. `target` is the path only (at most 256 bytes): user
   information, query, fragment and path parameters are removed, so no parameter value reaches correlation. Never
   header values or the body (which sensors no longer store).
@@ -101,8 +104,8 @@ For each record of a `0x0D` batch, the SIEM:
   not count, so a backlog replay cannot look like a burst.
 - **Source:** the attacker address (`indicator`) aggregated to IPv4 `/32` or IPv6 `/64`, the sensor's own
   per-source aggregation (#16), so one IPv6 host does not look like many.
-- Per-event fields such as `attempt` and `suppressed` are informational: the SIEM may show them but never uses them
-  to raise severity.
+- Per-event fields such as `attempt`, `suppressed` and `events_dropped_oversized` are informational: the SIEM may
+  show them but never uses them to raise severity. `events_dropped_oversized` is a sensor-health signal.
 
 ### Repeat rules (`high`)
 

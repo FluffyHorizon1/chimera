@@ -112,6 +112,9 @@ modification time is used instead.
   pending key can never stay usable indefinitely. A malformed `created_at` makes the file corrupt, like any other
   bad line, and the sensor stops until it is fixed or removed.
 - To abandon a rotation, delete `signing-key.next` and remove its `key_id` from the SIEM.
+- **Downgrade.** Binaries from before #79 reject a key file that carries a `created_at=` line (`unexpected content
+  after the seed`). After a rotation — and after `activate`, which keeps the line on the new active key — remove
+  that line by hand from `signing-key` and/or `signing-key.next` before running an older binary.
 
 Rotate on a schedule chosen by the deployment owner, when an operator with access to the state directory leaves, and
 whenever the key may have been exposed (then follow revocation instead).

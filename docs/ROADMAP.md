@@ -22,7 +22,7 @@ money. Contributors prepare options and evidence for those items; they do not ca
 | Config | TOML, validated at load (`check-config`), loopback defaults with per-listener `expose = true` opt-in for non-loopback binds (#15, PR #67), documented by example file only. |
 | Logging | `tracing` with `RUST_LOG` filter, human-readable format only. No metrics. |
 | Tests | Unit tests plus loopback end-to-end tests for the Telnet and HTTP decoys. No fuzzing, coverage or property tests. |
-| CI | GitHub Actions: rustfmt, clippy (`-D warnings`), tests on Ubuntu and Windows, cargo-audit, cargo-deny (#50), and an `msrv` job that builds with `rust-version` 1.89 (#9, PR #91). The first six are required checks on `main`; adding `msrv` as a required check is pending a ruleset change by the project owner. |
+| CI | GitHub Actions: rustfmt, clippy (`-D warnings`), tests on Ubuntu and Windows, cargo-audit, cargo-deny (#50), and an `msrv` job that builds with `rust-version` 1.89 (#9, PR #91). All seven are required checks on `main`. |
 | Docs | README, CONTRIBUTING, DESIGN (safety model, GDPR, phases, open questions), EVENT_SCHEMA, [SIGNING.md](SIGNING.md), [ADR 0002](adr/0002-event-signing.md). |
 | Packaging | None: no release profile, container image, service unit, SBOM or release workflow. |
 | SIEM integration | `chimera-ship` sends batches over message type 0x0D within the agreed limits (PR #60). The 0x0D batch format is agreed and strict; unknown header keys are rejected (#10, PR #88). The shipper skips and counts unsigned or malformed-signature production records (#14, PR #87). The SIEM-side handler is not shipped yet. The SIEM reserved message type 0x0D (`MSG_DECEPTION`) for Chimera events ([FluffyHorizon1/SecureSeaHorseSIEM#28](https://github.com/FluffyHorizon1/SecureSeaHorseSIEM/issues/28)). |
@@ -55,10 +55,10 @@ Crate layout (agreed in #7, [ADR 0001](adr/0001-crate-layout.md)):
 
 | Decoy | Status | Target milestone |
 | --- | --- | --- |
-| Telnet (login prompt, option negotiation, always refuses) | On `main` | Hardening in M2 |
-| HTTP admin panel (login form, Basic auth, always refuses) | Reviewed, stranded on `feat/telnet-decoy` | Re-land in M0, harden in M2 |
-| SSH auth-only (version, KEX fingerprint, credentials, always refuses) | Planned (DESIGN Phase 1) | M2 |
-| Decoy profiles / personas | Partial (`profile` field) | M2 |
+| Telnet (login prompt, option negotiation, always refuses) | On `main`; M2 hardening done | — |
+| HTTP admin panel (login form, Basic auth, always refuses) | On `main` (#52); M2 hardening done | — |
+| SSH auth-only (version, KEX fingerprint, credentials, always refuses) | Planned (DESIGN Phase 1) | Post-0.1.0 features (#22) |
+| Decoy profiles / personas | Partial (`profile` field) | Post-0.1.0 features (#23) |
 
 All decoys stay **low-interaction**. A medium-interaction emulated shell is out of scope until the owner decides
 otherwise (DESIGN Q6).
@@ -166,8 +166,7 @@ Goal: one coherent `main`, a gating CI pipeline, and the agreed crate layout and
 - Replace the unmaintained `chrono` crate with `time` 0.3. **Done (#51, PR #89).**
 - CI hardening: pin actions by commit SHA, pin the toolchain (`rust-toolchain.toml`) and an MSRV, cache builds,
   least-privilege workflow permissions. **Done (#9, PR #91):** actions are SHA-pinned, the cache is saved only on
-  `main`, and an `msrv` job builds with `rust-version` 1.89. The six required check names are unchanged; adding
-  `msrv` as a required check is pending a ruleset change by the project owner.
+  `main`, and an `msrv` job builds with `rust-version` 1.89. All seven jobs are required checks on `main`.
 - Crate layout: decide and implement the workspace structure (section 2).
 - `chimera.event/1` schema types in `chimera-event`, agreed with the SIEM team (spec pending).
 
@@ -184,10 +183,12 @@ Goal: a published, machine-checkable schema and an agreed, authenticated path in
 - SIEM ingest transport: **agreed**. The SIEM reserved agent-protocol message type 0x0D (`MSG_DECEPTION`), accepted
   only on HMAC-verified v2 sessions over the mTLS agent port ([FluffyHorizon1/SecureSeaHorseSIEM#28](https://github.com/FluffyHorizon1/SecureSeaHorseSIEM/issues/28)). Document the payload contract (#10).
   **Done (#10, PR #88):** the 0x0D batch format is agreed and strict; unknown header keys are rejected.
-- `CorrEvent` mapping and severity specification, using the SIEM's fixed scale `low`/`medium`/`high`/`critical` (#12).
-  **In progress (#12, PRs #95 and #105):** Chimera-side spec in [`SIEM_MAPPING.md`](SIEM_MAPPING.md), awaiting SIEM review.
-  A single credential attempt is `medium`; `high` comes only from the two SIEM repeat rules (marked to confirm);
-  `critical` needs at least two distinct devices. Sensors never emit `critical`.
+- `CorrEvent` mapping and severity specification, using the SIEM's fixed scale `low`/`medium`/`high`/`critical`.
+  **Done (#12, PR #119):** agreed with the SIEM in the [review of #12](https://github.com/FluffyHorizon1/chimera/issues/12#issuecomment-7263210154).
+  Spec in [`SIEM_MAPPING.md`](SIEM_MAPPING.md) (earlier PRs #95, #105, #113). A single credential attempt is
+  `medium`; `high` comes only from the two SIEM repeat rules (`deception_credential_spray` and
+  `deception_credential_reuse`); `critical` needs a verified `high` from at least two enrolled sensors of the same
+  tenant within 300 s. Sensors never emit `critical`.
 - Sensor identity: persistent random UUID `sensor_id` mapped to the SIEM `device_id` at enrolment. **Done (#13, PR #72).** The SIEM `device_id` is now derived from `sensor_id`. **Done (#74, PR #82).** SIEM identity binding confirmed and the `sensor_id` pattern narrowed to a v4 UUID. **Done (#75, PR #88).**
 - Per-event, per-sensor signatures (Ed25519, key tied to `sensor_id`), required before production ingest.
   **Done (#57, PR #76).** Production ingest now waits only on SIEM-side verification, key store and tenant binding.
@@ -199,6 +200,10 @@ Goal: a published, machine-checkable schema and an agreed, authenticated path in
   hard disk-safety ceiling. **Done (#62, PR #66).**
 - 64 KiB per-event limit enforced on the signed line: oversized events are dropped and counted, never truncated.
   **Done (#71, PR #84).**
+- `session.end` reports oversized-event drops as `events_dropped_oversized` (**PROVISIONAL since 0.1.0, field rev 1**).
+  **Done (#86, PR #120).** The SIEM indexes it as an informational sensor-health counter (shown when non-zero, never
+  used to change severity). Drops that cannot be tied to a `session.end` are counted locally as `oversized_unreported`;
+  a sensor-wide health event for those is later work under #25.
 - DESIGN §5 refreshed to match the SIEM's current protocol (done).
 
 ### M2 Decoy hardening & isolation
@@ -223,8 +228,12 @@ Issues: #15–#24 (label `M2 Decoy hardening & isolation`).
   accounts need `share_with_group` and manual grants ([DEPLOYMENT.md](DEPLOYMENT.md)).
 - Shipper TLS: optional certificate revocation checking via `[siem] crl_file`, reloaded on each connect and
   fail-closed. **Done (#63, PR #115):** [ADR 0004](adr/0004-shipper-revocation.md). An expired CRL stops shipping.
-- SSH auth-only decoy.
-- Decoy profiles and fingerprint resistance.
+- Pending signing keys expire after 7 days. **Done (#79, PR #118):** a `created_at` line with an mtime fallback;
+  `activate` refuses keys older than 7 days; `rotate` replaces them and prints the old `key_id`; warnings at start,
+  `show` and `check-config`. A future-dated `created_at` counts as expired. See
+  [`SIGNING.md`](SIGNING.md#pending-key-age-limit-79).
+- SSH auth-only decoy. **Deferred** to [Post-0.1.0 features](#10-post-010-features) (#22).
+- Decoy profiles and fingerprint resistance. **Deferred** to [Post-0.1.0 features](#10-post-010-features) (#23).
 - Default credential capture: keyed hash by default, `plain` only by explicit opt-in. **Done (#24, PR #68).**
 
 ### M3 Observability & configuration
@@ -279,7 +288,7 @@ Issues: #42–#49 (label `M6 Packaging & release-ready`).
 
 | Issue | Decision |
 | --- | --- |
-| #12 Severity escalation | A single credential attempt is `medium`. `high` comes only from the two SIEM repeat rules (marked to confirm, #12, PR #105). `high` events from at least two distinct decoys escalate to `critical`. Sensors never emit `critical` themselves. |
+| #12 Severity escalation | A single credential attempt is `medium`. `high` comes only from the two SIEM repeat rules (`deception_credential_spray` and `deception_credential_reuse`), as agreed in the [SIEM review of #12](https://github.com/FluffyHorizon1/chimera/issues/12#issuecomment-7263210154) (PR #119). A verified `high` from at least two enrolled sensors of the same tenant within 300 s escalates to `critical`. Sensors never emit `critical` themselves. |
 | #8 SIEM contract | Field set accepted (including `http.request`). No severity on the wire; the SIEM assigns it on mapping. Limits: 64 KiB per event, 256 KiB and 32 records per batch. 64 KiB per event is enforced on the signed line, dropped and counted, never truncated (#71, PR #84). No application ACK; a corrupt envelope drops the batch, bad or unknown records in a valid batch are skipped. Producers write credential mode `none`, never `omit`. A **required** `tenant` field is added to the schema. Schema contract agreed with the SIEM ([review comment](https://github.com/FluffyHorizon1/chimera/issues/8#issuecomment-7260864345)), including `tenant`, `sig`, keyed `raw_input`, and `session.rejected` reasons. Per-event signing landed (#57, PR #76). Production ingest now waits only on SIEM-side verification, key store and tenant binding. |
 | #57 Event signatures | **Required** per-event, per-sensor signatures (Ed25519, key tied to `sensor_id`) before production ingest, on top of mTLS and HMAC. **Done (#57, PR #76).** Production ingest now waits only on SIEM-side verification, key store and tenant binding. |
 | SIEM plaintext handling | The SIEM strips plaintext password fields at ingest and still raises the alert. |
@@ -294,15 +303,24 @@ Issues: #42–#49 (label `M6 Packaging & release-ready`).
 
 These are repository settings, so they are not tracked as issues. They are listed here for the owner:
 
-- Branch protection on `main` with required status checks: in place (rulesets require a PR, no force-push, and the six CI checks). An `msrv` job is green on `main` but is not yet a required check; adding it is pending a ruleset change by the project owner.
+- Branch protection on `main` with required status checks: in place (rulesets require a PR, no force-push, and all seven CI checks, including `msrv`).
 - Dependabot (version and security updates) for Cargo and GitHub Actions.
 - Secret scanning and push protection.
 - GitHub private vulnerability reporting (see the SECURITY.md issue).
 
 ## 9. Definition of production-ready
 
-- `main` builds; CI (fmt, clippy, test, audit, deny) is required and green. An `msrv` job (`rust-version` 1.89) also runs; making it required is pending a ruleset change by the project owner.
+- `main` builds; CI (fmt, clippy, test, audit, deny, and `msrv` at `rust-version` 1.89) is required and green.
 - Schema published with JSON Schema, examples and compatibility tests; SIEM path agreed and demonstrated in a lab.
 - Every decoy passes fuzzing, the isolation checklist and the internal security review.
 - Logs, metrics and health are documented and usable by an operator.
 - Signed artefacts, SBOM and operator docs exist; release and deployment approved by the owner.
+
+## 10. Post-0.1.0 features
+
+Milestone **Post-0.1.0 features** (GitHub milestone 8). Feature work deferred past v0.1.0 by owner decision (29 Nov 2026):
+
+- SSH auth-only decoy (#22).
+- Decoy profiles and fingerprint resistance (#23).
+- Artifacts: capture, size limits and storage (#58).
+- Event kind for commands and exploit attempts (#103).
