@@ -18,7 +18,6 @@ use chimera_event::{
     AuthAttempt, CapturedText, EndReason, Endpoint, Event, EventBody, HttpBody, HttpHeader,
     HttpRequest, HttpSummary, SensorInfo, SessionEnd, SessionStart, Transport,
 };
-use chrono::Utc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -424,7 +423,7 @@ fn render(resp: &Response<'_>, server_header: &str, head_only: bool, keep_alive:
          Content-Length: {}\r\nCache-Control: no-store\r\nConnection: {}\r\n",
         resp.status,
         reason_phrase(resp.status),
-        Utc::now().format("%a, %d %b %Y %H:%M:%S GMT"),
+        chimera_event::timestamp::format_http_date(time::OffsetDateTime::now_utc()),
         resp.body.len(),
         if keep_alive { "keep-alive" } else { "close" },
     );

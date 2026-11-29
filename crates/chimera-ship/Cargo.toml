@@ -13,7 +13,6 @@ workspace = true
 [dependencies]
 chimera-event = { workspace = true }
 anyhow = { workspace = true }
-chrono = { workspace = true }
 clap = { workspace = true }
 fastrand = { workspace = true }
 hmac = { workspace = true }

@@ -423,7 +423,7 @@ capture), then the SIEM transport (SecureSeaHorseSIEM#28), then wire compatibili
 | `sig` (signed events, Ed25519 over RFC 8785 canonical JSON) | Adopted: `sig` `{alg, key_id, value}`, required for `production` | Owner decision (#8, #57); implemented in #57 ([SIGNING.md](SIGNING.md)) |
 | `artifacts`, `attack`, `labels` | Deferred | See the TODOs below |
 | JSON Schema export via `schemars` | Adopted (`schemas/chimera.event.v1.schema.json`) | Machine-checkable contract (#10) |
-| `time` crate instead of `chrono` | Deferred | Tracked in #51 |
+| `time` crate instead of `chrono` | Adopted (#51): `chimera_event::timestamp`, with the `ts` wire form unchanged | `chrono` is flagged unmaintained (RUSTSEC-2026-0543) |
 
 ## TODO (out of scope for this version of the document)
 

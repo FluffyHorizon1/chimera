@@ -168,7 +168,7 @@ pub async fn run<C: Connector>(
             device_id: settings.device_id,
             batch_seq: st.next_batch_seq,
             // Never negative (the SIEM rejects that), even with a clock set before 1970.
-            timestamp_ms: chrono::Utc::now().timestamp_millis().max(0),
+            timestamp_ms: chimera_event::timestamp::unix_millis_now().max(0),
         };
         let payload = batch::encode(&header, &chunk.records).context("building batch")?;
 

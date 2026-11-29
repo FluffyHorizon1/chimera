@@ -8,11 +8,9 @@ all-features = true
 # Fail on any vulnerability, unmaintained or unsound advisory affecting a dependency, and on yanked crates.
 version = 2
 yanked = "deny"
-ignore = [
-    # chrono is flagged unmaintained (no vulnerability). Replacing it (time or jiff) touches the sensor and the event
-    # crate's timestamp type and is tracked as separate follow-up work; remove this entry when that lands.
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; migration tracked as follow-up" },
-]
+# No advisories are ignored. Add one only with a written reason and a tracking issue, and mirror it in
+# .cargo/audit.toml.
+ignore = []
 
 [licenses]
 version = 2

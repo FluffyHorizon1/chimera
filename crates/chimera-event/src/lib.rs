@@ -25,7 +25,6 @@
 use std::borrow::Cow;
 use std::net::{IpAddr, SocketAddr};
 
-use chrono::{DateTime, SecondsFormat, SubsecRound, Utc};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema as schema};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use uuid::Uuid;
@@ -42,6 +41,7 @@ pub const JSON_SCHEMA_ID: &str =
 
 pub mod identity;
 pub mod signing;
+pub mod timestamp;
 
 /// Every `kind` this crate version understands, in declaration order.
 pub const KINDS: &[&str] = &[
@@ -98,7 +98,7 @@ pub const SIG_VALUE_LEN: usize = 86;
 /// The sensor's local JSON Lines spool: file naming, and the shipper's committed cursor. Shared by the spool writer
 /// (`chimera-sensor`) and the shipper (`chimera-ship`) so neither depends on the other.
 pub mod spool {
-    use chrono::NaiveDate;
+    use time::Date;
 
     /// File-name prefix of a daily spool file.
     pub const FILE_PREFIX: &str = "events-";
@@ -106,14 +106,17 @@ pub mod spool {
     pub const FILE_SUFFIX: &str = ".jsonl";
 
     /// `events-YYYY-MM-DD.jsonl` for the given UTC date. Names sort in date order.
-    pub fn file_name(date: NaiveDate) -> String {
-        format!("{FILE_PREFIX}{}{FILE_SUFFIX}", date.format("%Y-%m-%d"))
+    pub fn file_name(date: Date) -> String {
+        format!(
+            "{FILE_PREFIX}{}{FILE_SUFFIX}",
+            crate::timestamp::format_date(date)
+        )
     }
 
     /// The UTC date of a spool file name, or `None` if the name does not follow the scheme.
-    pub fn parse_file_name(name: &str) -> Option<NaiveDate> {
+    pub fn parse_file_name(name: &str) -> Option<Date> {
         let date = name.strip_prefix(FILE_PREFIX)?.strip_suffix(FILE_SUFFIX)?;
-        NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()
+        crate::timestamp::parse_date(date)
     }
 
     /// `true` if `name` is exactly the canonical spool file name of its date, so lexical order is date order.
@@ -368,7 +371,7 @@ pub struct Event {
     /// accept any fractional precision.
     #[serde(serialize_with = "ts_ser", deserialize_with = "ts_de")]
     #[schemars(schema_with = "ts_schema")]
-    pub ts: DateTime<Utc>,
+    pub ts: timestamp::Timestamp,
     /// SIEM tenant the event belongs to (operator-assigned). Required. A lowercase slug: see [`TENANT_PATTERN`] and
     /// [`is_valid_tenant`].
     #[schemars(
@@ -408,7 +411,7 @@ impl Event {
         Self {
             schema: SCHEMA_VERSION.to_owned(),
             event_id: Uuid::now_v7(),
-            ts: Utc::now().trunc_subsecs(3),
+            ts: timestamp::now_millis(),
             tenant,
             sensor,
             session_id,
@@ -1094,15 +1097,13 @@ fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
-fn ts_ser<S: Serializer>(ts: &DateTime<Utc>, s: S) -> Result<S::Ok, S::Error> {
-    s.serialize_str(&ts.to_rfc3339_opts(SecondsFormat::Millis, true))
+fn ts_ser<S: Serializer>(ts: &timestamp::Timestamp, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&timestamp::format_rfc3339_millis(*ts))
 }
 
-fn ts_de<'de, D: Deserializer<'de>>(d: D) -> Result<DateTime<Utc>, D::Error> {
+fn ts_de<'de, D: Deserializer<'de>>(d: D) -> Result<timestamp::Timestamp, D::Error> {
     let text = Cow::<str>::deserialize(d)?;
-    DateTime::parse_from_rfc3339(&text)
-        .map(|t| t.with_timezone(&Utc))
-        .map_err(serde::de::Error::custom)
+    timestamp::parse_rfc3339(&text).map_err(serde::de::Error::custom)
 }
 
 fn ts_schema(_: &mut SchemaGenerator) -> Schema {

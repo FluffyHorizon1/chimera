@@ -65,8 +65,8 @@ enum Command {
         #[arg(short, long, default_value = "chimera.toml")]
         config: PathBuf,
         /// Verify with this public key (unpadded base64url, as printed by `signing-key show`) instead of this
-        /// sensor's own keys.
-        #[arg(long)]
+        /// sensor's own keys. Base64url keys can start with `-`, so the value is taken as given.
+        #[arg(long, allow_hyphen_values = true)]
         public_key: Option<String>,
         /// Spool files to check.
         #[arg(required = true)]
