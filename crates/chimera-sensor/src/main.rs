@@ -51,6 +51,9 @@ fn main() -> Result<()> {
         Command::CheckConfig { config } => {
             let config = Config::load(&config)?;
             println!("{config:#?}");
+            for exposed in config.exposed_listeners() {
+                eprintln!("WARNING: {}", exposed.warning());
+            }
             println!("configuration OK");
             Ok(())
         }
@@ -83,6 +86,8 @@ async fn run(config: Config) -> Result<()> {
     if sensor.environment == Environment::Lab {
         tracing::info!("environment = lab: events are excluded from training data");
     }
+    // Validation already refused any non-loopback listener without `expose = true`; name every exposed one loudly.
+    config.log_exposure_warnings();
 
     match &config.spool.ship_state_dir {
         Some(dir) => tracing::info!(

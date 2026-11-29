@@ -8,6 +8,8 @@ use anyhow::{Context, Result, bail, ensure};
 use chimera_event::{Environment, PasswordMode};
 use serde::Deserialize;
 
+use crate::bind::{self, ExposedListener};
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -25,8 +27,12 @@ pub struct Config {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct HttpConfig {
-    /// Listen address. Defaults to loopback; exposing the decoy is an explicit choice.
+    /// Listen address: an IP literal with a port (hostnames are rejected). Defaults to loopback; any other address
+    /// needs `expose = true` (issue #15, see [`crate::bind`]).
+    #[serde(deserialize_with = "crate::bind::deserialize_listen")]
     pub listen: SocketAddr,
+    /// Explicit opt-in to listen on a non-loopback address. Off by default; rejected with a loopback `listen`.
+    pub expose: bool,
     /// Persona name recorded in events.
     pub profile: String,
     /// Value of the `Server` response header.
@@ -53,6 +59,7 @@ impl Default for HttpConfig {
     fn default() -> Self {
         Self {
             listen: SocketAddr::from(([127, 0, 0, 1], 8080)),
+            expose: false,
             profile: "generic-router-admin".into(),
             server_header: "httpd".into(),
             title: "Router Login".into(),
@@ -84,6 +91,7 @@ impl HttpConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        bind::check_listener("http", self.listen, self.expose)?;
         ensure!(
             (1..=100).contains(&self.max_requests),
             "http.max_requests must be 1..=100"
@@ -220,8 +228,12 @@ impl Default for CaptureConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct TelnetConfig {
-    /// Listen address. Defaults to loopback; exposing the decoy is an explicit choice.
+    /// Listen address: an IP literal with a port (hostnames are rejected). Defaults to loopback; any other address
+    /// needs `expose = true` (issue #15, see [`crate::bind`]).
+    #[serde(deserialize_with = "crate::bind::deserialize_listen")]
     pub listen: SocketAddr,
+    /// Explicit opt-in to listen on a non-loopback address. Off by default; rejected with a loopback `listen`.
+    pub expose: bool,
     /// Persona name recorded in events.
     pub profile: String,
     /// Shown in the `<hostname> login:` prompt.
@@ -243,6 +255,7 @@ impl Default for TelnetConfig {
     fn default() -> Self {
         Self {
             listen: SocketAddr::from(([127, 0, 0, 1], 2323)),
+            expose: false,
             profile: "generic-router".into(),
             hostname: "router".into(),
             banner: String::new(),
@@ -272,6 +285,7 @@ impl TelnetConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        bind::check_listener("telnet", self.listen, self.expose)?;
         ensure!(
             (1..=10).contains(&self.max_attempts),
             "telnet.max_attempts must be 1..=10"
@@ -411,6 +425,38 @@ impl Config {
         }
         Ok(())
     }
+
+    /// Decoy listeners opted in to a non-loopback address (`expose = true`). Call on a validated config.
+    pub fn exposed_listeners(&self) -> Vec<ExposedListener> {
+        let telnet = self.telnet.as_ref().map(|t| ("telnet", t.listen, t.expose));
+        let http = self.http.as_ref().map(|h| ("http", h.listen, h.expose));
+        telnet
+            .into_iter()
+            .chain(http)
+            .filter(|(_, _, expose)| *expose)
+            .filter_map(|(decoy, listen, _)| {
+                let scope = bind::classify(listen.ip()).ok()?;
+                (!scope.is_loopback()).then_some(ExposedListener {
+                    decoy,
+                    listen,
+                    scope,
+                })
+            })
+            .collect()
+    }
+
+    /// Logs one warning per exposed listener (and nothing when every decoy is on loopback).
+    pub fn log_exposure_warnings(&self) {
+        for exposed in self.exposed_listeners() {
+            tracing::warn!(
+                decoy = exposed.decoy,
+                listen = %exposed.listen,
+                environment = ?self.sensor.environment,
+                "{}",
+                exposed.warning()
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -532,5 +578,238 @@ mod tests {
                     environment = \"production\"\n[telnet]\n";
         let err = Config::parse(text).unwrap_err();
         assert!(format!("{err:#}").contains("#57"), "{err:#}");
+    }
+
+    const BASE: &str = "[sensor]\nsensor_id = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n";
+
+    /// Every address class that is not loopback, written as TOML strings.
+    const NON_LOOPBACK: &[&str] = &[
+        "0.0.0.0:2323",
+        "[::]:2323",
+        "[::ffff:0.0.0.0]:2323",
+        "169.254.1.1:2323",
+        "[fe80::1]:2323",
+        "192.0.2.10:2323",
+        "10.0.0.5:2323",
+        "[2001:db8::10]:2323",
+        "[::ffff:192.0.2.10]:2323",
+        "[::ffff:169.254.1.1]:2323",
+    ];
+
+    #[test]
+    fn decoys_default_to_loopback_without_exposure() {
+        let c = Config::parse(&format!("{BASE}[telnet]\n[http]\n")).unwrap();
+        let (t, h) = (c.telnet.as_ref().unwrap(), c.http.as_ref().unwrap());
+        assert_eq!(t.listen, "127.0.0.1:2323".parse().unwrap());
+        assert_eq!(h.listen, "127.0.0.1:8080".parse().unwrap());
+        assert!(!t.expose && !h.expose);
+        assert!(c.exposed_listeners().is_empty());
+        assert!(TelnetConfig::default().listen.ip().is_loopback());
+        assert!(HttpConfig::default().listen.ip().is_loopback());
+    }
+
+    #[test]
+    fn loopback_listen_addresses_are_accepted() {
+        for addr in [
+            "127.0.0.1:2323",
+            "127.0.0.2:2323",
+            "[::1]:2323",
+            "[::ffff:127.0.0.1]:2323",
+        ] {
+            for table in ["telnet", "http"] {
+                let c = Config::parse(&format!("{BASE}[{table}]\nlisten = \"{addr}\"\n"))
+                    .unwrap_or_else(|e| panic!("{table} {addr}: {e:#}"));
+                assert!(c.exposed_listeners().is_empty(), "{table} {addr}");
+            }
+        }
+    }
+
+    #[test]
+    fn non_loopback_listen_without_opt_in_is_rejected() {
+        for addr in NON_LOOPBACK {
+            for table in ["telnet", "http"] {
+                let err =
+                    Config::parse(&format!("{BASE}[{table}]\nlisten = \"{addr}\"\n")).unwrap_err();
+                let msg = format!("{err:#}");
+                assert!(
+                    msg.contains(&format!("{table}.expose = true"))
+                        && msg.contains("not a loopback address"),
+                    "{table} {addr}: {msg}"
+                );
+                let explicit_off =
+                    format!("{BASE}[{table}]\nlisten = \"{addr}\"\nexpose = false\n");
+                assert!(
+                    Config::parse(&explicit_off).is_err(),
+                    "{table} {addr} expose = false"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn non_loopback_listen_with_opt_in_is_accepted_and_reported() {
+        for addr in NON_LOOPBACK {
+            for table in ["telnet", "http"] {
+                let c = Config::parse(&format!(
+                    "{BASE}[{table}]\nlisten = \"{addr}\"\nexpose = true\n"
+                ))
+                .unwrap_or_else(|e| panic!("{table} {addr}: {e:#}"));
+                let exposed = c.exposed_listeners();
+                assert_eq!(exposed.len(), 1, "{table} {addr}");
+                assert_eq!(exposed[0].decoy, table);
+                assert_eq!(exposed[0].listen, addr.parse().unwrap());
+                assert!(!exposed[0].scope.is_loopback());
+            }
+        }
+    }
+
+    #[test]
+    fn opt_in_is_per_listener() {
+        // Exposing one decoy does not expose the other.
+        let text = format!(
+            "{BASE}[telnet]\nlisten = \"0.0.0.0:2323\"\nexpose = true\n[http]\nlisten = \"0.0.0.0:8080\"\n"
+        );
+        let err = Config::parse(&text).unwrap_err();
+        assert!(format!("{err:#}").contains("http.expose = true"), "{err:#}");
+        let c = Config::parse(&format!(
+            "{BASE}[telnet]\nlisten = \"0.0.0.0:2323\"\nexpose = true\n[http]\n"
+        ))
+        .unwrap();
+        let exposed = c.exposed_listeners();
+        assert_eq!(exposed.len(), 1);
+        assert_eq!(exposed[0].decoy, "telnet");
+    }
+
+    #[test]
+    fn expose_with_loopback_listen_is_rejected() {
+        for table in ["telnet", "http"] {
+            let err = Config::parse(&format!("{BASE}[{table}]\nexpose = true\n")).unwrap_err();
+            assert!(format!("{err:#}").contains("loopback"), "{table}: {err:#}");
+        }
+    }
+
+    #[test]
+    fn hostnames_and_malformed_listen_addresses_are_rejected() {
+        for addr in [
+            "localhost:2323",
+            "router.example:2323",
+            "0.0.0.0",
+            "127.0.0.1",
+            "::1:2323",
+            "[fe80::1%eth0]:2323",
+            "",
+        ] {
+            for table in ["telnet", "http"] {
+                let text = format!("{BASE}[{table}]\nlisten = \"{addr}\"\nexpose = true\n");
+                let err = Config::parse(&text).unwrap_err();
+                let msg = format!("{err:#}");
+                assert!(msg.contains("IP address literal"), "{table} {addr}: {msg}");
+            }
+        }
+    }
+
+    #[test]
+    fn multicast_and_broadcast_listen_addresses_are_rejected() {
+        for addr in ["224.0.0.1:2323", "255.255.255.255:2323", "[ff02::1]:2323"] {
+            let text = format!("{BASE}[telnet]\nlisten = \"{addr}\"\nexpose = true\n");
+            let err = Config::parse(&text).unwrap_err();
+            assert!(format!("{err:#}").contains("multicast"), "{addr}: {err:#}");
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn captured_warnings(config: &Config) -> String {
+        let buf = Captured::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || config.log_exposure_warnings());
+        let bytes = buf.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn exposure_warning_is_logged_for_each_exposed_listener() {
+        let c = Config::parse(&format!(
+            "{BASE}[telnet]\nlisten = \"0.0.0.0:2323\"\nexpose = true\n\
+             [http]\nlisten = \"[2001:db8::10]:8080\"\nexpose = true\n"
+        ))
+        .unwrap();
+        let log = captured_warnings(&c);
+        let lines: Vec<&str> = log.lines().filter(|l| l.contains("WARN")).collect();
+        assert_eq!(lines.len(), 2, "{log}");
+        assert!(
+            lines[0].contains("DECOY EXPOSED: telnet decoy listens on 0.0.0.0:2323"),
+            "{log}"
+        );
+        assert!(lines[0].contains("ALL network interfaces"), "{log}");
+        assert!(
+            lines[1].contains("DECOY EXPOSED: http decoy listens on [2001:db8::10]:8080"),
+            "{log}"
+        );
+        assert!(lines.iter().all(|l| l.contains("environment=Lab")), "{log}");
+    }
+
+    #[test]
+    fn no_exposure_warning_on_loopback() {
+        let c = Config::parse(&format!("{BASE}[telnet]\n[http]\n")).unwrap();
+        assert_eq!(captured_warnings(&c), "");
+    }
+
+    #[test]
+    fn exposure_does_not_bypass_the_production_refusal() {
+        let text = "[sensor]\nsensor_id = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n\
+                    environment = \"production\"\n[telnet]\nlisten = \"0.0.0.0:2323\"\nexpose = true\n";
+        let err = Config::parse(text).unwrap_err();
+        assert!(format!("{err:#}").contains("#57"), "{err:#}");
+    }
+
+    #[test]
+    fn example_config_keeps_every_decoy_on_loopback() {
+        let c = Config::parse(include_str!("../../../chimera.example.toml")).unwrap();
+        assert!(
+            c.telnet
+                .as_ref()
+                .is_some_and(|t| t.listen.ip().is_loopback() && !t.expose)
+        );
+        assert!(
+            c.http
+                .as_ref()
+                .is_some_and(|h| h.listen.ip().is_loopback() && !h.expose)
+        );
+        assert!(c.exposed_listeners().is_empty());
+    }
+
+    #[test]
+    fn example_exposure_snippet_validates_once_uncommented() {
+        // The commented exposure lines in chimera.example.toml, uncommented, must form a valid opt-in.
+        let example = include_str!("../../../chimera.example.toml");
+        let mut uncommented = String::new();
+        for line in example.lines() {
+            match line.strip_prefix("# EXPOSE: ") {
+                Some(rest) => uncommented.push_str(rest),
+                None if line.starts_with("listen = ") => continue,
+                None => uncommented.push_str(line),
+            }
+            uncommented.push('\n');
+        }
+        let c = Config::parse(&uncommented).unwrap();
+        let exposed = c.exposed_listeners();
+        assert_eq!(exposed.len(), 2, "{uncommented}");
     }
 }

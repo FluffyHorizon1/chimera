@@ -8,6 +8,7 @@
 //! - every per-connection resource is bounded, and the event queue drops rather than blocks;
 //! - captured data is stored only as inert JSON, base64 and hashes.
 
+pub mod bind;
 pub mod capture;
 pub mod config;
 pub mod http;

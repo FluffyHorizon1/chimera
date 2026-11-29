@@ -46,12 +46,34 @@ cargo run -p chimera-sensor -- run --config chimera.toml
 ```
 
 Each decoy runs when its table (`[telnet]`, `[http]`) is present in the configuration. Both listen on loopback by
-default (`127.0.0.1:2323` and `127.0.0.1:8080`), and events are written under `spool/`. To expose a decoy,
-follow the deployment guidance in [`docs/DESIGN.md`](docs/DESIGN.md) §7:
+default (`127.0.0.1:2323` and `127.0.0.1:8080`), and events are written under `spool/`.
 
-- run it as an unprivileged user on an isolated host;
+### Exposing a decoy
+
+A decoy only listens on loopback unless you opt in. `listen` must be an IP address with a port (`"127.0.0.1:2323"`,
+`"[::1]:2323"`); hostnames are rejected, so the address that is checked is the address that is bound. Any address
+that is not loopback, including `0.0.0.0`, `::`, link-local, private and public addresses and their IPv4-mapped
+IPv6 forms, is refused at config validation unless the same table sets `expose = true`:
+
+```toml
+[telnet]
+listen = "192.0.2.10:2323"   # an address on the sensor host
+expose = true                # explicit opt-in for this listener only
+```
+
+`expose = true` on a loopback address is also refused, so the flag always means the decoy is reachable from a
+network. Each exposed listener is named in a `DECOY EXPOSED` warning at startup (and by `check-config`).
+
+Exposing a decoy invites hostile traffic, and a decoy reachable from the internet is a decision for the project owner,
+not a configuration default. Before you set `expose = true`, follow the deployment guidance in
+[`docs/DESIGN.md`](docs/DESIGN.md) §7:
+
+- run it as an unprivileged user (never root/Administrator) on an isolated host;
 - apply a default-deny egress firewall;
-- forward port 23 to a high port.
+- forward port 23 (or 80) to the decoy's high port in the host firewall rather than binding a privileged port;
+- prefer one specific interface address over `0.0.0.0` / `::`, which listen on every interface.
+
+`environment = "production"` stays refused until events are signed (issue #57), whether or not a decoy is exposed.
 
 Leave `environment = "lab"` unless the sensor is a real deployment.
 
