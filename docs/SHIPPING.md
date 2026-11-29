@@ -85,7 +85,9 @@ record_count=2
 Limits, all enforced by the SIEM and by the shipper:
 
 - one record at most **64 KiB** (`chimera_event::MAX_EVENT_BYTES`). A larger record cannot be shipped: it is
-  counted, logged and skipped, and does not block the records behind it;
+  counted, logged and skipped, and does not block the records behind it. Since #71 the sensor never writes one
+  (it bounds captured input and drops what is still too large, see
+  [EVENT_SCHEMA.md](EVENT_SCHEMA.md#size-limit)), so this check is a second line of defence;
 - one payload at most **256 KiB** (as `kLogBatchMaxBytes`);
 - at most **32 records** per batch (as `kLogBatchMaxRecords`).
 

@@ -12,10 +12,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use chimera_event::Event;
 use chimera_event::spool::cursor;
+use chimera_event::{Event, MAX_EVENT_BYTES};
 use chrono::{Days, NaiveDate, Utc};
 use tokio::fs::{File, OpenOptions};
 use tokio::io::AsyncWriteExt;
@@ -32,6 +32,10 @@ pub struct SpoolStats {
     pub dropped_cap: AtomicU64,
     /// Events dropped because they could not be serialised, signed or written.
     pub dropped_error: AtomicU64,
+    /// Events dropped because the signed line was longer than `MAX_EVENT_BYTES` (64 KiB), which the SIEM rejects
+    /// (#71). Never truncated: that would break the signature. The decoys bound their inputs so that this stays 0;
+    /// alert on any increase.
+    pub dropped_oversized: AtomicU64,
     /// Spool files deleted by retention (any reason).
     pub retention_deleted_files: AtomicU64,
     /// Spool files the shipper had not finished with that were deleted anyway by the hard ceiling
@@ -352,6 +356,46 @@ pub fn log_report(report: &PruneReport, policy: &RetentionPolicy, stats: &SpoolS
     }
 }
 
+/// How often at most the writer logs oversized drops (the first one is logged at once).
+const OVERSIZED_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Rate-limits the warning for oversized events: at most one line per [`OVERSIZED_LOG_INTERVAL`], with the number of
+/// drops since the previous line.
+#[derive(Default)]
+struct OversizedLog {
+    last: Option<Instant>,
+    pending: u64,
+}
+
+impl OversizedLog {
+    fn dropped(&mut self, kind: &str, session: uuid::Uuid, bytes: usize) {
+        self.pending += 1;
+        if self
+            .last
+            .is_some_and(|t| t.elapsed() < OVERSIZED_LOG_INTERVAL)
+        {
+            return;
+        }
+        // Never the content: only its kind, session and size.
+        tracing::warn!(
+            kind,
+            session = %session,
+            bytes,
+            max_bytes = MAX_EVENT_BYTES,
+            dropped = self.pending,
+            "spool: dropped event(s) over the 64 KiB per-event limit (not truncated: that would break the signature)"
+        );
+        self.pending = 0;
+        self.last = Some(Instant::now());
+    }
+}
+
+/// `true` if a signed spool line (without its newline) is within the per-event limit the SIEM and the shipper
+/// enforce (#71).
+pub fn within_event_limit(line: &[u8]) -> bool {
+    line.len() <= MAX_EVENT_BYTES
+}
+
 struct Day {
     date: NaiveDate,
     file: File,
@@ -362,7 +406,9 @@ struct Day {
 /// Run the writer until every [`crate::sink::EventSink`] is dropped and the queue is drained.
 ///
 /// Every event is signed with `signer` (#57) as it is serialised; an event that cannot be signed is dropped and
-/// counted in [`SpoolStats::dropped_error`], never written unsigned.
+/// counted in [`SpoolStats::dropped_error`], never written unsigned. A signed line longer than `MAX_EVENT_BYTES` is
+/// dropped and counted in [`SpoolStats::dropped_oversized`] (#71), so the spool never holds a record the SIEM would
+/// reject; the limit is measured on the final signed line, signature included.
 pub async fn run_writer(
     config: SpoolConfig,
     mut rx: mpsc::Receiver<Event>,
@@ -373,6 +419,7 @@ pub async fn run_writer(
     let policy = RetentionPolicy::from_config(&config);
     let mut day: Option<Day> = None;
     let mut batch = Vec::with_capacity(256);
+    let mut oversized = OversizedLog::default();
     // Retention runs at start-up, hourly, and whenever the UTC day rolls over, so an idle sensor still expires data.
     let mut retention_tick = tokio::time::interval(Duration::from_secs(3600));
     retention_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -413,6 +460,11 @@ pub async fn run_writer(
                     continue;
                 }
             };
+            if !within_event_limit(&line) {
+                stats.dropped_oversized.fetch_add(1, Ordering::Relaxed);
+                oversized.dropped(event.kind(), event.session_id, line.len());
+                continue;
+            }
             line.push(b'\n');
             if d.len + buf.len() as u64 + line.len() as u64 > config.max_daily_bytes {
                 stats.dropped_cap.fetch_add(1, Ordering::Relaxed);

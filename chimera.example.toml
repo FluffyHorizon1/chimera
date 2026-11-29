@@ -81,7 +81,7 @@ key_file = "chimera-capture.key"
 # Label recorded with every hash (never key material). Use a new key file AND a new key_id to rotate.
 key_id = "lab-2026-11"
 # allow_plain = false
-raw_input_max_bytes = 4096   # used only with "plain"
+raw_input_max_bytes = 4096   # used only with "plain"; at most 32768 (64 KiB event limit)
 
 [telnet]
 # Loopback only by default. "listen" must be an IP address with a port; hostnames are rejected.
@@ -92,6 +92,7 @@ raw_input_max_bytes = 4096   # used only with "plain"
 # EXPOSE: listen = "192.0.2.10:2323"
 # EXPOSE: expose = true
 listen = "127.0.0.1:2323"
+# Persona name recorded in every event: 1-64 characters of A-Z, a-z, 0-9 and . _ : -
 profile = "generic-router"
 hostname = "router"
 banner = ""
@@ -119,6 +120,8 @@ max_sessions = 256
 max_sessions_per_source = 8
 max_head_bytes = 8192
 max_headers = 64
+# Bytes of body read per request. An http.request event carries at most 12288 of them (and at
+# most 16 KiB of target as JSON, then as many headers as fit) so every event stays under 64 KiB.
 max_body_bytes = 8192
 max_session_bytes = 65536
 failure_delay_ms = 500

@@ -35,9 +35,34 @@ is the public constant `chimera_event::SCHEMA_VERSION` (`"chimera.event/1"`).
 - Keys are `snake_case`. Optional fields are **omitted** when empty, never serialised as `null`.
 - Timestamps are RFC 3339 in UTC with a `Z` suffix. Producers write millisecond precision
   (`2026-11-28T18:45:26.014Z`); readers accept any fractional precision.
-- Proposed size limit: one serialised event (one line, without the newline) is at most 64 KiB
-  (`chimera_event::MAX_EVENT_BYTES`). **Not yet enforced by the sensor**; see the TODOs below.
+- Size limit: one serialised event (one line, without the newline) is at most 64 KiB, 65 536 bytes
+  (`chimera_event::MAX_EVENT_BYTES`), signature included. See [Size limit](#size-limit).
 - The sensor spool writes one file per UTC day: `events-YYYY-MM-DD.jsonl`.
+
+## Size limit
+
+Agreed with the SIEM side (#8) and enforced by the sensor since #71:
+
+- **Measured on the final line.** The spool writer signs each event and then checks the signed line, without its
+  newline, against `MAX_EVENT_BYTES`. The signature (`sig`, about 170 bytes) counts, so an event just under the
+  limit before signing cannot slip through. A line of exactly 65 536 bytes is written; 65 537 is not.
+- **Dropped, never truncated.** An event over the limit is dropped and counted (`dropped_oversized` in the sensor's
+  `stopped` summary, for the metrics endpoint in #25), with a rate-limited warning (at most one a minute, with the
+  number dropped) that names the kind, the session and the size, never the content. Cutting a signed line would
+  invalidate its signature, and there is no `chimera.event/1` field to report the drop in the event stream; see
+  the TODO below.
+- **Bounded at capture, so drops should not happen.** Each decoy bounds what it puts in an event so that even
+  hostile input stays within the limit, using the existing `truncated` flags:
+  - `auth.attempt`: credentials are cut at the Telnet line limit (`telnet.max_line_bytes`, at most 4096) or 256
+    bytes for HTTP. Even 4096 control characters, which escape to six bytes each, fit with `plain` capture.
+  - `session.end`: `capture.raw_input_max_bytes` is at most 32 768 (base64: 43 692 bytes); the Telnet fingerprint
+    has at most 64 entries.
+  - `http.request`: `target` is cut to at most 16 KiB of JSON (`target.truncated`), the body to its first 12 KiB
+    (`body.truncated`), and headers are recorded in order only while the event's data stays within 63 488 bytes
+    (64 KiB less 2 KiB for the envelope and signature); the rest are left out and `headers_truncated` is set.
+  - Every decoy `profile` is 1-64 characters of `[A-Za-z0-9._:-]`, because it is in every event.
+- **Second line of defence.** The shipper still counts and skips any record over 64 KiB (`skipped_oversized`), for
+  example from a build that predates #71.
 
 ## Transport to the SIEM
 
@@ -303,7 +328,8 @@ raises the alert for the attempt (SecureSeaHorseSIEM#28).
 - `text` is the input decoded as UTF-8, with invalid sequences replaced by U+FFFD.
 - `raw_b64` is present only when the input was not valid UTF-8. It holds the exact bytes, base64-encoded (standard
   alphabet, padded).
-- `truncated` is present only when the input exceeded the line limit.
+- `truncated` is present only when the input exceeded the decoy's limit (the line limit, or the event size budget for
+  an HTTP `target`) and only a prefix was kept.
 
 ### `session.end`
 
@@ -332,11 +358,11 @@ One request received by the HTTP decoy, emitted before any `auth.attempt` it car
 | `request` | integer ≥ 1 | Request number within the session (keep-alive) |
 | `method`, `version` | CapturedText | As sent, for example `GET` and `HTTP/1.1` |
 | `target` | CapturedText | Request target as sent: path and query, not decoded. Absolute-form (`http://…`) and `CONNECT` authority-form targets are recorded but never proxied. |
-| `headers` | array of `{name, value, redacted?}` | Up to the configured limit (64 by default), in order, name case preserved. Both fields are CapturedText. |
-| `headers_truncated` | `true`, optional | More headers were sent than recorded |
+| `headers` | array of `{name, value, redacted?}` | Up to the configured limit (64 by default), in order, name case preserved, and only as many as fit the event size limit. Both fields are CapturedText. |
+| `headers_truncated` | `true`, optional | More headers were sent than recorded (over `http.max_headers`, or left out to keep the event within 64 KiB) |
 | `body.declared_length` | integer, optional | The `Content-Length` the client sent |
-| `body.b64`, `body.captured_bytes`, `body.sha256` | string, integer, hex | The captured prefix of the body (8 KiB by default) and its hash |
-| `body.truncated` | `true`, optional | The body was longer than captured; the connection was then closed |
+| `body.b64`, `body.captured_bytes`, `body.sha256` | string, integer, hex | The captured prefix of the body (8 KiB by default, never more than 12 KiB in an event) and its hash |
+| `body.truncated` | `true`, optional | The body was longer than captured: longer than `http.max_body_bytes` (the connection was then closed), or than the 12 KiB an event carries |
 | `body.redacted` | `true`, optional | See below |
 | `status` | integer | Status the decoy answered with (200, 400, 401, 404, 405 or 431) |
 
@@ -366,7 +392,7 @@ capture), then the SIEM transport (SecureSeaHorseSIEM#28), then wire compatibili
 | --- | --- | --- |
 | `schema`, `event_id` (UUIDv7), JSON Lines, `snake_case`, unknown keys ignored, breaking change → `/2` | Already the case; kept | Same rules |
 | `ts` RFC 3339 UTC with milliseconds | Adopted: producers write milliseconds with `Z`; readers accept any precision | Compatible with existing records |
-| Max 64 KiB per event | Adopted as a proposed limit (`MAX_EVENT_BYTES`), not yet enforced by the sensor; the shipper counts and skips larger records | Per-record size enforcement on the sensor is a proposed follow-up (#16 added per-source volume budgets, not a per-record size limit) |
+| Max 64 KiB per event | Adopted (`MAX_EVENT_BYTES`), measured on the signed line. The sensor bounds captured input and drops (never truncates) anything still over the limit (#71); the shipper also counts and skips larger records | Truncating a signed record would break its signature |
 | `sensor.id` (operator string such as `chm-lab-01`) | `sensor.sensor_id` kept, defined as the persisted random UUID; `sensor.display_name` added | Owner decision #13 overrides the draft |
 | `sensor.deployment` (`lab` / `internet` / `client_internal`) | Not adopted; `sensor.environment` (`lab` / `production`) and `sensor.deployment_id` kept | The SIEM proposal already keys on `environment`; a finer split is an open question (#12, #49) |
 | `tenant_id` | Adopted as the required top-level `tenant` (lowercase slug) | Owner decision (#8) |
@@ -394,9 +420,10 @@ capture), then the SIEM transport (SecureSeaHorseSIEM#28), then wire compatibili
 - **Training labels** (`malicious`, `synthetic`, scanner allowlists, reviewer). `environment` already separates lab
   traffic from production; analyst labels belong downstream of the sensor. Pseudonymising usernames for training is
   part of the data-protection work (#39).
-- **Event size limit enforcement** on the sensor: proposed follow-up (per-source event budgets are done, #16).
-  **End-to-end validation of the sensor's own output
-  against the JSON Schema**: #31.
+- **Reporting size-limit drops in the event stream.** Today an oversized event is only logged and counted on the
+  sensor (#71). Proposal for a later schema revision, to agree with the SIEM side first: a sensor health event, or a
+  `session.rejected`-style counter such as `events_dropped_oversized` on `session.end`, so the SIEM sees the loss.
+  **End-to-end validation of the sensor's own output against the JSON Schema**: #31.
 - **Sensor identity sign-off.** The identity model of #13 (`sensor_id` as a random UUID, `display_name`, the
   enrolment mapping) stays PROVISIONAL until the SIEM side confirms identity binding in #75.
 
