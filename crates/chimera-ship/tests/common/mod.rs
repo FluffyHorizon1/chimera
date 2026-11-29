@@ -289,6 +289,7 @@ impl MockSiem {
 
     pub fn config(&self, pki: &Pki, spool_dir: PathBuf, state_dir: PathBuf) -> Config {
         Config {
+            metrics: Default::default(),
             ship: ShipConfig {
                 enabled: true,
                 spool_dir,

@@ -4,6 +4,7 @@
 //! The shipper has its own configuration file and process so that SIEM credentials (the mTLS client key) are never
 //! available to the decoys.
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -22,6 +23,53 @@ pub struct Config {
     pub ship: ShipConfig,
     /// Required when `ship.enabled` is true.
     pub siem: Option<SiemConfig>,
+    /// Local runtime metrics (#25). Off by default.
+    #[serde(default)]
+    pub metrics: MetricsConfig,
+}
+
+/// `[metrics]`: the shipper's local runtime counters (#25), never sent anywhere. See `docs/METRICS.md`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct MetricsConfig {
+    /// Serve Prometheus text at `GET /metrics` on this address (an IP literal with a port) while shipping runs.
+    /// Unset (the default): no endpoint. Must be a loopback address unless `expose = true`.
+    pub listen: Option<SocketAddr>,
+    /// Allow a non-loopback `listen` address (the same explicit opt-in as the sensor's listeners).
+    pub expose: bool,
+    /// Log every non-zero counter at `info` this often, in seconds. 0 (the default) turns it off; otherwise
+    /// 10..=86400.
+    pub log_interval_secs: u64,
+}
+
+impl MetricsConfig {
+    pub fn validate(&self) -> Result<()> {
+        match self.listen {
+            Some(listen) if listen.ip().is_loopback() && self.expose => bail!(
+                "metrics.expose = true but metrics.listen = \"{listen}\" is a loopback address; remove metrics.expose"
+            ),
+            Some(listen) if !listen.ip().is_loopback() && !self.expose => bail!(
+                "metrics.listen = \"{listen}\" is not a loopback address. Exposing the metrics endpoint is an \
+                 explicit decision: set metrics.expose = true to allow it, or use a loopback address such as \
+                 \"127.0.0.1:{}\"",
+                listen.port()
+            ),
+            Some(listen) if listen.ip().is_multicast() => {
+                bail!("metrics.listen = \"{listen}\" is a multicast address")
+            }
+            None if self.expose => bail!("metrics.expose = true needs metrics.listen"),
+            _ => {}
+        }
+        if self.log_interval_secs != 0 && !(10..=86_400).contains(&self.log_interval_secs) {
+            bail!("metrics.log_interval_secs must be 0 (off) or 10..=86400");
+        }
+        Ok(())
+    }
+
+    /// `Some` when periodic metric logs are on.
+    pub fn log_interval(&self) -> Option<Duration> {
+        (self.log_interval_secs > 0).then(|| Duration::from_secs(self.log_interval_secs))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -167,6 +215,7 @@ impl Config {
                  sensor's sensor_id (see docs/SHIPPING.md, \"Device identity\")"
             );
         }
+        self.metrics.validate()?;
         if !s.enabled {
             return Ok(());
         }
@@ -239,5 +288,27 @@ mod tests {
             Config::parse("[ship]\nmax_batch_records = 32\nmax_batch_bytes = 262144\n").is_ok()
         );
         assert!(Config::parse("[ship]\nunknown = 1\n").is_err());
+    }
+
+    #[test]
+    fn metrics_are_off_by_default_and_loopback_unless_exposed() {
+        let c = Config::parse("").unwrap();
+        assert!(c.metrics.listen.is_none() && c.metrics.log_interval().is_none());
+        assert!(Config::parse("[metrics]\nlisten = \"127.0.0.1:9465\"\n").is_ok());
+        assert!(
+            Config::parse("[metrics]\nlisten = \"[::1]:9465\"\nlog_interval_secs = 60\n").is_ok()
+        );
+        for bad in [
+            "[metrics]\nlisten = \"0.0.0.0:9465\"\n",
+            "[metrics]\nlisten = \"192.0.2.1:9465\"\n",
+            "[metrics]\nlisten = \"127.0.0.1:9465\"\nexpose = true\n",
+            "[metrics]\nexpose = true\n",
+            "[metrics]\nlog_interval_secs = 5\n",
+            "[metrics]\nlisten = \"localhost:9465\"\n",
+            "[metrics]\nport = 1\n",
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
+        assert!(Config::parse("[metrics]\nlisten = \"0.0.0.0:9465\"\nexpose = true\n").is_ok());
     }
 }

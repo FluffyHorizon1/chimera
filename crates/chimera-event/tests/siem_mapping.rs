@@ -282,8 +282,13 @@ fn corr_event_fields_follow_the_spec() {
         let ce: CorrEvent = to_corr_event(&event, DEVICE_ID);
         assert_eq!(ce.device_id, DEVICE_ID);
         assert_eq!(ce.source, SOURCE);
-        assert_eq!(ce.machine_ip, event.dst.ip.to_string());
-        assert_eq!(ce.indicator, event.src.ip.to_string());
+        if let EventBody::SensorHealth(_) = &event.body {
+            // PROVISIONAL (#123): sensor-wide, no connection, so no addresses.
+            assert_eq!((ce.machine_ip.as_str(), ce.indicator.as_str()), ("", ""));
+        } else {
+            assert_eq!(ce.machine_ip, event.dst.ip.to_string());
+            assert_eq!(ce.indicator, event.src.ip.to_string());
+        }
         assert_eq!(
             i128::from(ce.timestamp_ms) * 1_000_000,
             event.ts.unix_timestamp_nanos()
@@ -324,8 +329,41 @@ fn lab_events_do_not_feed_correlation() {
         event.sensor.environment = Environment::Lab;
         assert!(!feeds_correlation(&event));
         event.sensor.environment = Environment::Production;
-        assert!(feeds_correlation(&event));
+        // PROVISIONAL (#123): sensor.health is a health signal and never feeds correlation, even in production.
+        let health = matches!(event.body, EventBody::SensorHealth(_));
+        assert_eq!(feeds_correlation(&event), !health, "{}", event.kind());
     }
+}
+
+/// PROVISIONAL (#123): a sensor.health maps to low, with its present counters in `detail` and nothing else.
+#[test]
+fn sensor_health_maps_to_low_with_counters_in_detail() {
+    let mut seen = 0;
+    for event in golden_events() {
+        let EventBody::SensorHealth(h) = &event.body else {
+            continue;
+        };
+        let ce = to_corr_event(&event, DEVICE_ID);
+        assert_eq!(ce.severity, Severity::Low);
+        assert_eq!(ce.category, "deception.sensor.health");
+        assert_eq!(ce.target_user, "");
+        let detail: Value = serde_json::from_str(&ce.detail).unwrap();
+        let data = serde_json::to_value(h).unwrap();
+        for (k, v) in data.as_object().unwrap() {
+            assert_eq!(&detail[k], v, "{k}");
+        }
+        for k in [
+            "events_dropped_queue_full",
+            "events_dropped_daily_cap",
+            "events_dropped_error",
+            "events_dropped_oversized_unreported",
+            "events_dropped_budget",
+        ] {
+            assert_eq!(detail.get(k).is_some(), data.get(k).is_some(), "{k}");
+        }
+        seen += 1;
+    }
+    assert!(seen >= 2);
 }
 
 /// The CorrEvent never carries a plaintext password, raw input, a body or header values, and stays bounded

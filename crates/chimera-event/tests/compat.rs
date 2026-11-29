@@ -19,8 +19,9 @@ use chimera_event::timestamp::parse_rfc3339;
 use chimera_event::{
     AuthAttempt, CapturedText, EndReason, Endpoint, Environment, Event, EventBody, HttpBody,
     HttpHeader, HttpRequest, HttpSummary, KINDS, ParseError, PasswordCapture, PasswordMode,
-    RawCapture, RejectReason, SensorInfo, SessionEnd, SessionRejected, SessionStart, Signature,
-    SignatureAlg, TelnetCommand, TelnetFingerprint, TelnetOption, Transport, json_schema,
+    RawCapture, RejectReason, SensorHealth, SensorInfo, SessionEnd, SessionRejected, SessionStart,
+    Signature, SignatureAlg, TelnetCommand, TelnetFingerprint, TelnetOption, Transport,
+    json_schema,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -210,10 +211,22 @@ fn cases() -> Vec<(&'static str, Event)> {
     }));
     // Records added after the first release go last, so every earlier record keeps its event_id, seq and bytes;
     // they are grouped with their kind below.
-    // #86 (PROVISIONAL, additive): a session.end reporting oversized drops.
+    // #86 (agreed, additive): a session.end reporting oversized drops.
     bodies.push(EventBody::SessionEnd(SessionEnd {
         events_dropped_oversized: std::num::NonZeroU32::new(2),
         ..session_end(EndReason::ClientClosed, false)
+    }));
+    // #123 (PROVISIONAL, additive kind): sensor-wide health reports, every counter, then a single one.
+    bodies.push(EventBody::SensorHealth(SensorHealth {
+        events_dropped_queue_full: std::num::NonZeroU32::new(3),
+        events_dropped_daily_cap: std::num::NonZeroU32::new(1),
+        events_dropped_error: std::num::NonZeroU32::new(2),
+        events_dropped_oversized_unreported: std::num::NonZeroU32::new(u32::MAX),
+        events_dropped_budget: std::num::NonZeroU32::new(17),
+    }));
+    bodies.push(EventBody::SensorHealth(SensorHealth {
+        events_dropped_oversized_unreported: std::num::NonZeroU32::new(1),
+        ..SensorHealth::default()
     }));
 
     let ts = parse_rfc3339("2026-11-28T18:45:26.014Z").unwrap();
@@ -250,6 +263,16 @@ fn cases() -> Vec<(&'static str, Event)> {
                 },
                 body,
             );
+            if matches!(event.body, EventBody::SensorHealth(_)) {
+                // Sensor-wide: no connection and no decoy.
+                let none = Endpoint {
+                    ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                    port: 0,
+                };
+                (event.src, event.dst) = (none, none);
+                event.sensor.decoy = chimera_event::SENSOR_WIDE.into();
+                event.sensor.profile = chimera_event::SENSOR_WIDE.into();
+            }
             event.event_id =
                 Uuid::parse_str(&format!("01a22379-f97e-70d0-aba1-66dd24317{i:03x}")).unwrap();
             event.ts = ts;

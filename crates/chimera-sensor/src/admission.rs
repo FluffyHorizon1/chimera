@@ -144,6 +144,9 @@ pub struct AdmissionStats {
     pub reports_capped: AtomicU64,
     /// Source records evicted because the table was full.
     pub sources_evicted: AtomicU64,
+    /// Connections a decoy's own session limits refused (`max_sessions`, `max_sessions_per_source` of the decoy's
+    /// table) after the sensor-wide checks admitted them.
+    pub rejected_decoy_limit: AtomicU64,
 }
 
 /// What a `session.rejected` event should carry.

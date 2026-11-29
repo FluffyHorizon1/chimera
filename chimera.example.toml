@@ -130,3 +130,16 @@ max_headers = 64
 max_body_bytes = 8192
 max_session_bytes = 65536
 failure_delay_ms = 500
+
+# Local runtime metrics (#25, docs/METRICS.md). Off by default. Counters only: no event content or addresses.
+[metrics]
+# Serve Prometheus text at GET /metrics. Loopback only unless expose = true (the same opt-in as the decoys).
+# listen = "127.0.0.1:9464"
+# Log every non-zero counter at info level this often (seconds, 10..=86400; 0 = off).
+log_interval_secs = 0
+
+# Sensor-wide sensor.health events (PROVISIONAL, #123, pending SIEM agreement; docs/EVENT_SCHEMA.md). Off by
+# default. When on, the sensor writes one at most this often (seconds, 60..=86400) if events were lost since the
+# previous one, and once more at shutdown.
+[health]
+event_interval_secs = 0

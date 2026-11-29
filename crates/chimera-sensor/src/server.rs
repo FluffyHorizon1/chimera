@@ -145,6 +145,13 @@ fn admit<D: Decoy>(
                 .limiter
                 .try_acquire(src.ip)
                 .map(|decoy_guard| (sensor_guard, decoy_guard))
+                .inspect_err(|_| {
+                    common
+                        .admission
+                        .stats()
+                        .rejected_decoy_limit
+                        .fetch_add(1, Ordering::Relaxed);
+                })
         });
     match admitted {
         Ok(guards) => {

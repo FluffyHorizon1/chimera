@@ -38,4 +38,41 @@ impl EventSink {
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
+
+    /// A read-only view of the queue for metrics (#25) that does not keep the writer running: once every sink is
+    /// dropped the writer still drains and stops.
+    pub fn probe(&self) -> QueueProbe {
+        QueueProbe {
+            tx: self.tx.downgrade(),
+            capacity: self.tx.max_capacity(),
+            dropped: Arc::clone(&self.dropped),
+        }
+    }
+}
+
+/// See [`EventSink::probe`].
+#[derive(Clone)]
+pub struct QueueProbe {
+    tx: mpsc::WeakSender<Event>,
+    capacity: usize,
+    dropped: Arc<AtomicU64>,
+}
+
+impl QueueProbe {
+    /// Events waiting for the writer (0 once every sink is gone).
+    pub fn depth(&self) -> usize {
+        self.tx
+            .upgrade()
+            .map_or(0, |tx| self.capacity.saturating_sub(tx.capacity()))
+    }
+
+    /// The queue's capacity (`sensor.queue_capacity`).
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Events dropped because the queue was full or closed.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
 }

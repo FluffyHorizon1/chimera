@@ -67,6 +67,10 @@ For each record of a `0x0D` batch, the SIEM:
   events of the session the sensor dropped for exceeding 64 KiB. The SIEM shows it in detail only when
   non-zero and never uses it to change severity. Strict parse: a JSON integer from 1 to 2^32−1; absent
   means 0; an explicit 0 or any other value fails parse and is not coerced.
+- `sensor.health` (**PROVISIONAL**, #123, pending SIEM agreement): each `events_dropped_*` counter that is
+  present (`queue_full`, `daily_cap`, `error`, `oversized_unreported`, `budget`). A sensor-health signal, not a
+  security one: it never feeds correlation, alerts or response (lab or production), and never changes severity.
+  It involves no connection, so `machine_ip` and `indicator` are empty and `src_port`/`dst_port` are 0.
 - `http.request`: `method`, `target` and `status`. `target` is the path only (at most 256 bytes): user
   information, query, fragment and path parameters are removed, so no parameter value reaches correlation. Never
   header values or the body (which sensors no longer store).
@@ -81,6 +85,7 @@ For each record of a `0x0D` batch, the SIEM:
 | `auth.attempt` | `password.length` > 0 | `deception.auth.credential` | `medium` | Credential submission (`high` only through the repeat rules) |
 | `session.end` | | `deception.session.end` | `low` | Session summary |
 | `http.request` | | `deception.http.request` | `low` | Request to an HTTP decoy |
+| `sensor.health` | | `deception.sensor.health` | `low` | **PROVISIONAL** (#123): sensor-wide counts of lost events; never correlated |
 
 - The condition uses `password.length`, which is present in every password mode, so the result does not depend on
   how the sensor captures passwords.

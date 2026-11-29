@@ -41,6 +41,7 @@ pub const JSON_SCHEMA_ID: &str =
 
 pub mod fs_perm;
 pub mod identity;
+pub mod metrics;
 pub mod siem_mapping;
 pub mod signing;
 pub mod timestamp;
@@ -52,7 +53,11 @@ pub const KINDS: &[&str] = &[
     "auth.attempt",
     "session.end",
     "http.request",
+    "sensor.health",
 ];
+
+/// `sensor.decoy` and `sensor.profile` of a sensor-wide event ([`SensorHealth`]), which no decoy produced.
+pub const SENSOR_WIDE: &str = "sensor";
 
 /// SecureSeaHorse agent-protocol message type that carries `chimera.event/1` records to the SIEM
 /// (`MSG_DECEPTION`, reserved in FluffyHorizon1/SecureSeaHorseSIEM#28; `0x0C` is the SIEM's `MSG_LOG_BATCH`).
@@ -767,6 +772,9 @@ pub enum EventBody {
     /// One HTTP request received by an HTTP decoy, and the status it was answered with.
     #[serde(rename = "http.request")]
     HttpRequest(HttpRequest),
+    /// PROVISIONAL (#123, pending SIEM agreement): sensor-wide health counters, not tied to any connection.
+    #[serde(rename = "sensor.health")]
+    SensorHealth(SensorHealth),
 }
 
 impl EventBody {
@@ -777,6 +785,7 @@ impl EventBody {
             Self::AuthAttempt(_) => "auth.attempt",
             Self::SessionEnd(_) => "session.end",
             Self::HttpRequest(_) => "http.request",
+            Self::SensorHealth(_) => "sensor.health",
         }
     }
 }
@@ -1033,6 +1042,51 @@ pub struct SessionEnd {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 4_294_967_295u32))]
     pub events_dropped_oversized: Option<std::num::NonZeroU32>,
+}
+
+/// PROVISIONAL (#123, pending SIEM agreement): a sensor-wide health report of events the sensor lost that no
+/// `session.end` can report, so that the loss is visible in the event stream. A sensor-health signal, not a
+/// security one: it must not change severity or feed correlation, alerts or response.
+///
+/// Envelope: `session_id` identifies one sensor run (a new UUIDv7 at every start) and `seq` counts the run's
+/// `sensor.health` events from 0, so a gap in `seq` shows a lost report. `src` and `dst` are `0.0.0.0:0` (no
+/// connection is involved) and `sensor.decoy` and `sensor.profile` are `sensor`.
+///
+/// Every counter is the number of events lost **since the previous `sensor.health` of the same run** (or since the
+/// start), an integer from 1 to 4294967295 (2^32-1), absent when 0 and saturating at 2^32-1. The sensor sends one
+/// only when at least one counter is non-zero, at most once per configured interval, and once more at shutdown.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(extend("minProperties" = 1))]
+pub struct SensorHealth {
+    /// Events dropped because the queue between the decoys and the spool writer was full.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 4_294_967_295u32))]
+    pub events_dropped_queue_full: Option<std::num::NonZeroU32>,
+    /// Events dropped because the day's spool file reached its size cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 4_294_967_295u32))]
+    pub events_dropped_daily_cap: Option<std::num::NonZeroU32>,
+    /// Events dropped because they could not be serialised, signed or written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 4_294_967_295u32))]
+    pub events_dropped_error: Option<std::num::NonZeroU32>,
+    /// Events dropped for exceeding the 64 KiB per-event limit (#71) that no `session.end` reports
+    /// (`events_dropped_oversized`, #86): the `session.end` was itself lost, or too many sessions had unreported
+    /// drops at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 4_294_967_295u32))]
+    pub events_dropped_oversized_unreported: Option<std::num::NonZeroU32>,
+    /// Events dropped because their source's event budget was exhausted (#16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 4_294_967_295u32))]
+    pub events_dropped_budget: Option<std::num::NonZeroU32>,
+}
+
+impl SensorHealth {
+    /// Whether every counter is absent (such a report is never sent).
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// HTTP part of a session summary.
