@@ -8,6 +8,7 @@
 //! Modules:
 //!
 //! - [`frame`]: v2 frame header, HMAC and heartbeat encoding, matched to the SIEM's C++ code.
+//! - [`identity`]: the sensor's `sensor_id` and the SIEM `device_id` derived from it.
 //! - [`batch`]: the `MSG_DECEPTION` payload (`CHIMERA-DECEPTION/1`). PROVISIONAL.
 //! - [`spool`]: reads complete records from the sensor's spool files, within the SIEM's limits.
 //! - [`state`]: the durable cursor.
@@ -20,6 +21,7 @@ pub mod backoff;
 pub mod batch;
 pub mod config;
 pub mod frame;
+pub mod identity;
 pub mod shipper;
 pub mod spool;
 pub mod state;
@@ -31,8 +33,9 @@ use std::sync::Arc;
 use anyhow::Result;
 use tokio::sync::watch;
 
-/// Run the shipper for a loaded configuration. Returns immediately, without any network activity, when shipping
-/// is disabled.
+/// Run the shipper for a loaded configuration. Returns immediately, without any network activity (and without
+/// reading the sensor identity), when shipping is disabled. Otherwise it reads the sensor's identity first and
+/// refuses to start if it is missing, unsafe or corrupt, or if the deprecated `ship.device_id` does not match it.
 pub async fn run(
     config: &config::Config,
     stats: Arc<shipper::ShipStats>,
@@ -43,9 +46,11 @@ pub async fn run(
         tracing::info!("shipping is disabled (ship.enabled = false); not connecting anywhere");
         return Ok(());
     }
-    let connector = transport::SiemConnector::new(config)?;
+    let identity = identity::resolve(&config.ship)?;
+    tracing::info!(sensor_id = %identity.sensor_id, device_id = identity.device_id, "shipping as this sensor");
+    let connector = transport::SiemConnector::new(config, &identity)?;
     shipper::run(
-        shipper::Settings::from(&config.ship),
+        shipper::Settings::new(&config.ship, &identity),
         connector,
         stats,
         shutdown,

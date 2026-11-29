@@ -10,8 +10,8 @@ SIEM servers without a `MSG_DECEPTION` handler (v5.1.1 and earlier) read the fra
 continue; the tests therefore run against an in-process mock of the agent port, never a real SIEM.
 
 ```bash
-cp chimera-ship.example.toml chimera-ship.toml   # git-ignored; set device_id and the [siem] section
-cargo run -p chimera-ship -- check-config --config chimera-ship.toml
+cp chimera-ship.example.toml chimera-ship.toml   # git-ignored; set sensor_state_dir and the [siem] section
+cargo run -p chimera-ship -- check-config --config chimera-ship.toml   # prints sensor_id and the SIEM device_id
 cargo run -p chimera-ship -- run --config chimera-ship.toml
 ```
 
@@ -29,7 +29,42 @@ References are to FluffyHorizon1/SecureSeaHorseSIEM at `0809e36` (v5.1.1), read-
 | Frame cap | `payload_len > 1048576` drops the connection | `handle_client_ssl` |
 | HMAC failure | The frame is dropped, the stream continues | `handle_client_ssl` |
 | Heartbeat | `MSG_HEARTBEAT_PING` (0x01) with a 16-byte payload (`int64 timestamp_ms`, `int32 device_id`, `uint32 seq`, big-endian); the server echoes it as `MSG_HEARTBEAT_PONG` (0x02), signed with the session key | `HeartbeatPayload`, `send_heartbeat_ping`, `send_heartbeat_pong` |
-| Device identity | Integer `device_id`, configured per agent | `client.cpp` `device_id`, `log_batch.h` |
+| Device identity | Signed 32-bit integer `device_id` per agent, in the heartbeat and the batch header; Chimera derives it from `sensor_id` (see [Device identity](#device-identity)) | `client.cpp` `device_id`, `log_batch.h` |
+
+## Device identity
+
+The SIEM identifies an agent by an integer `device_id`. The shipper does not take it from its own configuration
+(#74): it reads the sensor's persisted `sensor_id` ([EVENT_SCHEMA.md](EVENT_SCHEMA.md#sensor-identity-and-enrolment))
+and derives `device_id` from it, so a sensor has one identity and the SIEM enrols that one.
+
+- **Source.** `[ship] sensor_state_dir` is the sensor's `[sensor] state_dir` (default `state`). The shipper reads
+  `<sensor_state_dir>/sensor-id` with the sensor's own rules (shared code in `chimera_event::identity`) and only
+  reads it: it never creates an identity or a directory.
+- **Fail closed.** With shipping enabled, the shipper refuses to start if the file is missing (run the sensor, or
+  `chimera-sensor sensor-id`, first), is not a regular file, is writable by other users, or does not hold one
+  lowercase hyphenated version 4 UUID. With shipping disabled, `run` does not read it.
+- **Mapping.** `device_id` = the first four bytes (big-endian) of SHA-256(`"chimera.device_id/1"`, a NUL byte, the
+  16 bytes of `sensor_id`), shifted right by two bits, with bit 30 set. The result is always between 2^30
+  (1073741824) and 2^31 − 1: positive, fits the SIEM's `int32`, deterministic, and clear of small hand-assigned
+  agent IDs such as 7001. Example: `sensor_id` `3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93` (the one in the schema
+  examples) gives `device_id` `1988090721`. Because it is a 30-bit hash, two sensors could in principle collide
+  (about 1 in 900,000 among 50 sensors); the SIEM must refuse to enrol a `device_id` that is already taken, and the
+  operator then re-identifies one sensor (delete its `sensor-id` and enrol the new one).
+- **Enrolment.** `chimera-ship check-config` prints `sensor_id` and the derived `device_id`; the sensor's enrolment
+  record (`chimera-sensor signing-key show`, [SIGNING.md](SIGNING.md)) and `chimera-sensor check-config` carry the
+  same `device_id`. The SIEM enrols the sensor under that `device_id` and maps it to the `sensor_id`.
+- **Only this sensor's records.** A spool record whose `sensor.sensor_id` is missing or differs from the identity is
+  not shipped under this sensor's `device_id`: it is skipped, logged and counted (`skipped_foreign_sensor`). A spool
+  directory should only ever hold one sensor's events; this guards against a copied or shared spool.
+- **Access.** The shipper's account needs read access to `sensor_state_dir` and `sensor-id`. Run the shipper under
+  the sensor's account, or give the shipper's group read access to the directory (mode `0750`) and to `sensor-id`
+  (`0640`). Do not loosen `signing-key`: it stays owner-only and the sensor refuses it otherwise.
+- **Migration from `[ship] device_id`.** The key is deprecated. If it is still set, it must equal the derived value,
+  otherwise the shipper (and `check-config` with shipping enabled) refuses to start with a message giving the
+  derived value; `0` or a negative value is rejected outright. To migrate: run `chimera-ship check-config`, enrol the
+  printed `device_id` in the SIEM for the sensor (or update its device record), remove `device_id` from
+  `chimera-ship.toml`, and restart the shipper. Events already delivered under the old hand-set `device_id` stay
+  under that device in the SIEM; key per-sensor history on `sensor_id`.
 
 ## `MSG_DECEPTION` payload (PROVISIONAL until the SIEM handler ships)
 
@@ -38,7 +73,7 @@ compact `chimera.event/1` JSON object per line, exactly as in the spool.
 
 ```text
 CHIMERA-DECEPTION/1
-device_id=7001
+device_id=1988090721
 batch_seq=42
 timestamp_ms=1764355526014
 record_count=2
@@ -85,7 +120,8 @@ backoff and jitter and resends from the last committed cursor, with the same `ba
 possible and are removed on `event_id` by the SIEM. A crash or restart at any point loses nothing: the cursor never
 moves past a record that was not confirmed.
 
-Lines that are skipped rather than shipped, and counted: not a `chimera.event/1` JSON object; over 64 KiB; the
+Lines that are skipped rather than shipped, and counted: not a `chimera.event/1` JSON object; over 64 KiB; a record
+of another sensor (`sensor.sensor_id` missing or not this sensor's, see [Device identity](#device-identity)); the
 unterminated last line of a spool file the sensor has finished with (crash mid-write). A line the sensor is still
 writing is never consumed.
 
@@ -156,10 +192,8 @@ The shipper carries no severity: the SIEM assigns severity when it maps an event
 - **Retention ceiling.** With `[spool] ship_state_dir` set, retention keeps unshipped files (see above), but an outage
   longer than the hard ceiling (`unshipped_max_days`, `max_total_bytes`) still deletes unshipped data, loudly and
   counted. Without `ship_state_dir`, retention is by age only.
-- **Sensor identity.** The sensor now has a persisted random `sensor_id` (#13; print it with
-  `chimera-sensor sensor-id`). The SIEM maps its `device_id` to that `sensor_id` at enrolment, but the shipper still
-  takes the enrolled `device_id` by hand (`[ship] device_id`) and does not check it against the records it sends;
-  deriving or looking it up automatically is a follow-up.
+- **Device ID collisions.** The derived `device_id` is a 30-bit hash of `sensor_id` (see
+  [Device identity](#device-identity)); uniqueness relies on the SIEM refusing a duplicate at enrolment.
 - **Schema fields `tenant` and `sig`.** The required `tenant` field and the per-event signature `sig` (specified in
   [EVENT_SCHEMA.md](EVENT_SCHEMA.md#signatures-sig); signed by the sensor since #57) pass through unchanged, because
   the shipper forwards records as written; tests ship the signed test vectors and check them byte for byte. The one

@@ -4,7 +4,7 @@
 //!   A crash, shutdown, write error or timeout before that leaves the cursor where it was, and the same records are
 //!   sent again after reconnecting (duplicates are possible; receivers deduplicate on `event_id`). No record is
 //!   skipped except those counted in [`ShipStats`] (not a `chimera.event/1` record, over 64 KiB, truncated tail of a
-//!   finished file, or a spool file deleted before it was shipped: by sensor retention without `ship_state_dir`, or
+//!   finished file, a record of another sensor, or a spool file deleted before it was shipped: by sensor retention without `ship_state_dir`, or
 //!   by its hard ceiling).
 //! - Batches respect all three SIEM limits: 64 KiB per record, 256 KiB per payload, 32 records.
 //! - Failures back off exponentially with jitter, up to `backoff_max_ms`.
@@ -21,6 +21,7 @@ use tokio::sync::watch;
 use crate::backoff::Backoff;
 use crate::batch::{self, BatchHeader};
 use crate::config::ShipConfig;
+use crate::identity::DeviceIdentity;
 use crate::spool::{self, Limits};
 use crate::state::{self, ShipState};
 use crate::transport::{Connector, Session};
@@ -35,6 +36,8 @@ pub struct ShipStats {
     pub skipped_invalid: AtomicU64,
     pub skipped_oversized: AtomicU64,
     pub skipped_truncated: AtomicU64,
+    /// Records of another sensor (`sensor.sensor_id` is not this sensor's identity), or without a `sensor_id`.
+    pub skipped_foreign_sensor: AtomicU64,
     pub missing_files: AtomicU64,
     pub normalised_omit: AtomicU64,
 }
@@ -58,13 +61,17 @@ pub struct Settings {
     pub backoff_max: Duration,
 }
 
-impl From<&ShipConfig> for Settings {
-    fn from(c: &ShipConfig) -> Self {
+impl Settings {
+    /// Settings for `c`, shipping as `identity`: only records of `identity.sensor_id` are sent.
+    pub fn new(c: &ShipConfig, identity: &DeviceIdentity) -> Self {
         Self {
             spool_dir: c.spool_dir.clone(),
             state_dir: c.state_dir.clone(),
-            device_id: c.device_id,
-            limits: spool::limits(c.max_batch_records, c.max_batch_bytes),
+            device_id: identity.device_id,
+            limits: Limits {
+                sensor_id: Some(identity.sensor_id),
+                ..spool::limits(c.max_batch_records, c.max_batch_bytes)
+            },
             poll_interval: c.poll_interval(),
             idle_timeout: c.idle_timeout(),
             backoff_initial: Duration::from_millis(c.backoff_initial_ms),
@@ -124,6 +131,9 @@ pub async fn run<C: Connector>(
         stats
             .skipped_truncated
             .fetch_add(s.truncated, Ordering::Relaxed);
+        stats
+            .skipped_foreign_sensor
+            .fetch_add(s.foreign_sensor, Ordering::Relaxed);
         stats
             .missing_files
             .fetch_add(s.missing_files, Ordering::Relaxed);

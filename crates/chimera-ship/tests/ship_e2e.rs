@@ -10,7 +10,10 @@ use std::time::Duration;
 
 use chimera_ship::shipper::ShipStats;
 use chimera_ship::state;
-use common::{DEVICE_ID, MockSiem, Pki, append, event_line, wait_until};
+use common::{
+    MockSiem, Pki, TEST_SENSOR_ID, append, device_id, event_line, foreign_event_line, wait_until,
+    write_sensor_id,
+};
 use tokio::sync::watch;
 
 const DAY1: &str = "events-2026-11-28.jsonl";
@@ -75,7 +78,7 @@ async fn ships_everything_in_order_within_limits_and_resumes_after_restart() {
     assert!(
         batches
             .iter()
-            .all(|b| b.records.len() <= 32 && b.device_id == DEVICE_ID)
+            .all(|b| b.records.len() <= 32 && b.device_id == device_id())
     );
     let seqs: Vec<u64> = batches.iter().map(|b| b.batch_seq).collect();
     assert_eq!(seqs, (0..seqs.len() as u64).collect::<Vec<_>>());
@@ -324,4 +327,124 @@ async fn tenant_and_sig_pass_through_unchanged() {
             vector["canonical"].as_str().unwrap().as_bytes()
         );
     }
+}
+
+#[tokio::test]
+async fn ships_only_this_sensors_records_under_the_derived_device_id() {
+    let pki = Pki::generate();
+    let siem = MockSiem::start(&pki).await;
+    let work = tempfile::tempdir().unwrap();
+    let spool = work.path().join("spool");
+    let mut no_sensor: serde_json::Value = serde_json::from_str(&event_line(3)).unwrap();
+    no_sensor.as_object_mut().unwrap().remove("sensor");
+    let own = [event_line(0), event_line(2), event_line(4)];
+    append(
+        &spool,
+        DAY1,
+        &[
+            own[0].clone(),
+            foreign_event_line(1),
+            own[1].clone(),
+            no_sensor.to_string(),
+            own[2].clone(),
+            foreign_event_line(5),
+        ],
+    );
+    let state_dir = work.path().join("state");
+
+    let run = start(siem.config(&pki, spool, state_dir));
+    assert!(wait_until(10, || siem.state.records().len() >= 3).await);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let stats = run.stop().await;
+    assert_eq!(siem.state.records(), own);
+    assert_eq!(ShipStats::get(&stats.skipped_foreign_sensor), 3);
+    assert_eq!(ShipStats::get(&stats.skipped_invalid), 0);
+    let batches = siem.state.batches.lock().unwrap().clone();
+    assert!(!batches.is_empty());
+    assert!(batches.iter().all(|b| b.device_id == device_id()));
+    assert!(
+        device_id() >= 1 << 30,
+        "derived ids stay clear of small hand-set ones"
+    );
+}
+
+/// Run a shipper that must refuse to start, and check it opened no connection and created nothing.
+async fn refuses_to_start(siem: &MockSiem, config: chimera_ship::config::Config) -> String {
+    let (_tx, rx) = watch::channel(false);
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        chimera_ship::run(&config, Arc::new(ShipStats::default()), rx),
+    )
+    .await
+    .expect("must fail at once")
+    .unwrap_err();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(siem.state.tcp_accepts.load(Ordering::SeqCst), 0);
+    assert!(!config.ship.state_dir.exists());
+    format!("{err:#}")
+}
+
+#[tokio::test]
+async fn missing_or_corrupt_sensor_identity_fails_closed() {
+    let pki = Pki::generate();
+    let siem = MockSiem::start(&pki).await;
+    let work = tempfile::tempdir().unwrap();
+    let spool = work.path().join("spool");
+    append(&spool, DAY1, &[event_line(0)]);
+
+    // Missing: never created by the shipper.
+    let mut config = siem.config(&pki, spool.clone(), work.path().join("state"));
+    let sensor_state = work.path().join("sensor-state");
+    config.ship.sensor_state_dir = sensor_state.clone();
+    let err = refuses_to_start(&siem, config.clone()).await;
+    assert!(err.contains("does not exist"), "{err}");
+    assert!(!sensor_state.exists());
+
+    // Corrupt: left exactly as it is.
+    for bad in [
+        "",
+        "garbage\n",
+        "3F6C2A1E-8B4D-4E7A-9C15-2D8E6F0A7B93\n",
+        "3f6c2a1e-8b4d-1e7a-9c15-2d8e6f0a7b93\n",
+    ] {
+        write_sensor_id(&sensor_state, bad);
+        let err = refuses_to_start(&siem, config.clone()).await;
+        assert!(err.contains("corrupt"), "{bad:?}: {err}");
+        assert_eq!(
+            std::fs::read_to_string(chimera_event::identity::sensor_id_path(&sensor_state))
+                .unwrap(),
+            bad
+        );
+    }
+
+    // A directory where the file should be.
+    std::fs::remove_file(chimera_event::identity::sensor_id_path(&sensor_state)).unwrap();
+    std::fs::create_dir(chimera_event::identity::sensor_id_path(&sensor_state)).unwrap();
+    let err = refuses_to_start(&siem, config).await;
+    assert!(err.contains("not a regular file"), "{err}");
+}
+
+#[tokio::test]
+async fn deprecated_device_id_must_equal_the_derived_one() {
+    let pki = Pki::generate();
+    let siem = MockSiem::start(&pki).await;
+    let work = tempfile::tempdir().unwrap();
+    let spool = work.path().join("spool");
+    append(&spool, DAY1, &[event_line(0)]);
+
+    let mut config = siem.config(&pki, spool.clone(), work.path().join("state"));
+    config.ship.device_id = Some(7001);
+    let err = refuses_to_start(&siem, config).await;
+    assert!(err.contains("deprecated"), "{err}");
+    assert!(err.contains(&device_id().to_string()), "{err}");
+    assert!(err.contains(TEST_SENSOR_ID), "{err}");
+
+    // Equal to the derived value: accepted, so an already-migrated configuration keeps working.
+    let mut config = siem.config(&pki, spool, work.path().join("state"));
+    config.ship.device_id = Some(device_id());
+    let run = start(config);
+    assert!(wait_until(10, || !siem.state.records().is_empty()).await);
+    run.stop().await;
+    let batches = siem.state.batches.lock().unwrap().clone();
+    assert!(batches.iter().all(|b| b.device_id == device_id()));
 }

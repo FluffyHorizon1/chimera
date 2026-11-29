@@ -75,6 +75,10 @@ fn enrolment_record_rotation_and_verify() {
     let active = &shown[0];
     let sensor_id = identity::load(&state).unwrap().unwrap();
     assert_eq!(active["sensor_id"], sensor_id.to_string());
+    assert_eq!(
+        active["device_id"],
+        chimera_event::identity::siem_device_id(&sensor_id)
+    );
     assert_eq!(active["tenant"], "client-01");
     assert_eq!(active["alg"], "ed25519");
     assert_eq!(active["status"], "active");
@@ -90,6 +94,7 @@ fn enrolment_record_rotation_and_verify() {
         keys,
         [
             "alg",
+            "device_id",
             "key_id",
             "public_key",
             "sensor_id",
@@ -112,6 +117,10 @@ fn enrolment_record_rotation_and_verify() {
             "signing key: {}",
             active["key_id"].as_str().unwrap()
         )),
+        "{checked}"
+    );
+    assert!(
+        checked.contains(&format!("SIEM device_id: {}", active["device_id"])),
         "{checked}"
     );
 
