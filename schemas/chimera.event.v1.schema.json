@@ -117,14 +117,15 @@
       "type": "string"
     },
     "HttpBody": {
-      "description": "A bounded prefix of a request body.\nPart of `chimera.event/1` as agreed with the SIEM side in #8.",
+      "description": "A request body's metadata. Request bodies are never stored (SIEM review of #12): sensors write `b64` and\n`sha256` empty, `captured_bytes` 0 and `redacted: true`. The fields are kept so the schema stays compatible;\na body that carries credentials is recorded separately, as an `auth.attempt`.\nPart of `chimera.event/1` as agreed with the SIEM side in #8.",
       "properties": {
         "b64": {
-          "description": "Base64 (standard alphabet, padded) of the bytes captured.",
+          "description": "Always empty: the body is not stored. (Base64, standard alphabet, padded, in records from earlier sensors.)",
           "pattern": "^[A-Za-z0-9+/]*={0,2}$",
           "type": "string"
         },
         "captured_bytes": {
+          "description": "Always 0: the body is not stored. (The number of bytes in `b64` in records from earlier sensors.)",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -136,16 +137,16 @@
           "type": "integer"
         },
         "redacted": {
-          "description": "The body was withheld because it carried a password that is not stored in the clear. `b64` is then empty.",
+          "description": "The body was withheld; always set by current sensors.",
           "type": "boolean"
         },
         "sha256": {
-          "description": "Lowercase hex SHA-256 of the captured bytes; empty when `redacted`.",
+          "description": "Always empty: no hash of the body is kept. (Lowercase hex SHA-256 in records from earlier sensors.)",
           "pattern": "^([0-9a-f]{64})?$",
           "type": "string"
         },
         "truncated": {
-          "description": "The body was longer than the decoy captures.",
+          "description": "The body was longer than the decoy reads.",
           "type": "boolean"
         }
       },
@@ -163,7 +164,7 @@
           "$ref": "#/$defs/CapturedText"
         },
         "redacted": {
-          "description": "Set when the value was withheld because it carries credentials (the `Authorization` header when passwords\nare not stored in the clear). `value.text` is then empty.",
+          "description": "Set when the value was withheld because it carries credentials: always for `Cookie` (only its presence is\nrecorded), and for `Authorization` or any value that may carry a password when passwords are not stored in\nthe clear. `value.text` is then empty.",
           "type": "boolean"
         },
         "value": {

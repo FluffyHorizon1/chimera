@@ -91,8 +91,9 @@ key_id = "lab-2026-11"            # a label for the key, never key material
   startup into memory that is zeroized when released, and is never logged or written to events. It is never needed by the shipper or
   the SIEM, so keep it apart from the spool. The key cannot be supplied in an environment variable, because child
   processes and process listings can read those; mount it as a file instead.
-- **Several sensors.** Copy the same key file and `key_id` to every sensor of one deployment, so their hashes are
-  comparable.
+- **One key per tenant (recommended).** Use the same key file and `key_id` on every sensor of a tenant, and a
+  different key for each tenant. The SIEM matches a credential across sessions and decoys only within one key, so
+  sensors with different keys cannot be correlated; separate tenants should never share one.
 - **Rotation.** Generate a new key file, set a new `key_id`, and restart. Hashes are comparable only under the same
   `key_id`. Delete the old key once nothing needs to match against it.
 - **No key, no start.** In `hmac_sha256` mode the sensor refuses to start when the key is missing, too short, or

@@ -1040,30 +1040,34 @@ pub struct HttpSummary {
 pub struct HttpHeader {
     pub name: CapturedText,
     pub value: CapturedText,
-    /// Set when the value was withheld because it carries credentials (the `Authorization` header when passwords
-    /// are not stored in the clear). `value.text` is then empty.
+    /// Set when the value was withheld because it carries credentials: always for `Cookie` (only its presence is
+    /// recorded), and for `Authorization` or any value that may carry a password when passwords are not stored in
+    /// the clear. `value.text` is then empty.
     #[serde(default, skip_serializing_if = "is_false")]
     pub redacted: bool,
 }
 
-/// A bounded prefix of a request body.
+/// A request body's metadata. Request bodies are never stored (SIEM review of #12): sensors write `b64` and
+/// `sha256` empty, `captured_bytes` 0 and `redacted: true`. The fields are kept so the schema stays compatible;
+/// a body that carries credentials is recorded separately, as an `auth.attempt`.
 /// Part of `chimera.event/1` as agreed with the SIEM side in #8.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HttpBody {
     /// The `Content-Length` the client declared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared_length: Option<u64>,
-    /// Base64 (standard alphabet, padded) of the bytes captured.
+    /// Always empty: the body is not stored. (Base64, standard alphabet, padded, in records from earlier sensors.)
     #[schemars(regex(pattern = r"^[A-Za-z0-9+/]*={0,2}$"))]
     pub b64: String,
+    /// Always 0: the body is not stored. (The number of bytes in `b64` in records from earlier sensors.)
     pub captured_bytes: u64,
-    /// Lowercase hex SHA-256 of the captured bytes; empty when `redacted`.
+    /// Always empty: no hash of the body is kept. (Lowercase hex SHA-256 in records from earlier sensors.)
     #[schemars(regex(pattern = r"^([0-9a-f]{64})?$"))]
     pub sha256: String,
-    /// The body was longer than the decoy captures.
+    /// The body was longer than the decoy reads.
     #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
-    /// The body was withheld because it carried a password that is not stored in the clear. `b64` is then empty.
+    /// The body was withheld; always set by current sensors.
     #[serde(default, skip_serializing_if = "is_false")]
     pub redacted: bool,
 }

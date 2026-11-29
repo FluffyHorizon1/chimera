@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use chimera_event::siem_mapping::{
     CATEGORY_CREDENTIAL, CRITICAL_MIN_DISTINCT_DEVICES, CorrEvent, INDICATOR_PREFIX_LEN,
     MAX_DETAIL_BYTES, MAX_EVENT_SEVERITY, MAX_REPEAT_SEVERITY, MAX_TARGET_USER_BYTES, REPEAT_RULES,
-    SOURCE, Severity, category, feeds_correlation, mapping_table, suggested_severity,
-    to_corr_event,
+    SOURCE, SUGGESTED_RULES, Severity, category, feeds_correlation, mapping_table,
+    suggested_severity, target_path, to_corr_event,
 };
 use chimera_event::{Environment, Event, EventBody, KINDS, PasswordMode, json_schema};
 use serde_json::{Value, json};
@@ -371,4 +371,98 @@ fn documented_example_is_current() {
         doc.contains(&text),
         "docs/SIEM_MAPPING.md must contain the generated auth.attempt CorrEvent:\n{text}"
     );
+}
+
+/// SIEM review of #12: a probe followed by a credential on one decoy is `medium`; no single-decoy suggested rule is
+/// above `medium`, and the table carries the same values as the code.
+#[test]
+fn probe_then_credential_is_medium_and_suggested_rules_are_in_the_table() {
+    let rule = SUGGESTED_RULES
+        .iter()
+        .find(|r| r.name == "deception_probe_then_credential")
+        .unwrap();
+    assert_eq!(rule.severity, Severity::Medium);
+    for r in SUGGESTED_RULES {
+        assert_ne!(r.severity, Severity::Critical, "{}", r.name);
+        if !r.cross_device {
+            assert!(r.severity <= MAX_EVENT_SEVERITY, "{}", r.name);
+        }
+    }
+    let table: Value = serde_json::from_str(&read(&table_path())).unwrap();
+    let rows = table["correlation"]["suggested_rules"].as_array().unwrap();
+    assert_eq!(rows.len(), SUGGESTED_RULES.len());
+    for (row, r) in rows.iter().zip(SUGGESTED_RULES) {
+        assert_eq!(row["name"], r.name);
+        assert_eq!(row["severity"], r.severity.as_str());
+        assert_eq!(row["window_secs"], r.window_secs);
+        assert_eq!(row["cross_device"], r.cross_device);
+    }
+    let doc = read(&root().join("docs/SIEM_MAPPING.md"));
+    assert!(
+        doc.contains("`deception_probe_then_credential` (`medium`"),
+        "SIEM_MAPPING.md must agree"
+    );
+}
+
+/// suggested_severity (code), the committed table and SIEM_MAPPING.md agree for every kind and category.
+#[test]
+fn suggested_severity_code_table_and_doc_agree() {
+    let table: Value = serde_json::from_str(&read(&table_path())).unwrap();
+    let doc = read(&root().join("docs/SIEM_MAPPING.md"));
+    let mut rows_seen = 0;
+    for row in table["kinds"].as_array().unwrap() {
+        let event = golden_events()
+            .into_iter()
+            .chain(examples().into_iter().map(|(_, e)| e))
+            .chain(examples().into_iter().filter_map(|(_, mut e)| {
+                let EventBody::AuthAttempt(a) = &mut e.body else {
+                    return None;
+                };
+                a.password.mode = PasswordMode::LengthOnly;
+                a.password.length = 0;
+                a.password.hmac_sha256 = None;
+                a.password.key_id = None;
+                Some(e)
+            }))
+            .find(|e| e.kind() == row["kind"] && category(e) == row["category"])
+            .unwrap_or_else(|| panic!("no record for {row}"));
+        let severity = suggested_severity(&event).as_str();
+        assert_eq!(row["severity"], severity, "{row}");
+        let cat = row["category"].as_str().unwrap();
+        assert!(
+            doc.lines()
+                .any(|l| l.contains(&format!("`{cat}`")) && l.contains(&format!("`{severity}`"))),
+            "SIEM_MAPPING.md has no line giving `{cat}` severity `{severity}`"
+        );
+        rows_seen += 1;
+    }
+    assert_eq!(rows_seen, table["kinds"].as_array().unwrap().len());
+}
+
+/// SIEM review of #12: no parameter value of an HTTP target reaches `detail`.
+#[test]
+fn detail_target_is_the_path_only() {
+    for (input, want) in [
+        ("/login?user=a&password=REDACTED", "/login"),
+        ("/a;jsessionid=x?y=1", "/a"),
+        ("/a#frag", "/a"),
+        ("http://u:p@example.test/x?token=1", "http://example.test/x"),
+        ("http://example.test?x=1", "http://example.test"),
+        ("example.test:443", "example.test:443"),
+        ("*", "*"),
+        ("/plain/path", "/plain/path"),
+    ] {
+        assert_eq!(target_path(input), want, "{input}");
+    }
+    for event in golden_events()
+        .into_iter()
+        .chain(examples().into_iter().map(|(_, e)| e))
+    {
+        if let EventBody::HttpRequest(_) = &event.body {
+            let detail: Value =
+                serde_json::from_str(&to_corr_event(&event, DEVICE_ID).detail).unwrap();
+            let target = detail["target"].as_str().unwrap();
+            assert!(!target.contains(['?', '#', ';', '@']), "{target}");
+        }
+    }
 }

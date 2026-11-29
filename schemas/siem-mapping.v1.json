@@ -35,7 +35,23 @@
     ],
     "repeated_decided_by": "siem",
     "requires_verified_signature": true,
-    "status": "proposed; to confirm with the SIEM PM"
+    "status": "proposed; to confirm with the SIEM PM",
+    "suggested_rules": [
+      {
+        "cross_device": false,
+        "matches": "deception.session.start followed by deception.auth.credential from the same indicator",
+        "name": "deception_probe_then_credential",
+        "severity": "medium",
+        "window_secs": 600
+      },
+      {
+        "cross_device": true,
+        "matches": "deception.auth.credential from the same indicator on two or more decoys",
+        "name": "deception_credential_spray",
+        "severity": "high",
+        "window_secs": 600
+      }
+    ]
   },
   "description": "chimera.event/1 to SecureSeaHorse SIEM CorrEvent mapping (#12). Proposed by Chimera; see docs/SIEM_MAPPING.md. Severity is assigned by the SIEM, never sent by sensors. A single event is at most medium; high comes only from the SIEM's repeat rules, and critical only from escalating high hits on several decoys.",
   "examples": [
@@ -102,7 +118,7 @@
     {
       "corr_event": {
         "category": "deception.http.request",
-        "detail": "{\"decoy\":\"http\",\"dst_port\":8080,\"event_id\":\"01a2237a-0c11-7a01-9b02-0c0d0e0f1011\",\"kind\":\"http.request\",\"method\":\"POST\",\"profile\":\"admin-panel\",\"sensor_id\":\"3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93\",\"session_id\":\"01a2237a-0c10-7b3e-9a4f-6c1d2e3f4a5b\",\"src_port\":61001,\"status\":401,\"target\":\"/login?next=%2Fadmin\",\"tenant\":\"scs\"}",
+        "detail": "{\"decoy\":\"http\",\"dst_port\":8080,\"event_id\":\"01a2237a-0c11-7a01-9b02-0c0d0e0f1011\",\"kind\":\"http.request\",\"method\":\"POST\",\"profile\":\"admin-panel\",\"sensor_id\":\"3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93\",\"session_id\":\"01a2237a-0c10-7b3e-9a4f-6c1d2e3f4a5b\",\"src_port\":61001,\"status\":401,\"target\":\"/login\",\"tenant\":\"scs\"}",
         "device_id": 1988090721,
         "indicator": "203.0.113.40",
         "machine_ip": "198.51.100.2",
@@ -162,7 +178,7 @@
     {
       "category": "deception.http.request",
       "kind": "http.request",
-      "meaning": "HTTP request to a decoy (the SIEM's content rules may raise it, at most to medium)",
+      "meaning": "HTTP request to a decoy (the SIEM's content rules may raise it, at most to medium); detail.target is the path only",
       "severity": "low"
     }
   ],

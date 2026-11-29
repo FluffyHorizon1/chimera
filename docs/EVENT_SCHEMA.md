@@ -57,8 +57,8 @@ Agreed with the SIEM side (#8) and enforced by the sensor since #71:
     bytes for HTTP. Even 4096 control characters, which escape to six bytes each, fit with `plain` capture.
   - `session.end`: `capture.raw_input_max_bytes` is at most 32 768 (base64: 43 692 bytes); the Telnet fingerprint
     has at most 64 entries.
-  - `http.request`: `target` is cut to at most 16 KiB of JSON (`target.truncated`), the body to its first 12 KiB
-    (`body.truncated`), and headers are recorded in order only while the event's data stays within 63 488 bytes
+  - `http.request`: `target` is cut to at most 16 KiB of JSON (`target.truncated`), the body is never stored
+    (only its metadata), and headers are recorded in order only while the event's data stays within 63 488 bytes
     (64 KiB less 2 KiB for the envelope and signature); the rest are left out and `headers_truncated` is set.
   - Every decoy `profile` is 1-64 characters of `[A-Za-z0-9._:-]`, because it is in every event.
 - **Second line of defence.** The shipper still counts and skips any record over 64 KiB (`skipped_oversized`), for
@@ -335,7 +335,8 @@ them: the Telnet line after option negotiation is removed, form and query values
 `Authorization: Basic` credentials after base64 decoding. There is no Unicode normalisation.
 
 **The key.** `hmac_sha256` is HMAC-SHA256 (RFC 2104) with the per-deployment secret key as the HMAC key; the key is
-the salt, so there is no separate salt value. Hashes are comparable only under the same `key_id`. The key is at
+the salt, so there is no separate salt value. Hashes are comparable only under the same `key_id`, so use one key
+per tenant on all of its sensors (docs/SIEM_MAPPING.md) and never share a key between tenants. The key is at
 least 32 random bytes, created with `chimera-sensor gen-key`, stored in a file only its owner can read, never logged
 and never sent to the SIEM (the SIEM groups by hash value and does not need it). Whoever holds both the key and the
 events can test password guesses against the hashes, so keep the key apart from the event store. Rotation: create a
@@ -370,10 +371,10 @@ raises the alert for the attempt (SecureSeaHorseSIEM#28).
 | `duration_ms` | integer | Session length |
 | `bytes_in`, `bytes_out` | integer | Bytes received and sent |
 | `auth_attempts` | integer | Attempts recorded in the session |
-| `raw_input.b64` | string | Base64 of the first `captured_bytes` bytes received, Telnet framing included. Empty (`captured_bytes` 0) when the password mode is not `plain`, because raw input contains the passwords. |
+| `raw_input.b64` | string | Base64 of the first `captured_bytes` bytes received, Telnet framing included. Empty (`captured_bytes` 0) when the password mode is not `plain`, because raw input contains the passwords, and always empty for HTTP sessions, whose raw input carries bodies and cookies (SIEM review of #12). |
 | `raw_input.captured_bytes` | integer | Bytes captured |
 | `raw_input.total_bytes` | integer | Bytes received in total |
-| `raw_input.sha256` | hex string or `""` | `plain` only: unkeyed SHA-256 over all `total_bytes` bytes, for grouping identical payloads. Empty in the other modes, because an unkeyed hash of a short session that contains a password can be reversed by guessing. |
+| `raw_input.sha256` | hex string or `""` | `plain` only, and never for HTTP sessions: unkeyed SHA-256 over all `total_bytes` bytes, for grouping identical payloads. Empty in the other modes, because an unkeyed hash of a short session that contains a password can be reversed by guessing. |
 | `raw_input.hmac_sha256` | lowercase hex (64), optional | `hmac_sha256` mode only: HMAC-SHA256 over all `total_bytes` bytes under the same per-deployment key as the passwords, for grouping identical payloads within one `key_id` |
 | `raw_input.key_id` | string, optional | Present exactly when `raw_input.hmac_sha256` is; the same label as `password.key_id` |
 | `telnet.options` | array of `{command, option}` | Negotiations the client sent, in order. `command` is one of `will`, `wont`, `do`, `dont` or `sb`; `option` is the code (0–255). At most 64 entries. |
@@ -392,10 +393,25 @@ One request received by the HTTP decoy, emitted before any `auth.attempt` it car
 | `headers` | array of `{name, value, redacted?}` | Up to the configured limit (64 by default), in order, name case preserved, and only as many as fit the event size limit. Both fields are CapturedText. |
 | `headers_truncated` | `true`, optional | More headers were sent than recorded (over `http.max_headers`, or left out to keep the event within 64 KiB) |
 | `body.declared_length` | integer, optional | The `Content-Length` the client sent |
-| `body.b64`, `body.captured_bytes`, `body.sha256` | string, integer, hex | The captured prefix of the body (8 KiB by default, never more than 12 KiB in an event) and its hash |
-| `body.truncated` | `true`, optional | The body was longer than captured: longer than `http.max_body_bytes` (the connection was then closed), or than the 12 KiB an event carries |
-| `body.redacted` | `true`, optional | See below |
+| `body.b64`, `body.captured_bytes`, `body.sha256` | string, integer, hex | Always `""`, `0` and `""`: request bodies are never stored, nor hashed (SIEM review of #12). The fields stay for compatibility; records from earlier sensors may carry a captured prefix and its hash |
+| `body.truncated` | `true`, optional | The body was longer than the decoy reads (`http.max_body_bytes`; the connection was then closed) |
+| `body.redacted` | `true` | Always set: the body was withheld |
 | `status` | integer | Status the decoy answered with (200, 400, 401, 404, 405 or 431) |
+
+**In every password mode:**
+
+- The body is never stored: `body` carries only `declared_length`, `truncated` and `redacted: true`. A login form's
+  credentials are recorded separately as an `auth.attempt`, under the password mode.
+  The session's `raw_input` keeps no bytes and no unkeyed hash either (its length always, its HMAC under
+  `hmac_sha256`).
+- `Cookie` header values are never stored: the header is recorded with its name, an empty `value.text` and
+  `redacted: true`, so only its presence is visible.
+- In `target`, the user information of an absolute-form target becomes `REDACTED`, and in the query, fragment and
+  path parameters the value of every secret-like parameter becomes `REDACTED`: a name (as written or
+  percent-decoded, case-insensitively) that is `token`, `secret`, `apikey`, `api_key`, `api-key`, `key`, `auth`,
+  `authorization`, `credential(s)`, `session`, `sessionid`, `session_id`, `sid`, `jsessionid`, `phpsessid`, `sig`,
+  `signature`, `otp` or `code`, or ends in one after `_`, `-`, `.` or `[` (`access_token`, `client_secret`,
+  `x-api-key`, `user[token]`).
 
 **Redaction when the password mode is not `plain`:**
 
@@ -406,12 +422,7 @@ quoted-printable, `\x`, `\u00`, HTML numeric entities, UTF-16, and base64 or hex
 
 - Header values are withheld (`value.text` empty, `redacted: true`) for `Authorization`, `Proxy-Authorization`, any
   header whose name is password-like, and any header whose value mentions a password (`Cookie: pass=...`).
-- A body is withheld (`b64` and `sha256` empty, `captured_bytes` 0, `redacted: true`, `truncated` as received) when it
-  has a form password field, mentions a password anywhere (forms, JSON, XML, multipart part headers and encoded
-  part bodies alike), has a `Content-Encoding` other than `identity`, contains compressed or archived data, declares
-  a charset that is not ASCII-compatible (UTF-16, UTF-32, UTF-7), or was cut short while reading and ends in what
-  could be the start of a name or an escape.
-- In `target`, the user information of an absolute-form target becomes `REDACTED`. In the query, fragment and path
+- In `target`, in the query, fragment and path
   parameters (after the first `?`, `#` or `;`, split at `&`, `;`, `#` and `?`), the value of any part whose name or
   value mentions a password becomes `REDACTED`, and a bare part that mentions one is replaced whole. The path itself
   is kept.

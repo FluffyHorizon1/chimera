@@ -222,6 +222,21 @@ impl PasswordPolicy {
         }
     }
 
+    /// A recorder that never keeps raw bytes, in any mode: the length always, and the keyed hash under
+    /// `hmac_sha256`. Used where the raw input would carry data that is never stored, such as HTTP request bodies
+    /// and cookies (SIEM review of #12). Under `plain` no unkeyed hash is kept either.
+    pub fn raw_recorder_without_bytes(&self) -> RawRecorder {
+        match self {
+            Self::Plain => RawRecorder {
+                kept: Vec::new(),
+                limit: 0,
+                total: 0,
+                hash: RawHash::None,
+            },
+            other => other.raw_recorder(0),
+        }
+    }
+
     /// Log the capture mode at startup. `plain` is a warning naming the risk; it is logged on every start.
     pub fn log_startup(&self) {
         match self {

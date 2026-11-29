@@ -79,13 +79,14 @@ max_reject_reports_per_minute = 120
 password = "hmac_sha256"
 # Create the key once per deployment (32 random bytes as hex, owner-only permissions, never overwritten):
 #   chimera-sensor gen-key --out chimera-capture.key
-# On Unix the sensor refuses a key file other users can read (chmod 600). Copy the same file to every sensor of
-# the deployment, keep it out of version control, and never send it to the SIEM.
+# On Unix the sensor refuses a key file other users can read (chmod 600). Recommended: one key per tenant. Copy
+# the same file and key_id to every sensor of the tenant (the SIEM matches credentials across decoys only within
+# one key) and use a different key for each tenant. Keep it out of version control and never send it to the SIEM.
 key_file = "chimera-capture.key"
 # Label recorded with every hash (never key material). Use a new key file AND a new key_id to rotate.
 key_id = "lab-2026-11"
 # allow_plain = false
-raw_input_max_bytes = 4096   # used only with "plain"; at most 32768 (64 KiB event limit)
+raw_input_max_bytes = 4096   # used only with "plain", and never for HTTP; at most 32768 (64 KiB event limit)
 
 [telnet]
 # Loopback only by default. "listen" must be an IP address with a port; hostnames are rejected.
@@ -124,8 +125,8 @@ max_sessions = 256
 max_sessions_per_source = 8
 max_head_bytes = 8192
 max_headers = 64
-# Bytes of body read per request. An http.request event carries at most 12288 of them (and at
-# most 16 KiB of target as JSON, then as many headers as fit) so every event stays under 64 KiB.
+# Bytes of body read per request (to find login form credentials). Bodies are never stored: an
+# http.request event carries only the body's declared length and whether it was cut short.
 max_body_bytes = 8192
 max_session_bytes = 65536
 failure_delay_ms = 500
