@@ -35,7 +35,7 @@ are binding on every decoy:
 | **Bounded resources.** | Every limit has a default: concurrent sessions overall and per source IP, idle and total session time, bytes per session, line length, and login attempts. The event queue is bounded and drops (and counts) rather than blocking. The daily spool file has a size cap. |
 | **Captures are inert.** | Payloads are stored as escaped JSON strings, base64 and SHA-256. Nothing reads a captured payload back to act on it, and spool files are created without execute permission. |
 | **Safe logs.** | Operator logs print attacker strings with `Debug` escaping, so control characters cannot forge log lines or terminal escapes. |
-| **Safe defaults.** | Decoys bind to loopback unless the configuration says otherwise, and the default `environment` is `lab`. |
+| **Safe defaults.** | Decoys bind to loopback unless a listener sets `expose = true`. A non-loopback listen logs a `DECOY EXPOSED` warning at startup. The default `environment` is `lab`. |
 
 Interaction level: this phase builds **low-interaction** decoys only. They capture the handshake, banners, credentials
 and pre-authentication input, and authentication always fails. A medium-interaction "emulated shell" (fake responses,
@@ -54,7 +54,8 @@ needs a separate decision (Q6).
                   │ Event (chimera.event/1), bounded channel, drop on full
      ┌────────────▼────────────┐
      │ spool writer             │   events-YYYY-MM-DD.jsonl, 0600, size cap,
-     │  + retention pruning     │   files older than retention_days deleted
+     │  + retention pruning     │   retention_days; if ship_state_dir is set,
+     │                          │   expiry waits for shipping (see §6)
      └────────────┬────────────┘
                   │ (phase 2) shipper: batched, sequenced, signed; mTLS
      ┌────────────▼────────────┐
@@ -91,6 +92,7 @@ object per line, UTF-8.
   "schema": "chimera.event/1",
   "event_id": "0193f1c2-…",          // UUIDv7, time-ordered
   "ts": "2026-11-28T18:40:12.345Z",  // UTC, RFC 3339, ms
+  "tenant": "scs",                   // required lowercase slug, 1–63
   "sensor": { "sensor_id": "…", "deployment_id": "…", "environment": "production|lab",
               "decoy": "telnet", "profile": "…", "software": "chimera-sensor 0.1.0" },
   "session_id": "…",                 // UUIDv7, groups one connection
@@ -98,9 +100,17 @@ object per line, UTF-8.
   "src": { "ip": "203.0.113.7", "port": 51234 },
   "dst": { "ip": "198.51.100.2", "port": 23 },
   "kind": "auth.attempt",
-  "data": { … kind-specific … }
+  "data": { … kind-specific … },
+  "sig": { "alg": "ed25519", "key_id": "…", "value": "…" }
+                                     // required when environment=production
 }
 ```
+
+`tenant` is a required lowercase slug of 1–63 characters (`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`). `sig` is
+`{ "alg": "ed25519", "key_id": "…", "value": "…" }` with `value` in unpadded base64url, over the RFC 8785 JCS form of
+the event with the top-level `sig` removed. It is required when `sensor.environment` is `production`. The sensor does
+not sign yet (#57), so it refuses `environment = "production"` until that work lands. Details are in
+[`EVENT_SCHEMA.md`](EVENT_SCHEMA.md).
 
 Kinds in v1:
 
@@ -176,10 +186,17 @@ credential taken from a breach list. Chimera's handling:
 - **Minimisation.**
   - Decoys record only what the protocol exchange contains, plus connection metadata.
   - Capture is bounded in size.
-  - Password capture is configurable (`plain`, `sha256` or `omit`).
+  - Password capture modes are `hmac_sha256` (the default: `key_file` + `key_id`, with the key from
+    `chimera-sensor gen-key`), `none` (length only), and `plain` (opt-in: `password = "plain"` and
+    `allow_plain = true`, which logs a warning at every start). Unkeyed `sha256` is deprecated and refused for writing.
 - **Retention.**
   - The local spool keeps identifiable raw events for `retention_days`, 30 by default. Daily files older than that
     are deleted automatically at start-up and at each UTC day rollover.
+  - When `[spool] ship_state_dir` is set, expiry waits for shipping: files the shipper has not yet sent are kept.
+    A missing or corrupt cursor fails safe and keeps everything. A disk-safety ceiling (`unshipped_max_days = 60`
+    and `max_total_bytes = 4 GiB` by default) can still prune the oldest unshipped files first, with an error log
+    and a counter. The project owner decided (29 Nov 2026) that unshipped data may be kept for up to 60 days;
+    shipped data, and retention when shipping is not configured, stay at 30 days.
   - The collector and training store hold pseudonymised data only:
     - The IP is replaced by a keyed HMAC, with the key held by SCS and rotated.
     - Coarse context (/24 or /48, ASN, country) is kept as features.
@@ -198,18 +215,22 @@ credential taken from a breach list. Chimera's handling:
 
 - Run the sensor as an unprivileged user in a dedicated VM or container with nothing else on it.
 - Bind to a high port and forward 23→2323 with the host firewall, rather than running as root.
+- `listen` must be an IP literal (hostnames are rejected). Multicast and broadcast addresses are always refused.
+  A non-loopback listen requires `expose = true` on that listener and logs a `DECOY EXPOSED` warning at startup.
+  Exposing one decoy does not expose another.
 - Apply a default-deny egress firewall. The sensor needs no outbound access until the shipper exists, and then only
   to the collector.
 - Keep the decoy host apart from real assets: a separate VLAN or DMZ for internal decoys, and a separate cloud
   account for internet-facing ones.
-- Set `environment = "production"` only on real deployments.
+- Set `environment = "production"` only on real deployments. The sensor currently refuses that value until event
+  signing lands (#57).
 
 ## 8. Phases
 
 | Phase | Scope | Exit criteria |
 | --- | --- | --- |
 | **0. Foundation** (this pass) | Workspace, CI, design, event schema v1, Telnet low-interaction decoy, JSONL spool with retention. | Decoy records auth attempts end to end; tests and CI green. |
-| **1. More decoys** | SSH auth-only decoy (KEX, client version and HASSH-style fingerprint, credentials, always reject), HTTP admin-panel decoy, decoy profiles (banner sets), a per-source rate limit on event volume. | Three decoy types under one sensor; fuzzing of parsers. |
+| **1. More decoys** | SSH auth-only decoy (KEX, client version and HASSH-style fingerprint, credentials, always reject), HTTP admin-panel decoy, decoy profiles (banner sets). **Done (#16, PR #69):** per-source event-volume limit — a per-source connect token bucket, a per-day event byte budget, and per-source and global session caps, configured in `[limits]`. | Three decoy types under one sensor; fuzzing of parsers. |
 | **2. Shipping and SIEM** | Shipper (batched, sequenced, signed, resumable, mTLS) and collector; SIEM agent-protocol adapter and SIEM-side `MSG_DECEPTION` (0x0D) handler; sensor health and tamper heartbeats. | Events visible as SIEM alerts in a lab SIEM; no loss across an outage. |
 | **3. Training pipeline** | Collector-side pseudonymisation and minimisation, training store, dataset versioning and lineage, feature extraction, ingestion of verified open sources (with licence and provenance checks), labelling with SIEM analyst dispositions. | A reproducible dataset build; DPIA signed off. |
 | **4. Grid operations** | Fleet configuration, decoy rotation and anti-fingerprinting, canary tokens and credentials, internal-network deployment templates. | Managed rollout to a pilot client. |
@@ -224,14 +245,17 @@ credential taken from a breach list. Chimera's handling:
    decided in chimera#13. Original question: is adding a `DECEPTION` message type to the agent protocol acceptable? The alternatives are to
    implement the declared syslog ingestor and send CEF/RFC 5424, or to add an authenticated JSON ingest route. How
    should sensors get a `device_id`?
-4. **GDPR roles and contracts.** Controller and processor split per client, SCS's controller role for the shared
-   store, the retention periods (30 days is a placeholder), the pseudonymisation key holder, and data residency for
-   collectors. Who owns the DPIA?
-5. **Credential capture default.** *Decided (chimera#24):* keyed hash by default, `plain` only by explicit opt-in.
+4. **GDPR roles and contracts.** *Retention decided by the project owner (29 Nov 2026, #39):* default spool
+   retention is 30 days for shipped data and when shipping is not configured; unshipped data may be kept for up to
+   60 days (`unshipped_max_days`, default 60). Roles: the project owner's organisation is the controller for its
+   own sensors and the processor for customer-hosted sensors. A DPIA is required before any pilot that touches
+   third-party traffic. Still open: the pseudonymisation key holder, and data residency for collectors.
+5. **Credential capture default.** *Implemented (#24, PR #68):* `hmac_sha256` is the default (`key_file` + `key_id`,
+   key from `chimera-sensor gen-key`); `none` is supported (length only); `plain` requires `password = "plain"` and
+   `allow_plain = true` and logs a warning at every start. Unkeyed `sha256` is deprecated and refused for writing.
    Original question: `plain` gives the most useful data, because common passwords are the signal, but
    it stores possibly real third-party credentials. Hashing low-entropy passwords protects little, because they are
-   easy to reverse. The default is `plain` for now. Confirm, or switch to `sha256` or `omit`, perhaps per
-   environment.
+   easy to reverse.
 6. **Interaction level.** Should a later phase add a medium-interaction emulated shell (no execution) for
    post-login behaviour, or stay low-interaction and get post-login data some other way?
 7. **Internal versus internet decoys.** Internal decoys on a client network will capture *internal* addresses that
