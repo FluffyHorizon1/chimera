@@ -114,7 +114,9 @@ object per line, UTF-8.
 `tenant` is a required lowercase slug of 1–63 characters (`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`). `sig` is
 `{ "alg": "ed25519", "key_id": "…", "value": "…" }` with `value` in unpadded base64url, over the RFC 8785 JCS form of
 the event with the top-level `sig` removed. It is required when `sensor.environment` is `production`. The sensor
-signs every event (#57, PR #76). Details are in [`EVENT_SCHEMA.md`](EVENT_SCHEMA.md) and [`SIGNING.md`](SIGNING.md).
+signs every event (#57, PR #76). The 64 KiB per-event limit is enforced on the signed line: oversized events are
+dropped and counted, never truncated (#71, PR #84). Details are in [`EVENT_SCHEMA.md`](EVENT_SCHEMA.md) and
+[`SIGNING.md`](SIGNING.md).
 
 `sensor.sensor_id` is a random version 4 UUID, generated on first run and stored in
 `[sensor] state_dir/sensor-id` (default `state/`). A missing file is treated as a new sensor; a corrupt or unsafe
