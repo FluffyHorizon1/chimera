@@ -125,8 +125,14 @@ fn signing_key(action: SigningKeyAction) -> Result<()> {
                 );
             }
             print_json(&key.signer.enrolment(&config.sensor.tenant, "active"))?;
-            if let Some(pending) = signing::load_pending(dir, identity.sensor_id)? {
-                print_json(&pending.enrolment(&config.sensor.tenant, "pending"))?;
+            if let Some(pending) = signing::check_pending(dir, identity.sensor_id)? {
+                if pending.stale {
+                    eprintln!(
+                        "warning: {}; `signing-key activate` will refuse it, run `signing-key rotate` to replace it",
+                        pending.stale_reason(&signing::pending_key_path(dir))
+                    );
+                }
+                print_json(&pending.signer.enrolment(&config.sensor.tenant, "pending"))?;
             }
             Ok(())
         }
@@ -137,6 +143,12 @@ fn signing_key(action: SigningKeyAction) -> Result<()> {
                 "this sensor has no identity yet; run `chimera-sensor signing-key show` first",
             )?;
             let pending = signing::rotate(dir, sensor_id)?;
+            if let Some(old) = &pending.replaced_key_id {
+                eprintln!(
+                    "replaced stale pending signing key {old} (older than 7 days, never activated); remove it from \
+                     the SIEM's enrolment"
+                );
+            }
             eprintln!(
                 "{} pending signing key {} ({}). Enrol it in the SIEM alongside the active key, then run                  `chimera-sensor signing-key activate` and restart the sensor",
                 if pending.created {
@@ -247,11 +259,18 @@ fn main() -> Result<()> {
                             signing::key_path(dir).display()
                         ),
                     }
-                    if let Some(key) = signing::load_pending(dir, id)? {
+                    if let Some(pending) = signing::check_pending(dir, id)? {
                         println!(
                             "pending signing key: {} (rotation in progress)",
-                            key.key_id()
+                            pending.signer.key_id()
                         );
+                        if pending.stale {
+                            eprintln!(
+                                "WARNING: {}; `signing-key activate` will refuse it, run `signing-key rotate` to \
+                                 replace it",
+                                pending.stale_reason(&signing::pending_key_path(dir))
+                            );
+                        }
                     }
                 }
                 None => println!(
@@ -354,11 +373,22 @@ async fn run(config: Config, policy: PasswordPolicy) -> Result<()> {
     } else {
         tracing::info!(key_id = key.signer.key_id(), "event-signing key");
     }
-    if let Some(pending) = signing::load_pending(&config.sensor.state_dir, identity.sensor_id)? {
-        tracing::info!(
-            pending_key_id = pending.key_id(),
-            "a rotated signing key is pending; run `chimera-sensor signing-key activate` once the SIEM has enrolled it"
-        );
+    if let Some(pending) = signing::check_pending(&config.sensor.state_dir, identity.sensor_id)? {
+        if pending.stale {
+            // #79: never activated in time. The sensor keeps signing with the active key; `activate` refuses this one.
+            tracing::warn!(
+                pending_key_id = pending.signer.key_id(),
+                "{}. `chimera-sensor signing-key activate` will refuse it: run `chimera-sensor signing-key rotate` \
+                 to replace it, or delete it if the rotation was abandoned",
+                pending.stale_reason(&signing::pending_key_path(&config.sensor.state_dir))
+            );
+        } else {
+            tracing::info!(
+                pending_key_id = pending.signer.key_id(),
+                "a rotated signing key is pending; run `chimera-sensor signing-key activate` once the SIEM has \
+                 enrolled it (pending keys expire after 7 days)"
+            );
+        }
     }
     let signer = Arc::new(key.signer);
     if sensor.environment == Environment::Lab {
