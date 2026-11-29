@@ -1,0 +1,146 @@
+{
+  "correlation": {
+    "environments": [
+      "production"
+    ],
+    "requires_verified_signature": true
+  },
+  "description": "chimera.event/1 to SecureSeaHorse SIEM CorrEvent mapping (#12). Proposed by Chimera; see docs/SIEM_MAPPING.md. Severity is assigned by the SIEM, never sent by sensors, and is at most high for a single event.",
+  "examples": [
+    {
+      "corr_event": {
+        "category": "deception.session.start",
+        "detail": "{\"decoy\":\"telnet\",\"dst_port\":2323,\"event_id\":\"01a22379-f95d-7c21-8a3b-1f2e3d4c5b6a\",\"kind\":\"session.start\",\"profile\":\"generic-router\",\"sensor_id\":\"3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93\",\"session_id\":\"01a22379-f95c-710a-8918-45bbf10579c0\",\"src_port\":51234,\"tenant\":\"scs\",\"transport\":\"tcp\"}",
+        "device_id": 1988090721,
+        "indicator": "203.0.113.7",
+        "machine_ip": "198.51.100.2",
+        "severity": "low",
+        "source": "chimera",
+        "target_user": "",
+        "timestamp_ms": 1795891525902
+      },
+      "device_id": 1988090721,
+      "input": "schemas/examples/session.start.json"
+    },
+    {
+      "corr_event": {
+        "category": "deception.session.rejected",
+        "detail": "{\"decoy\":\"telnet\",\"dst_port\":2323,\"event_id\":\"01a22379-fa10-7d44-b1c2-3d4e5f607182\",\"events_dropped\":0,\"kind\":\"session.rejected\",\"profile\":\"generic-router\",\"reason\":\"per_source_limit\",\"sensor_id\":\"3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93\",\"session_id\":\"01a22379-fa10-7d44-b1c2-3d4e5f607181\",\"src_port\":40112,\"suppressed\":12,\"tenant\":\"scs\"}",
+        "device_id": 1988090721,
+        "indicator": "2001:db8::7",
+        "machine_ip": "2001:db8::2",
+        "severity": "low",
+        "source": "chimera",
+        "target_user": "",
+        "timestamp_ms": 1795891527120
+      },
+      "device_id": 1988090721,
+      "input": "schemas/examples/session.rejected.json"
+    },
+    {
+      "corr_event": {
+        "category": "deception.auth.credential",
+        "detail": "{\"decoy\":\"telnet\",\"dst_port\":2323,\"event_id\":\"01a22379-f97e-70d0-aba1-66dd2431755d\",\"kind\":\"auth.attempt\",\"method\":\"telnet_login\",\"password_hmac_sha256\":\"c0889fd7c7c286a97552680057dfb9be6d7c48bcd14f083b5cce4a1200c20f7a\",\"password_key_id\":\"scs-lab-2026-11\",\"password_length\":6,\"password_mode\":\"hmac_sha256\",\"profile\":\"generic-router\",\"sensor_id\":\"3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93\",\"session_id\":\"01a22379-f95c-710a-8918-45bbf10579c0\",\"src_port\":51234,\"tenant\":\"scs\"}",
+        "device_id": 1988090721,
+        "indicator": "203.0.113.7",
+        "machine_ip": "198.51.100.2",
+        "severity": "high",
+        "source": "chimera",
+        "target_user": "root",
+        "timestamp_ms": 1795891526014
+      },
+      "device_id": 1988090721,
+      "input": "schemas/examples/auth.attempt.json"
+    },
+    {
+      "corr_event": {
+        "category": "deception.session.end",
+        "detail": "{\"auth_attempts\":1,\"bytes_in\":30,\"decoy\":\"telnet\",\"dst_port\":2323,\"duration_ms\":5598,\"event_id\":\"01a22379-fb00-7e55-8c6d-7e8f90a1b2c3\",\"kind\":\"session.end\",\"profile\":\"generic-router\",\"reason\":\"client_closed\",\"sensor_id\":\"3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93\",\"session_id\":\"01a22379-f95c-710a-8918-45bbf10579c0\",\"src_port\":51234,\"tenant\":\"scs\"}",
+        "device_id": 1988090721,
+        "indicator": "203.0.113.7",
+        "machine_ip": "198.51.100.2",
+        "severity": "low",
+        "source": "chimera",
+        "target_user": "",
+        "timestamp_ms": 1795891531500
+      },
+      "device_id": 1988090721,
+      "input": "schemas/examples/session.end.json"
+    },
+    {
+      "corr_event": {
+        "category": "deception.http.request",
+        "detail": "{\"decoy\":\"http\",\"dst_port\":8080,\"event_id\":\"01a2237a-0c11-7a01-9b02-0c0d0e0f1011\",\"kind\":\"http.request\",\"method\":\"POST\",\"profile\":\"admin-panel\",\"sensor_id\":\"3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93\",\"session_id\":\"01a2237a-0c10-7b3e-9a4f-6c1d2e3f4a5b\",\"src_port\":61001,\"status\":401,\"target\":\"/login?next=%2Fadmin\",\"tenant\":\"scs\"}",
+        "device_id": 1988090721,
+        "indicator": "203.0.113.40",
+        "machine_ip": "198.51.100.2",
+        "severity": "low",
+        "source": "chimera",
+        "target_user": "",
+        "timestamp_ms": 1795892523250
+      },
+      "device_id": 1988090721,
+      "input": "schemas/examples/http.request.json"
+    }
+  ],
+  "fields": {
+    "category": "per kind, below",
+    "detail": "compact JSON of identifiers and safe per-kind fields, at most 1024 bytes",
+    "device_id": "device_id of the 0x0D batch (bound to the connection)",
+    "indicator": "src.ip (the attacker)",
+    "machine_ip": "dst.ip (the decoy's address as the attacker reached it)",
+    "severity": "per kind, below",
+    "source": "chimera",
+    "target_user": "auth.attempt: data.username.text, at most 128 bytes; otherwise empty",
+    "timestamp_ms": "ts, as milliseconds since the Unix epoch (UTC)"
+  },
+  "kinds": [
+    {
+      "category": "deception.session.start",
+      "kind": "session.start",
+      "meaning": "connection or banner probe",
+      "severity": "low"
+    },
+    {
+      "category": "deception.session.rejected",
+      "kind": "session.rejected",
+      "meaning": "connection refused by a sensor limit",
+      "severity": "low"
+    },
+    {
+      "category": "deception.auth.attempt",
+      "kind": "auth.attempt",
+      "meaning": "authentication attempt without a password",
+      "severity": "medium",
+      "when": "data.password.length == 0"
+    },
+    {
+      "category": "deception.auth.credential",
+      "kind": "auth.attempt",
+      "meaning": "credential submission",
+      "severity": "high",
+      "when": "data.password.length > 0"
+    },
+    {
+      "category": "deception.session.end",
+      "kind": "session.end",
+      "meaning": "session summary",
+      "severity": "low"
+    },
+    {
+      "category": "deception.http.request",
+      "kind": "http.request",
+      "meaning": "HTTP request to a decoy (the SIEM's content rules may raise it, at most to high)",
+      "severity": "low"
+    }
+  ],
+  "max_event_severity": "high",
+  "schema": "chimera.event/1",
+  "severity_scale": [
+    "low",
+    "medium",
+    "high",
+    "critical"
+  ],
+  "source": "chimera"
+}

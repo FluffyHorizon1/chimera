@@ -40,6 +40,7 @@ pub const JSON_SCHEMA_ID: &str =
     "https://github.com/FluffyHorizon1/chimera/blob/main/schemas/chimera.event.v1.schema.json";
 
 pub mod identity;
+pub mod siem_mapping;
 pub mod signing;
 pub mod timestamp;
 
