@@ -1,0 +1,22 @@
+# Clippy settings for chimera-sensor. Clippy reads the nearest clippy.toml only, so this repeats the workspace
+# settings (../../clippy.toml) and adds the sensor's own rule.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+# The sensor never opens an outbound connection and never resolves a name (#18; docs/DEPLOYMENT.md, "Egress").
+# Decoys only accept connections. These calls are refused in the sensor's code; test code that plays the attacker's
+# side opts out with #![allow(clippy::disallowed_methods)].
+disallowed-methods = [
+    { path = "std::net::TcpStream::connect", reason = "the sensor makes no outbound connections (#18)" },
+    { path = "std::net::TcpStream::connect_timeout", reason = "the sensor makes no outbound connections (#18)" },
+    { path = "std::net::UdpSocket::bind", reason = "the sensor uses no UDP (#18)" },
+    { path = "std::net::UdpSocket::connect", reason = "the sensor makes no outbound connections (#18)" },
+    { path = "std::net::UdpSocket::send_to", reason = "the sensor makes no outbound connections (#18)" },
+    { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "the sensor never resolves names (#18)" },
+    { path = "tokio::net::TcpStream::connect", reason = "the sensor makes no outbound connections (#18)" },
+    { path = "tokio::net::TcpSocket::connect", reason = "the sensor makes no outbound connections (#18)" },
+    { path = "tokio::net::UdpSocket::bind", reason = "the sensor uses no UDP (#18)" },
+    { path = "tokio::net::UdpSocket::connect", reason = "the sensor makes no outbound connections (#18)" },
+    { path = "tokio::net::UdpSocket::send_to", reason = "the sensor makes no outbound connections (#18)" },
+    { path = "tokio::net::lookup_host", reason = "the sensor never resolves names (#18)" },
+]

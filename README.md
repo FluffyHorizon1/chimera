@@ -154,7 +154,8 @@ not a configuration default. Before you set `expose = true`, follow the deployme
 - run it as an unprivileged user (never root/Administrator: `chimera-sensor run` refuses unless given
   `--allow-root`) on an isolated host, using the hardened service units in [`packaging/systemd`](packaging/systemd)
   ([`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md));
-- apply a default-deny egress firewall;
+- apply a default-deny egress firewall (reference nftables and Windows Firewall rules in
+  [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md#egress-control-18); the sensor itself never connects out);
 - forward port 23 (or 80) to the decoy's high port in the host firewall rather than binding a privileged port;
 - prefer one specific interface address over `0.0.0.0` / `::`, which listen on every interface.
 

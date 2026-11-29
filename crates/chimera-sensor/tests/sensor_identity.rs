@@ -3,6 +3,8 @@
 //! schema-valid events.
 
 #![allow(clippy::unwrap_used)]
+// Test code plays the attacker's side and connects to the decoys (#18 forbids that in the sensor itself).
+#![allow(clippy::disallowed_methods)]
 
 use std::path::Path;
 use std::process::{Command, Output};
