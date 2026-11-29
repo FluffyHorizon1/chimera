@@ -1,0 +1,8 @@
+[ship]
+enabled = true
+[siem]
+host = "siem.example"
+ca_file = "ca.pem"
+client_cert_file = "c.pem"
+client_key_file = "k.pem"
+cert_pin_sha256 = "AB:CD"

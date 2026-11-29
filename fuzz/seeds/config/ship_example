@@ -1,0 +1,48 @@
+# Example chimera-ship configuration. Copy to chimera-ship.toml (git-ignored) and edit.
+# Shipping is OFF by default: with enabled = false the shipper exits without opening any connection.
+# Every [ship] setting below shows its default.
+
+[ship]
+enabled = false
+# The sensor's spool directory ([spool] dir in chimera.toml). The shipper only reads it.
+spool_dir = "spool"
+# Where the shipper keeps its cursor (chimera-ship.state.json). Back it up with the spool.
+# Set the same directory as [spool] ship_state_dir in chimera.toml so that sensor retention keeps
+# unshipped spool files (the sensor's account needs read access to it).
+state_dir = "ship-state"
+# The sensor's state directory ([sensor] state_dir in chimera.toml), which holds its sensor-id.
+# The shipper only reads it (it needs read access) and never creates the identity: run the sensor,
+# or `chimera-sensor sensor-id`, first. The SIEM device_id is derived from that sensor_id; print it
+# with `chimera-ship check-config` (or see device_id in `chimera-sensor signing-key show`) and enrol
+# the sensor in the SIEM under it. Records of any other sensor_id are not shipped.
+sensor_state_dir = "state"
+# Give the shipper account's group read access to state_dir (0750) and the cursor (0640), for a sensor
+# running as its own account in that group (docs/DEPLOYMENT.md). Off: owner-only (0700/0600).
+share_with_group = false
+# device_id is DEPRECATED and no longer needs setting. If present it must equal the derived value,
+# otherwise the shipper refuses to start.
+# device_id = <derived value>
+poll_interval_ms = 1000
+# SIEM limits: at most 32 records and 256 KiB per batch (and 64 KiB per record, always enforced).
+max_batch_records = 32
+max_batch_bytes = 262144
+connect_timeout_secs = 10
+ack_timeout_secs = 30
+idle_timeout_secs = 60
+backoff_initial_ms = 1000
+backoff_max_ms = 60000
+
+# The SIEM agent endpoint (mutual TLS, protocol v2 with HMAC). The shipper connects here and nowhere else.
+# Required when enabled. Keep the client key readable only by the shipper's account; decoys never need it.
+[siem]
+host = "siem.example.internal"
+port = 65432
+# server_name = "siem.example.internal"   # name the SIEM certificate must match; defaults to host
+ca_file = "pki/ca.pem"
+client_cert_file = "pki/chimera-ship.pem"
+client_key_file = "pki/chimera-ship.key"
+# cert_pin_sha256 = "AB:CD:..."           # optional SHA-256 pin of the SIEM certificate
+# Optional CRLs (PEM) from the CA in ca_file (#63). When set, every connection checks the SIEM certificate
+# chain against it, fail-closed: revoked, unknown status or a CRL past its nextUpdate refuses the connection.
+# Re-read on every connection; refresh it before nextUpdate. Recommended once the SIEM CA publishes CRLs.
+# crl_file = "pki/ca.crl.pem"

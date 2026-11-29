@@ -1,0 +1,4 @@
+GET /admin?user=root&pass=x;jsessionid=1#frag HTTP/1.0
+Authorization: Basic YWRtaW46YWRtaW4=
+Cookie: session=abc
+
