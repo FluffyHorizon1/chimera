@@ -150,9 +150,9 @@ Design choices:
   - `category` is under `deception.*` (`deception.session.start`, `deception.session.rejected`,
     `deception.session.end`, `deception.http.request`, `deception.auth.attempt`, and
     `deception.auth.credential` for an `auth.attempt` that includes a password)
-  - Severity: `session.*`, `session.rejected` and `http.request` are `low`; `auth.attempt` without a password
-    is `medium`; with a password it is `high`. Nothing from the sensor is `critical`. Lab events never feed
-    correlation.
+  - Severity: `session.*`, `session.rejected` and `http.request` are `low`. An `auth.attempt` is `medium`,
+    including a single attempt with a password; only repeated or spray attempts are `high`. Nothing from
+    the sensor is `critical`. Lab events never feed correlation.
   - `machine_ip` is the decoy address (`dst.ip`), not the attacker (`src.ip` is `indicator`)
   - `target_user` is the username on `auth.attempt`, otherwise empty
   - `detail` is a bounded safe summary, not the full event
