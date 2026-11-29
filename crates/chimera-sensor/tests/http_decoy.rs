@@ -1,0 +1,378 @@
+//! End-to-end tests of the HTTP decoy over loopback. All traffic here is synthetic and local.
+
+// Test helpers outside `#[test]` functions are not covered by clippy's allow-unwrap-in-tests.
+#![allow(clippy::unwrap_used)]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use chimera_event::{
+    AuthAttempt, EndReason, Environment, Event, EventBody, HttpRequest, PasswordMode, RejectReason,
+    SensorInfo, SessionEnd,
+};
+use chimera_sensor::config::HttpConfig;
+use chimera_sensor::http::HttpDecoy;
+use chimera_sensor::sink::EventSink;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+
+const T: Duration = Duration::from_secs(10);
+
+struct Harness {
+    addr: std::net::SocketAddr,
+    events: mpsc::Receiver<Event>,
+    stop: watch::Sender<bool>,
+    server: JoinHandle<()>,
+}
+
+fn sensor() -> SensorInfo {
+    SensorInfo {
+        sensor_id: "test-sensor".into(),
+        deployment_id: "test".into(),
+        environment: Environment::Lab,
+        decoy: String::new(),
+        profile: String::new(),
+        software: "chimera-sensor test".into(),
+    }
+}
+
+fn fast() -> HttpConfig {
+    HttpConfig {
+        failure_delay_ms: 0,
+        ..HttpConfig::default()
+    }
+}
+
+async fn start(config: HttpConfig, mode: PasswordMode) -> Harness {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (sink, events) = EventSink::channel(1024);
+    let decoy = Arc::new(HttpDecoy::new(config, sensor(), mode, 4096, sink));
+    let (stop, stop_rx) = watch::channel(false);
+    let server = tokio::spawn(decoy.serve(listener, stop_rx));
+    Harness {
+        addr,
+        events,
+        stop,
+        server,
+    }
+}
+
+impl Harness {
+    async fn stop(self) -> Vec<Event> {
+        self.stop.send(true).unwrap();
+        timeout(T, self.server).await.unwrap().unwrap();
+        let mut events = self.events;
+        let mut out = Vec::new();
+        while let Ok(e) = events.try_recv() {
+            out.push(e);
+        }
+        out
+    }
+
+    async fn next(&mut self) -> Event {
+        timeout(T, self.events.recv()).await.unwrap().unwrap()
+    }
+}
+
+/// Send `request` on a fresh connection and read until the server closes it.
+async fn exchange(addr: std::net::SocketAddr, request: &[u8]) -> String {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    // The decoy may close before the whole request is written (limits); that is an expected outcome.
+    let _ = s.write_all(request).await;
+    read_to_close(&mut s).await
+}
+
+async fn read_to_close(s: &mut TcpStream) -> String {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match timeout(T, s.read(&mut buf)).await.unwrap() {
+            Ok(0) | Err(_) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn requests(events: &[Event]) -> Vec<&HttpRequest> {
+    events
+        .iter()
+        .filter_map(|e| match &e.body {
+            EventBody::HttpRequest(r) => Some(r),
+            _ => None,
+        })
+        .collect()
+}
+
+fn attempts(events: &[Event]) -> Vec<&AuthAttempt> {
+    events
+        .iter()
+        .filter_map(|e| match &e.body {
+            EventBody::AuthAttempt(a) => Some(a),
+            _ => None,
+        })
+        .collect()
+}
+
+fn end(events: &[Event]) -> &SessionEnd {
+    events
+        .iter()
+        .find_map(|e| match &e.body {
+            EventBody::SessionEnd(s) => Some(s),
+            _ => None,
+        })
+        .expect("session.end")
+}
+
+#[tokio::test]
+async fn serves_login_page_and_keeps_alive() {
+    let h = start(fast(), PasswordMode::Plain).await;
+    let reply = exchange(
+        h.addr,
+        b"GET / HTTP/1.1\r\nHost: 198.51.100.2\r\nUser-Agent: scan/1.0\r\n\r\n\
+          GET /nope HTTP/1.1\r\nHost: 198.51.100.2\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(reply.contains("<form method=\"post\" action=\"/login\">"));
+    assert!(reply.contains("HTTP/1.1 404 Not Found\r\n"));
+
+    let events = h.stop().await;
+    let reqs = requests(&events);
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].method.text, "GET");
+    assert_eq!(reqs[0].target.text, "/");
+    assert_eq!(reqs[0].status, 200);
+    assert_eq!(reqs[1].status, 404);
+    let ua = reqs[0]
+        .headers
+        .iter()
+        .find(|h| h.name.text == "User-Agent")
+        .unwrap();
+    assert_eq!(ua.value.text, "scan/1.0");
+    let end = end(&events);
+    assert_eq!(end.http.as_ref().unwrap().requests, 2);
+    assert_eq!(end.reason, EndReason::ClientClosed);
+    assert!(events.iter().all(|e| e.sensor.decoy == "http"));
+}
+
+#[tokio::test]
+async fn records_form_login_attempts() {
+    let h = start(fast(), PasswordMode::Plain).await;
+    let body = "username=admin&password=p%40ssw0rd";
+    let req = format!(
+        "POST /login HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let reply = exchange(h.addr, req.as_bytes()).await;
+    assert!(reply.starts_with("HTTP/1.1 200 OK"));
+    assert!(reply.contains("Invalid username or password."));
+
+    let events = h.stop().await;
+    let a = attempts(&events);
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0].method, "http_form");
+    assert_eq!(a[0].username.text, "admin");
+    assert_eq!(a[0].password.value.as_ref().unwrap().text, "p@ssw0rd");
+    assert!(!a[0].success);
+    let r = requests(&events)[0];
+    let b = r.body.as_ref().unwrap();
+    assert_eq!(b.declared_length, Some(body.len() as u64));
+    assert_eq!(b.captured_bytes, body.len() as u64);
+    // The http.request event precedes the attempt it carried.
+    let kinds: Vec<_> = events.iter().map(Event::kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            "session.start",
+            "http.request",
+            "auth.attempt",
+            "session.end"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn basic_auth_challenge_and_attempt() {
+    let h = start(fast(), PasswordMode::Plain).await;
+    let reply = exchange(h.addr, b"GET /admin HTTP/1.0\r\n\r\n").await;
+    assert!(reply.starts_with("HTTP/1.1 401 Unauthorized"));
+    assert!(reply.contains("WWW-Authenticate: Basic realm=\"Router Login\""));
+    // "admin:admin"
+    let reply = exchange(
+        h.addr,
+        b"GET /admin HTTP/1.0\r\nAuthorization: Basic YWRtaW46YWRtaW4=\r\n\r\n",
+    )
+    .await;
+    assert!(reply.starts_with("HTTP/1.1 401"));
+    let events = h.stop().await;
+    let a = attempts(&events);
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0].method, "http_basic");
+    assert_eq!(a[0].username.text, "admin");
+    assert_eq!(a[0].password.value.as_ref().unwrap().text, "admin");
+}
+
+#[tokio::test]
+async fn non_plain_modes_leave_no_plaintext_password() {
+    for mode in [PasswordMode::Sha256, PasswordMode::Omit] {
+        let h = start(fast(), mode).await;
+        let body = "user=root&pass=Body-Secret-1";
+        // "root:Basic-Secret-2"
+        let req = format!(
+            "POST /login?user=root&pwd=Query-Secret-3 HTTP/1.1\r\nHost: x\r\n\
+             Authorization: Basic cm9vdDpCYXNpYy1TZWNyZXQtMg==\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        exchange(h.addr, req.as_bytes()).await;
+        let events = h.stop().await;
+        let json: String = events
+            .iter()
+            .map(|e| serde_json::to_string(e).unwrap())
+            .collect();
+        for secret in [
+            "Body-Secret-1",
+            "Basic-Secret-2",
+            "Query-Secret-3",
+            "cm9vdDpCYXNpYy1TZWNyZXQtMg",
+        ] {
+            assert!(!json.contains(secret), "{mode:?}: {secret} leaked");
+        }
+        assert_eq!(attempts(&events).len(), 3, "basic, query and form");
+        let r = requests(&events)[0];
+        assert!(r.headers.iter().any(|h| h.redacted));
+        assert!(r.body.as_ref().unwrap().redacted);
+        assert_eq!(r.target.text, "/login?user=root&pwd=REDACTED");
+        assert_eq!(end(&events).raw_input.captured_bytes, 0);
+    }
+}
+
+#[tokio::test]
+async fn never_reflects_request_content() {
+    let h = start(fast(), PasswordMode::Plain).await;
+    let marker = "zq7f3a";
+    let req = format!(
+        "GET /{marker}<script>?q={marker} HTTP/1.1\r\nHost: {marker}\r\nX-Probe: {marker}\r\n\
+         Connection: close\r\n\r\n"
+    );
+    let reply = exchange(h.addr, req.as_bytes()).await;
+    assert!(reply.starts_with("HTTP/1.1 404"));
+    assert!(!reply.contains(marker));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn binary_probes_are_answered_400_immediately() {
+    let h = start(fast(), PasswordMode::Plain).await;
+    let started = std::time::Instant::now();
+    let reply = exchange(h.addr, b"\x16\x03\x01\x00\xa5\x01\x00\x00\xa1\x03\x03").await;
+    assert!(reply.starts_with("HTTP/1.1 400 Bad Request"));
+    assert!(started.elapsed() < Duration::from_secs(5), "no idle wait");
+    let events = h.stop().await;
+    let end = end(&events);
+    assert_eq!(end.reason, EndReason::ProtocolError);
+    assert_eq!(end.raw_input.total_bytes, 11);
+    assert!(requests(&events).is_empty());
+}
+
+#[tokio::test]
+async fn proxy_and_connect_requests_are_not_proxied() {
+    let h = start(fast(), PasswordMode::Plain).await;
+    let reply = exchange(
+        h.addr,
+        b"CONNECT 192.0.2.1:443 HTTP/1.1\r\nHost: 192.0.2.1:443\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(reply.starts_with("HTTP/1.1 405"));
+    let reply = exchange(
+        h.addr,
+        b"GET http://192.0.2.1/ HTTP/1.1\r\nHost: 192.0.2.1\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(reply.starts_with("HTTP/1.1 404"));
+    let events = h.stop().await;
+    let reqs = requests(&events);
+    assert_eq!(reqs[0].method.text, "CONNECT");
+    assert_eq!(reqs[1].target.text, "http://192.0.2.1/");
+}
+
+#[tokio::test]
+async fn oversized_head_gets_431() {
+    let config = HttpConfig {
+        max_head_bytes: 256,
+        ..fast()
+    };
+    let h = start(config, PasswordMode::Plain).await;
+    let mut req = b"GET / HTTP/1.1\r\nX-Pad: ".to_vec();
+    req.extend(std::iter::repeat_n(b'a', 600));
+    let reply = exchange(h.addr, &req).await;
+    assert!(reply.starts_with("HTTP/1.1 431"));
+    let events = h.stop().await;
+    assert_eq!(end(&events).reason, EndReason::ProtocolError);
+}
+
+#[tokio::test]
+async fn long_bodies_are_truncated_and_close_the_connection() {
+    let config = HttpConfig {
+        max_body_bytes: 16,
+        ..fast()
+    };
+    let h = start(config, PasswordMode::Plain).await;
+    let mut req = b"POST /upload HTTP/1.1\r\nContent-Length: 1000\r\n\r\n".to_vec();
+    req.extend(std::iter::repeat_n(b'b', 1000));
+    let reply = exchange(h.addr, &req).await;
+    assert!(reply.contains("Connection: close"));
+    let events = h.stop().await;
+    let body = requests(&events)[0].body.clone().unwrap();
+    assert_eq!(body.captured_bytes, 16);
+    assert!(body.truncated);
+    assert_eq!(body.declared_length, Some(1000));
+    assert_eq!(end(&events).reason, EndReason::ByteLimit);
+}
+
+#[tokio::test]
+async fn request_limit_per_connection() {
+    let config = HttpConfig {
+        max_requests: 2,
+        ..fast()
+    };
+    let h = start(config, PasswordMode::Plain).await;
+    let reply = exchange(h.addr, &b"GET / HTTP/1.1\r\n\r\n".repeat(5)).await;
+    assert_eq!(reply.matches("HTTP/1.1 200").count(), 2);
+    let events = h.stop().await;
+    assert_eq!(requests(&events).len(), 2);
+    assert_eq!(end(&events).reason, EndReason::MaxRequests);
+}
+
+#[tokio::test]
+async fn rejected_connections_are_rate_limited_per_source() {
+    let config = HttpConfig {
+        max_sessions_per_source: 1,
+        ..fast()
+    };
+    let mut h = start(config, PasswordMode::Plain).await;
+    let held = TcpStream::connect(h.addr).await.unwrap();
+    assert_eq!(h.next().await.kind(), "session.start");
+    for _ in 0..5 {
+        let mut s = TcpStream::connect(h.addr).await.unwrap();
+        assert!(read_to_close(&mut s).await.is_empty());
+    }
+    drop(held);
+    let events = h.stop().await;
+    let rejected: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.body {
+            EventBody::SessionRejected(r) => Some(r),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rejected.len(), 1, "one event per source per window");
+    assert_eq!(rejected[0].reason, RejectReason::PerSourceLimit);
+    assert_eq!(rejected[0].suppressed, 0);
+}
