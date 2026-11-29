@@ -173,6 +173,25 @@ pub(crate) fn sync_dir(_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// With `[spool] share_with_group` (#17): make the state directory (`0750`) and `sensor-id` (`0640`) readable by the
+/// sensor account's group, so a shipper in that group can derive its `device_id` (#74). Every other file in the
+/// directory (the signing key) keeps its own owner-only mode. A no-op off Unix.
+pub fn share_with_group(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let set = |p: &Path, mode: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode))
+                .with_context(|| format!("setting mode {mode:04o} on {}", p.display()))
+        };
+        set(dir, 0o750)?;
+        set(&sensor_id_path(dir), 0o640)?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
 /// Maximum length of `sensor.name`, in bytes (all ASCII).
 pub const MAX_NAME_LEN: usize = 64;
 

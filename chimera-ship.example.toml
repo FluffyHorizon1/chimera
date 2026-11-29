@@ -16,6 +16,9 @@ state_dir = "ship-state"
 # with `chimera-ship check-config` (or see device_id in `chimera-sensor signing-key show`) and enrol
 # the sensor in the SIEM under it. Records of any other sensor_id are not shipped.
 sensor_state_dir = "state"
+# Give the shipper account's group read access to state_dir (0750) and the cursor (0640), for a sensor
+# running as its own account in that group (docs/DEPLOYMENT.md). Off: owner-only (0700/0600).
+share_with_group = false
 # device_id is DEPRECATED and no longer needs setting. If present it must equal the derived value,
 # otherwise the shipper refuses to start.
 # device_id = <derived value>

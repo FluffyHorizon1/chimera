@@ -316,6 +316,11 @@ pub struct SpoolConfig {
     /// Hard ceiling, shipping-aware retention only: while the spool is larger than this, the oldest files are
     /// deleted, shipped or not (never today's).
     pub max_total_bytes: u64,
+    /// Give the sensor account's group read access to the spool (directory `0750`, files `0640`) and to the
+    /// sensor's `sensor-id` (`0640`, in a `0750` state directory), so that a shipper running as its own user in that
+    /// group can read them (#17, `packaging/`). Off by default: owner-only (`0700`/`0600`). The signing key and the
+    /// capture key always stay owner-only. Unix only.
+    pub share_with_group: bool,
 }
 
 /// Default `unshipped_max_days`: twice the default retention.
@@ -332,6 +337,7 @@ impl Default for SpoolConfig {
             ship_state_dir: None,
             unshipped_max_days: DEFAULT_UNSHIPPED_MAX_DAYS,
             max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
+            share_with_group: false,
         }
     }
 }

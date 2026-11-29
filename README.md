@@ -151,7 +151,9 @@ Exposing a decoy invites hostile traffic, and a decoy reachable from the interne
 not a configuration default. Before you set `expose = true`, follow the deployment guidance in
 [`docs/DESIGN.md`](docs/DESIGN.md) §7:
 
-- run it as an unprivileged user (never root/Administrator) on an isolated host;
+- run it as an unprivileged user (never root/Administrator: `chimera-sensor run` refuses unless given
+  `--allow-root`) on an isolated host, using the hardened service units in [`packaging/systemd`](packaging/systemd)
+  ([`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md));
 - apply a default-deny egress firewall;
 - forward port 23 (or 80) to the decoy's high port in the host firewall rather than binding a privileged port;
 - prefer one specific interface address over `0.0.0.0` / `::`, which listen on every interface.

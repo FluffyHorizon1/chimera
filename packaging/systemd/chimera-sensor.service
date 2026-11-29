@@ -1,0 +1,77 @@
+# Chimera sensor (decoys): hardened systemd unit (#17). See docs/DEPLOYMENT.md.
+#
+# Install: the binary at /usr/local/bin/chimera-sensor, the configuration at /etc/chimera/chimera.toml
+# (root:chimera-sensor 0640), the capture key at /etc/chimera/chimera-capture.key (chimera-sensor 0600), and the
+# accounts from chimera.sysusers.conf. In chimera.toml set:
+#   [sensor] state_dir = "/var/lib/chimera-sensor/state"
+#   [spool]  dir = "/var/lib/chimera-sensor/spool", share_with_group = true,
+#            ship_state_dir = "/var/lib/chimera-ship" (when chimera-ship runs)
+# The default decoy ports (2323, 8080) need no privilege. For a port below 1024 prefer port forwarding; otherwise
+# use the drop-in in low-ports.conf.example. Never run the sensor as root.
+
+[Unit]
+Description=Chimera sensor (decoy services)
+Documentation=https://github.com/FluffyHorizon1/chimera/blob/main/docs/DEPLOYMENT.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/chimera-sensor run --config /etc/chimera/chimera.toml
+Restart=on-failure
+RestartSec=5s
+
+# Identity: a dedicated unprivileged account. Membership of chimera-ship lets retention read the shipper's cursor.
+User=chimera-sensor
+Group=chimera-sensor
+SupplementaryGroups=chimera-ship
+
+# The only writable paths: /var/lib/chimera-sensor/{state,spool}. Everything else is read-only or hidden.
+StateDirectory=chimera-sensor chimera-sensor/state chimera-sensor/spool
+StateDirectoryMode=0750
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+DevicePolicy=closed
+RemoveIPC=yes
+KeyringMode=private
+
+# No privilege at all: empty capability sets, no privilege gain through exec.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+
+# Kernel and host interfaces.
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+
+# Network: IPv4 and IPv6 only (decoy listeners). Egress filtering: see docs/DEPLOYMENT.md (#18).
+RestrictAddressFamilies=AF_INET AF_INET6
+
+# System calls: the service set minus everything privileged.
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @debug @cpu-emulation @obsolete @raw-io @reboot @swap @clock @module
+SystemCallErrorNumber=EPERM
+
+# Resource ceilings (the sensor's own limits are in chimera.toml).
+LimitNOFILE=8192
+TasksMax=256
+MemoryMax=1G
+
+[Install]
+WantedBy=multi-user.target

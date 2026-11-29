@@ -61,6 +61,8 @@ pub struct Settings {
     pub idle_timeout: Duration,
     pub backoff_initial: Duration,
     pub backoff_max: Duration,
+    /// Group-readable state directory and cursor ([`ShipConfig::share_with_group`]).
+    pub share_with_group: bool,
 }
 
 impl Settings {
@@ -78,6 +80,7 @@ impl Settings {
             idle_timeout: c.idle_timeout(),
             backoff_initial: Duration::from_millis(c.backoff_initial_ms),
             backoff_max: Duration::from_millis(c.backoff_max_ms),
+            share_with_group: c.share_with_group,
         }
     }
 }
@@ -150,7 +153,8 @@ pub async fn run<C: Connector>(
             if chunk.end != st.position {
                 // Only skipped lines were consumed: record the progress so they are not re-read.
                 st.position = chunk.end;
-                state::store(&settings.state_dir, &st).context("saving shipper state")?;
+                state::store(&settings.state_dir, &st, settings.share_with_group)
+                    .context("saving shipper state")?;
             }
             if session
                 .as_ref()
@@ -235,7 +239,8 @@ pub async fn run<C: Connector>(
         backoff.reset();
         st.position = chunk.end;
         st.next_batch_seq += 1;
-        state::store(&settings.state_dir, &st).context("saving shipper state")?;
+        state::store(&settings.state_dir, &st, settings.share_with_group)
+            .context("saving shipper state")?;
         stats.batches_delivered.fetch_add(1, Ordering::Relaxed);
         stats
             .records_delivered

@@ -42,6 +42,9 @@ enum Command {
     Run {
         #[arg(short, long, default_value = "chimera.toml")]
         config: PathBuf,
+        /// Start even as root or Administrator (not recommended; see docs/DEPLOYMENT.md).
+        #[arg(long)]
+        allow_root: bool,
     },
     /// Validate a configuration file (and load its capture key) and print the effective settings.
     CheckConfig {
@@ -294,12 +297,20 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
-        Command::Run { config } => {
+        Command::Run { config, allow_root } => {
+            // Before anything else, so that no state is created with root ownership (#17).
+            let privileged =
+                chimera_sensor::privilege::check(chimera_sensor::privilege::current(), allow_root)?;
             tracing_subscriber::fmt()
                 .with_env_filter(
                     EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
                 )
                 .init();
+            if privileged {
+                tracing::warn!(
+                    "running decoys as root/Administrator because --allow-root was given; this is not recommended"
+                );
+            }
             let config = Config::load(&config)?;
             // Refuse to start without a usable key in `hmac_sha256` mode; never fall back to another mode.
             let policy = config.capture.password_policy()?;
@@ -315,6 +326,9 @@ fn main() -> Result<()> {
 async fn run(config: Config, policy: PasswordPolicy) -> Result<()> {
     // The persisted identity (#13). A missing file is created; a corrupt one stops the sensor (never regenerated).
     let identity = identity::load_or_create(&config.sensor.state_dir)?;
+    if config.spool.share_with_group {
+        identity::share_with_group(&config.sensor.state_dir)?;
+    }
     let sensor = config.sensor_info(identity.sensor_id);
     if identity.created {
         tracing::warn!(
