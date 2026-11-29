@@ -185,6 +185,7 @@ Goal: a published, machine-checkable schema and an agreed, authenticated path in
   only on HMAC-verified v2 sessions over the mTLS agent port ([FluffyHorizon1/SecureSeaHorseSIEM#28](https://github.com/FluffyHorizon1/SecureSeaHorseSIEM/issues/28)). Document the payload contract (#10).
   **Done (#10, PR #88):** the 0x0D batch format is agreed and strict; unknown header keys are rejected.
 - `CorrEvent` mapping and severity specification, using the SIEM's fixed scale `low`/`medium`/`high`/`critical` (#12).
+  **In progress (#12, PR #95):** Chimera-side spec in [`SIEM_MAPPING.md`](SIEM_MAPPING.md), awaiting SIEM review.
 - Sensor identity: persistent random UUID `sensor_id` mapped to the SIEM `device_id` at enrolment. **Done (#13, PR #72).** The SIEM `device_id` is now derived from `sensor_id`. **Done (#74, PR #82).** SIEM identity binding confirmed and the `sensor_id` pattern narrowed to a v4 UUID. **Done (#75, PR #88).**
 - Per-event, per-sensor signatures (Ed25519, key tied to `sensor_id`), required before production ingest.
   **Done (#57, PR #76).** Production ingest now waits only on SIEM-side verification, key store and tenant binding.
@@ -205,7 +206,7 @@ Issues: #15–#24 (label `M2 Decoy hardening & isolation`).
 - Hardened service unit and sandboxing evaluation for the sensor process.
 - Egress control: reference firewall rules and a no-outbound-connections test.
 - No-real-credentials policy and checks for decoy personas.
-- Review input validation and resource bounds in the Telnet and HTTP parsers.
+- Review input validation and resource bounds in the Telnet and HTTP parsers. **Done (#20, PR #101).**
 - Review spool storage permissions and handling on all supported platforms.
 - SSH auth-only decoy.
 - Decoy profiles and fingerprint resistance.

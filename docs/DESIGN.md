@@ -144,13 +144,18 @@ Design choices:
 - **Versioning.** Additive fields keep `/1`. A removal, rename or change of meaning bumps the version. Consumers reject
   unknown major versions.
 - **Mapping to the SIEM.** The SIEM's normalised bus is `CorrEvent {device_id, timestamp_ms, source, category,
-  severity, machine_ip, target_user, indicator, detail}`. Chimera events map onto it as follows:
+  severity, machine_ip, target_user, indicator, detail}`. The Chimera-side proposal is in
+  [`SIEM_MAPPING.md`](SIEM_MAPPING.md) (#12, PR #95), awaiting SIEM review:
   - `source = "chimera"`
-  - `category = "deception.<kind>"`
-  - `machine_ip = src.ip`
-  - `target_user = username`
-  - `indicator = src.ip`
-  - `detail` = the compact JSON of the event
+  - `category` is under `deception.*` (`deception.session.start`, `deception.session.rejected`,
+    `deception.session.end`, `deception.http.request`, `deception.auth.attempt`, and
+    `deception.auth.credential` for an `auth.attempt` that includes a password)
+  - Severity: `session.*`, `session.rejected` and `http.request` are `low`. An `auth.attempt` is `medium`,
+    including a single attempt with a password; only repeated or spray attempts are `high`. Nothing from
+    the sensor is `critical`. Lab events never feed correlation.
+  - `machine_ip` is the decoy address (`dst.ip`), not the attacker (`src.ip` is `indicator`)
+  - `target_user` is the username on `auth.attempt`, otherwise empty
+  - `detail` is a bounded safe summary, not the full event
 
   OCSF (on the SIEM's own roadmap) is a natural later export target, and the field names were chosen to map cleanly.
 
