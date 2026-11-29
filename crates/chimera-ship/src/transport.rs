@@ -53,6 +53,8 @@ pub struct SiemConnector {
     server_name: ServerName<'static>,
     tls: TlsConnector,
     pin: Option<[u8; 32]>,
+    /// With `siem.crl_file`, the TLS configuration is rebuilt on every connection so a refreshed CRL takes effect.
+    reload: Option<crate::config::SiemConfig>,
     device_id: i32,
     connect_timeout: Duration,
     ack_timeout: Duration,
@@ -75,6 +77,7 @@ impl SiemConnector {
             server_name,
             tls: TlsConnector::from(crate::tls::client_config(siem)?),
             pin,
+            reload: siem.crl_file.is_some().then(|| siem.clone()),
             device_id: identity.device_id,
             connect_timeout: config.ship.connect_timeout(),
             ack_timeout: config.ship.ack_timeout(),
@@ -94,9 +97,15 @@ impl Connector for SiemConnector {
         .context("connecting to the SIEM timed out")?
         .with_context(|| format!("connecting to {}:{}", self.host, self.port))?;
         tcp.set_nodelay(true)?;
+        let tls = match &self.reload {
+            Some(siem) => TlsConnector::from(
+                crate::tls::client_config(siem).context("reloading the TLS configuration (CRL)")?,
+            ),
+            None => self.tls.clone(),
+        };
         let stream = timeout(
             self.connect_timeout,
-            self.tls.connect(self.server_name.clone(), tcp),
+            tls.connect(self.server_name.clone(), tcp),
         )
         .await
         .context("TLS handshake with the SIEM timed out")?

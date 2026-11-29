@@ -95,6 +95,12 @@ pub struct SiemConfig {
     pub client_key_file: PathBuf,
     /// Optional SHA-256 pin of the SIEM server certificate (hex, colons optional), like the SIEM agent's `cert_pin`.
     pub cert_pin_sha256: Option<String>,
+    /// Optional PEM file of certificate revocation lists (CRLs) from the CA in `ca_file` (#63). When set, the SIEM
+    /// certificate chain is checked against it on every connection, fail-closed: a revoked certificate, a chain
+    /// certificate whose issuer has no CRL in the file, an expired CRL (past its `nextUpdate`), or an unreadable
+    /// file refuses the connection. The file is re-read on every connection, so a refreshed CRL needs no restart.
+    #[serde(default)]
+    pub crl_file: Option<PathBuf>,
 }
 
 fn default_port() -> u16 {

@@ -243,6 +243,21 @@ cursor, read-only, and:
 The shipper carries no severity: the SIEM assigns severity when it maps an event (#12). See
 [EVENT_SCHEMA.md](EVENT_SCHEMA.md#severity-and-the-siem) for the cap rule.
 
+## Certificate revocation
+
+`[siem] crl_file` (optional) names a PEM file of CRLs from the CA in `ca_file` (#63,
+[ADR 0004](adr/0004-shipper-revocation.md)). When it is set, every connection checks the SIEM certificate chain
+against it, **fail-closed**:
+
+- a revoked certificate refuses the connection;
+- a chain certificate whose issuer has no CRL in the file (unknown status) refuses the connection;
+- a CRL past its `nextUpdate` refuses the connection;
+- an empty or unreadable file refuses the connection, and stops the shipper if found at start.
+
+The file is re-read on every connection, so replacing it takes effect without a restart. Refresh it before its
+`nextUpdate`. A refused connection is retried with backoff and nothing is committed, so no data is lost while the
+CRL is fixed. With `cert_pin_sha256` also set, the certificate must match the pin and must not be revoked.
+
 ## Known gaps
 
 - **SIEM handler.** No released SIEM ingests `0x0D` yet; the payload format above is Chimera's proposal pending the
@@ -262,5 +277,5 @@ The shipper carries no severity: the SIEM assigns severity when it maps an event
   records from builds that predate signing. A signed record with `omit` (which no signing sensor writes) is skipped
   and counted as invalid rather than rewritten. An unsigned `production` record is skipped before that rewrite is
   considered.
-- **TLS options not mirrored.** The SIEM agent's CRL and OCSP-stapling options are not implemented; certificate
-  pinning (`cert_pin_sha256`) and server-name checking are.
+- **OCSP not supported.** Revocation is checked against a CRL file (`siem.crl_file`, see
+  [Certificate revocation](#certificate-revocation)); OCSP stapling is not (ADR 0004).

@@ -42,3 +42,7 @@ ca_file = "pki/ca.pem"
 client_cert_file = "pki/chimera-ship.pem"
 client_key_file = "pki/chimera-ship.key"
 # cert_pin_sha256 = "AB:CD:..."           # optional SHA-256 pin of the SIEM certificate
+# Optional CRLs (PEM) from the CA in ca_file (#63). When set, every connection checks the SIEM certificate
+# chain against it, fail-closed: revoked, unknown status or a CRL past its nextUpdate refuses the connection.
+# Re-read on every connection; refresh it before nextUpdate. Recommended once the SIEM CA publishes CRLs.
+# crl_file = "pki/ca.crl.pem"
