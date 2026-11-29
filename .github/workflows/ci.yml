@@ -10,6 +10,7 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Least privilege: every job only reads the repository. No job needs a wider token; grant more per job if one ever does.
 permissions:
   contents: read
 
@@ -18,13 +19,16 @@ env:
   RUSTFLAGS: -D warnings
 
 # The toolchain (stable, with rustfmt and clippy) comes from rust-toolchain.toml; rustup installs it on first use.
+# Third-party actions are pinned to full commit SHAs (the release tag is in the comment); update them deliberately.
+# The six check names (rustfmt, clippy, test (ubuntu-24.04), test (windows-2025), cargo-audit, cargo-deny) are
+# required by the repository ruleset: do not rename them.
 jobs:
   fmt:
     name: rustfmt
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Check formatting
@@ -35,10 +39,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only runs on main write the cache; pull requests (including from forks) restore it but never save, so
+          # an untrusted branch cannot plant build artefacts that a later main run would pick up.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy (warnings denied)
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
@@ -51,10 +59,14 @@ jobs:
       matrix:
         os: [ubuntu-24.04, windows-2025]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only runs on main write the cache; pull requests (including from forks) restore it but never save, so
+          # an untrusted branch cannot plant build artefacts that a later main run would pick up.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test
         run: cargo test --workspace --all-features --locked
 
@@ -63,10 +75,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-audit
       - name: Audit dependencies against the RustSec advisory database
@@ -77,9 +89,32 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check advisories bans licenses sources
+
+  msrv:
+    name: msrv
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Read rust-version from Cargo.toml
+        id: msrv
+        run: |
+          msrv=$(sed -n 's/^rust-version = "\([0-9.]*\)"$/\1/p' Cargo.toml)
+          test -n "$msrv" || { echo "rust-version missing from [workspace.package]" >&2; exit 1; }
+          echo "version=$msrv" >> "$GITHUB_OUTPUT"
+      - name: Install the MSRV toolchain
+        run: rustup toolchain install "${{ steps.msrv.outputs.version }}" --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: msrv-${{ steps.msrv.outputs.version }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Check the workspace builds with the MSRV
+        run: cargo +${{ steps.msrv.outputs.version }} check --workspace --all-targets --all-features --locked
