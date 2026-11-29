@@ -164,11 +164,27 @@ pub struct SensorConfig {
 pub struct SpoolConfig {
     /// Directory for `events-YYYY-MM-DD.jsonl` files.
     pub dir: PathBuf,
-    /// Daily files older than this many days (by UTC file date) are deleted. 0 keeps only today's file.
+    /// Daily files older than this many days (by UTC file date) are deleted; with `ship_state_dir` set, only once
+    /// the shipper has sent them. 0 keeps only today's file.
     pub retention_days: u32,
     /// Size cap for one day's file; events beyond it are dropped and counted.
     pub max_daily_bytes: u64,
+    /// The shipper's state directory (`[ship] state_dir` in `chimera-ship.toml`). When set, retention reads the
+    /// shipper's committed cursor (read-only) and keeps spool files that are not shipped yet. Unset (the default):
+    /// retention by age only, for sensors that do not ship.
+    pub ship_state_dir: Option<PathBuf>,
+    /// Hard ceiling, shipping-aware retention only: unshipped files older than this many days are deleted anyway
+    /// (logged at error level and counted).
+    pub unshipped_max_days: u32,
+    /// Hard ceiling, shipping-aware retention only: while the spool is larger than this, the oldest files are
+    /// deleted, shipped or not (never today's).
+    pub max_total_bytes: u64,
 }
+
+/// Default `unshipped_max_days`: twice the default retention.
+pub const DEFAULT_UNSHIPPED_MAX_DAYS: u32 = 60;
+/// Default `max_total_bytes`: 4 GiB, sixteen days at the default daily cap.
+pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 impl Default for SpoolConfig {
     fn default() -> Self {
@@ -176,6 +192,9 @@ impl Default for SpoolConfig {
             dir: PathBuf::from("spool"),
             retention_days: 30,
             max_daily_bytes: 256 * 1024 * 1024,
+            ship_state_dir: None,
+            unshipped_max_days: DEFAULT_UNSHIPPED_MAX_DAYS,
+            max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
         }
     }
 }
@@ -365,6 +384,16 @@ impl Config {
             self.spool.max_daily_bytes >= 4096,
             "spool.max_daily_bytes must be at least 4096"
         );
+        if self.spool.ship_state_dir.is_some() {
+            ensure!(
+                self.spool.unshipped_max_days >= self.spool.retention_days,
+                "spool.unshipped_max_days must be at least spool.retention_days"
+            );
+            ensure!(
+                self.spool.max_total_bytes >= self.spool.max_daily_bytes,
+                "spool.max_total_bytes must be at least spool.max_daily_bytes"
+            );
+        }
         if let Some(t) = &self.telnet {
             t.validate()?;
         }
@@ -399,7 +428,32 @@ mod tests {
         assert!(t.listen.ip().is_loopback());
         assert_eq!(t.max_attempts, 3);
         assert_eq!(c.spool.retention_days, 30);
+        assert!(c.spool.ship_state_dir.is_none());
+        assert_eq!(c.spool.unshipped_max_days, 60);
+        assert_eq!(c.spool.max_total_bytes, 4 * 1024 * 1024 * 1024);
         assert_eq!(c.capture.password, PasswordMode::Plain);
+    }
+
+    #[test]
+    fn shipping_aware_retention_ceiling_is_checked() {
+        let base = "[sensor]\nsensor_id = \"lab-01\"\ndeployment_id = \"scs-lab\"\ntenant = \"scs\"\n[telnet]\n";
+        let ok = format!("{base}[spool]\nship_state_dir = \"ship-state\"\n");
+        let c = Config::parse(&ok).unwrap();
+        assert_eq!(
+            c.spool.ship_state_dir.as_deref(),
+            Some(Path::new("ship-state"))
+        );
+        for bad in [
+            "ship_state_dir = \"s\"\nretention_days = 90\n",
+            "ship_state_dir = \"s\"\nmax_total_bytes = 4096\n",
+        ] {
+            assert!(
+                Config::parse(&format!("{base}[spool]\n{bad}")).is_err(),
+                "{bad}"
+            );
+        }
+        // Without shipping awareness the ceilings are not used, so they are not checked (existing configs keep working).
+        Config::parse(&format!("{base}[spool]\nretention_days = 90\n")).unwrap();
     }
 
     #[test]

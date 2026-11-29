@@ -7,6 +7,8 @@ enabled = false
 # The sensor's spool directory ([spool] dir in chimera.toml). The shipper only reads it.
 spool_dir = "spool"
 # Where the shipper keeps its cursor (chimera-ship.state.json). Back it up with the spool.
+# Set the same directory as [spool] ship_state_dir in chimera.toml so that sensor retention keeps
+# unshipped spool files (the sensor's account needs read access to it).
 state_dir = "ship-state"
 # The SIEM device_id this sensor is enrolled as. Required (positive) when enabled.
 device_id = 0

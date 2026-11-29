@@ -18,6 +18,14 @@ dir = "spool"
 # Identifiable raw events are kept this many days (UTC file date), then deleted.
 retention_days = 30
 max_daily_bytes = 268435456   # 256 MiB
+# Shipping-aware retention (docs/SHIPPING.md, "Retention and the shipper cursor"). Unset by default:
+# retention is then by age only, as above. When chimera-ship runs, set this to its [ship] state_dir so
+# retention never deletes spool files the shipper has not sent yet; the sensor only reads the cursor.
+# ship_state_dir = "ship-state"
+# Hard ceiling, used only with ship_state_dir, so that a stopped shipper cannot fill the disk. Beyond it
+# unshipped files ARE deleted, logged at error level and counted (pruned_unshipped_files).
+unshipped_max_days = 60          # at least retention_days
+max_total_bytes = 4294967296     # 4 GiB, at least max_daily_bytes; today's file is never deleted
 
 [capture]
 # "plain", "sha256" or "none" ("omit" is still accepted). See docs/DESIGN.md (data protection, open question 5).

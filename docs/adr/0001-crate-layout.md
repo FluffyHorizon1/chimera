@@ -56,7 +56,9 @@ that move is mechanical and changes no behaviour. Doing it now would churn both 
 
 - `chimera-ship` adds rustls (ring provider) and tokio-rustls, plus HMAC/SHA-2 from RustCrypto. No OpenSSL. `ISC`
   (used by `ring`, `rustls-webpki` and `untrusted`) is added to the permissive licences cargo-deny accepts.
-- Retention in the sensor does not yet consult the shipper's cursor: if shipping is down for longer than
-  `retention_days`, unshipped files are deleted and the shipper counts the gap (`missing_files`). Follow-up needed.
+- Retention in the sensor honours the shipper's committed cursor when `[spool] ship_state_dir` is set (#62). The
+  cursor format moved to `chimera_event::spool::cursor`, so the sensor reads it without depending on
+  `chimera-ship`; the sensor never writes it. A hard ceiling (`unshipped_max_days`, `max_total_bytes`) bounds disk
+  use, and deleting unshipped data is logged and counted. See `docs/SHIPPING.md`.
 - DESIGN.md §3 should link this ADR and replace "`chimera-siem`, the adapter" with the transport module above
   (DESIGN.md is maintained separately).

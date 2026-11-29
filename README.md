@@ -58,7 +58,10 @@ Leave `environment = "lab"` unless the sensor is a real deployment.
 Spool files contain personal data (attacker IP addresses). Never commit them.
 
 To forward events to the SecureSeaHorse SIEM, run the separate shipper (`chimera-ship`, disabled by default); see
-[`docs/SHIPPING.md`](docs/SHIPPING.md).
+[`docs/SHIPPING.md`](docs/SHIPPING.md). When it runs, set `[spool] ship_state_dir` in `chimera.toml` to the shipper's
+`state_dir`, so that retention keeps spool files that are not shipped yet. A hard ceiling (60 days or 4 GiB by
+default) still deletes unshipped data to protect the disk, logged at error level and counted
+([`docs/SHIPPING.md`](docs/SHIPPING.md#retention-and-the-shipper-cursor)).
 
 ## Licence
 

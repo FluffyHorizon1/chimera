@@ -2,6 +2,11 @@
 //!
 //! The spool is the sensor's source of truth. It holds personal data (source IP addresses), so files are created
 //! owner-only on Unix and are deleted once they are older than the retention period.
+//!
+//! When shipping-aware retention is configured (`[spool] ship_state_dir`), retention also reads the shipper's
+//! committed cursor (read-only, [`chimera_event::spool::cursor`]) and keeps every file the shipper has not finished
+//! with, up to a hard ceiling (`unshipped_max_days`, `max_total_bytes`) so that a dead shipper cannot fill the disk.
+//! See `docs/SHIPPING.md` (Retention and the shipper cursor).
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -10,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chimera_event::Event;
+use chimera_event::spool::cursor;
 use chrono::{Days, NaiveDate, Utc};
 use tokio::fs::{File, OpenOptions};
 use tokio::io::AsyncWriteExt;
@@ -25,6 +31,17 @@ pub struct SpoolStats {
     pub dropped_cap: AtomicU64,
     /// Events dropped because they could not be serialised or written.
     pub dropped_error: AtomicU64,
+    /// Spool files deleted by retention (any reason).
+    pub retention_deleted_files: AtomicU64,
+    /// Spool files the shipper had not finished with that were deleted anyway by the hard ceiling
+    /// (`unshipped_max_days` or `max_total_bytes`). Their records never reached the SIEM. Alert on any increase.
+    pub pruned_unshipped_files: AtomicU64,
+    /// Bytes in [`Self::pruned_unshipped_files`].
+    pub pruned_unshipped_bytes: AtomicU64,
+    /// Files past `retention_days` kept at the last retention run because they are not shipped yet (a gauge).
+    pub retention_held_files: AtomicU64,
+    /// Retention runs that could not read the shipper cursor (unreadable, corrupt or unknown version).
+    pub ship_cursor_errors: AtomicU64,
 }
 
 pub fn file_name(date: NaiveDate) -> String {
@@ -35,28 +52,215 @@ fn parse_file_date(name: &str) -> Option<NaiveDate> {
     chimera_event::spool::parse_file_name(name)
 }
 
-/// Delete spool files dated more than `retention_days` before `today`. Files that do not follow the naming scheme are
-/// left alone. Returns the deleted paths.
-pub fn prune(dir: &Path, today: NaiveDate, retention_days: u32) -> io::Result<Vec<PathBuf>> {
-    let Some(cutoff) = today.checked_sub_days(Days::new(u64::from(retention_days))) else {
-        return Ok(Vec::new());
-    };
-    let mut removed = Vec::new();
+/// What retention does.
+#[derive(Debug, Clone)]
+pub struct RetentionPolicy {
+    /// Files dated more than this many days before today are deleted (once shipped, when shipping-aware).
+    pub retention_days: u32,
+    /// `None`: retention by age only (shipping not configured on this sensor).
+    pub ship: Option<ShipAware>,
+}
+
+/// Shipping-aware retention: keep unshipped files, within a hard ceiling.
+#[derive(Debug, Clone)]
+pub struct ShipAware {
+    /// The shipper's state directory (`[ship] state_dir`), holding `chimera-ship.state.json`. Read only.
+    pub state_dir: PathBuf,
+    /// Unshipped files dated more than this many days before today are deleted anyway.
+    pub unshipped_max_days: u32,
+    /// The oldest files (shipped or not, never today's) are deleted while the spool is larger than this.
+    pub max_total_bytes: u64,
+}
+
+impl RetentionPolicy {
+    pub fn from_config(c: &SpoolConfig) -> Self {
+        Self {
+            retention_days: c.retention_days,
+            ship: c.ship_state_dir.as_ref().map(|d| ShipAware {
+                state_dir: d.clone(),
+                unshipped_max_days: c.unshipped_max_days,
+                max_total_bytes: c.max_total_bytes,
+            }),
+        }
+    }
+
+    /// Retention by age only (the behaviour without shipping).
+    pub fn age_only(retention_days: u32) -> Self {
+        Self {
+            retention_days,
+            ship: None,
+        }
+    }
+}
+
+/// Why a file was deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteReason {
+    /// Older than `retention_days` (and shipped, when shipping-aware).
+    Retention,
+    /// Unshipped, but older than `unshipped_max_days`.
+    UnshippedMaxAge,
+    /// The spool exceeded `max_total_bytes`.
+    MaxTotalBytes,
+}
+
+#[derive(Debug)]
+pub struct Deletion {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub reason: DeleteReason,
+    /// The shipper had not finished with this file: some or all of its records never reached the SIEM.
+    pub unshipped: bool,
+}
+
+/// What retention found out about the shipper cursor.
+#[derive(Debug)]
+pub enum CursorStatus {
+    /// Shipping-aware retention is not configured.
+    NotConfigured,
+    /// No cursor file yet: the shipper has not committed a batch, so every file counts as unshipped.
+    Missing,
+    /// Files dated before this one are shipped. `None`: the cursor has no position yet (nothing shipped).
+    At(Option<String>),
+    /// The cursor could not be read: every file counts as unshipped.
+    Error(io::Error),
+}
+
+#[derive(Debug)]
+pub struct PruneReport {
+    pub deleted: Vec<Deletion>,
+    /// Files past `retention_days` that were kept because the shipper has not finished with them.
+    pub held: Vec<PathBuf>,
+    /// Deletions that failed (for example a sharing violation on Windows); retried at the next run.
+    pub failed: Vec<(PathBuf, io::Error)>,
+    pub cursor: CursorStatus,
+}
+
+struct SpoolFile {
+    path: PathBuf,
+    date: NaiveDate,
+    bytes: u64,
+}
+
+/// Read the shipper cursor for retention, with one retry for transient errors (on Windows, the shipper's atomic
+/// rename can briefly make the file unavailable).
+fn read_cursor(state_dir: &Path) -> CursorStatus {
+    let mut attempt = 0;
+    loop {
+        match cursor::read(state_dir) {
+            Ok(None) => return CursorStatus::Missing,
+            Ok(Some(c)) => return CursorStatus::At(c.first_unshipped_file().map(str::to_owned)),
+            Err(e) if e.kind() != io::ErrorKind::InvalidData && attempt == 0 => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return CursorStatus::Error(e),
+        }
+    }
+}
+
+/// Apply retention to the spool files in `dir` as of the UTC date `today`. Files that do not follow the naming
+/// scheme, and today's (or a future-dated) file, are never deleted.
+///
+/// - Without shipping awareness: files dated more than `retention_days` before `today` are deleted.
+/// - With shipping awareness: those files are deleted only if they are dated before the shipper cursor's file. An
+///   unshipped file is kept until it is more than `unshipped_max_days` old, and the oldest files are deleted while the
+///   spool is larger than `max_total_bytes`. A missing cursor means nothing is shipped yet; an unreadable or corrupt
+///   one is treated the same way (fail safe), and both ceilings still apply.
+///
+/// The cursor only moves forward, so reading a slightly stale cursor while the shipper commits is conservative. A
+/// failed deletion is reported and retried at the next run rather than aborting the run.
+pub fn prune(dir: &Path, today: NaiveDate, policy: &RetentionPolicy) -> io::Result<PruneReport> {
+    let mut files = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         if !entry.file_type()?.is_file() {
             continue;
         }
-        let name = entry.file_name();
-        let Some(date) = name.to_str().and_then(parse_file_date) else {
+        let Some(date) = entry.file_name().to_str().and_then(parse_file_date) else {
             continue;
         };
-        if date < cutoff {
-            std::fs::remove_file(entry.path())?;
-            removed.push(entry.path());
+        let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        files.push(SpoolFile {
+            path: entry.path(),
+            date,
+            bytes,
+        });
+    }
+    files.sort_by(|a, b| a.date.cmp(&b.date).then_with(|| a.path.cmp(&b.path)));
+
+    let cutoff = today.checked_sub_days(Days::new(u64::from(policy.retention_days)));
+    let mut report = PruneReport {
+        deleted: Vec::new(),
+        held: Vec::new(),
+        failed: Vec::new(),
+        cursor: CursorStatus::NotConfigured,
+    };
+
+    let Some(ship) = &policy.ship else {
+        for f in files {
+            if cutoff.is_some_and(|c| f.date < c) {
+                delete(&mut report, f, DeleteReason::Retention, false);
+            }
+        }
+        return Ok(report);
+    };
+
+    report.cursor = read_cursor(&ship.state_dir);
+    // Files dated on or after `first_unshipped` are not fully shipped.
+    let first_unshipped = match &report.cursor {
+        CursorStatus::At(Some(name)) => parse_file_date(name).unwrap_or(NaiveDate::MIN),
+        _ => NaiveDate::MIN,
+    };
+    let hard_cutoff = today.checked_sub_days(Days::new(u64::from(ship.unshipped_max_days)));
+
+    let mut kept = Vec::new();
+    for f in files {
+        let unshipped = f.date >= first_unshipped;
+        let expired = cutoff.is_some_and(|c| f.date < c);
+        if expired && !unshipped {
+            delete(&mut report, f, DeleteReason::Retention, false);
+        } else if unshipped && hard_cutoff.is_some_and(|c| f.date < c) {
+            delete(&mut report, f, DeleteReason::UnshippedMaxAge, true);
+        } else {
+            if expired {
+                report.held.push(f.path.clone());
+            }
+            kept.push((f, unshipped));
         }
     }
-    Ok(removed)
+
+    let mut total: u64 = kept.iter().map(|(f, _)| f.bytes).sum();
+    for (f, unshipped) in kept {
+        if total <= ship.max_total_bytes || f.date >= today {
+            break;
+        }
+        let bytes = f.bytes;
+        report.held.retain(|p| p != &f.path);
+        if delete(&mut report, f, DeleteReason::MaxTotalBytes, unshipped) {
+            total = total.saturating_sub(bytes);
+        }
+    }
+    Ok(report)
+}
+
+/// Delete one file, recording the outcome. Returns `true` if it is gone.
+fn delete(report: &mut PruneReport, f: SpoolFile, reason: DeleteReason, unshipped: bool) -> bool {
+    match std::fs::remove_file(&f.path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            report.failed.push((f.path, e));
+            return false;
+        }
+    }
+    report.deleted.push(Deletion {
+        path: f.path,
+        bytes: f.bytes,
+        reason,
+        unshipped,
+    });
+    true
 }
 
 fn create_dir(dir: &Path) -> io::Result<()> {
@@ -79,14 +283,71 @@ async fn open_day(dir: &Path, date: NaiveDate) -> io::Result<(File, u64)> {
     Ok((file, len))
 }
 
-fn apply_retention(config: &SpoolConfig) {
-    match prune(&config.dir, Utc::now().date_naive(), config.retention_days) {
-        Ok(removed) => {
-            for path in removed {
-                tracing::info!(path = %path.display(), "retention: deleted spool file");
-            }
-        }
+fn apply_retention(dir: &Path, policy: &RetentionPolicy, stats: &SpoolStats) {
+    match prune(dir, Utc::now().date_naive(), policy) {
+        Ok(report) => log_report(&report, policy, stats),
         Err(e) => tracing::warn!(error = %e, "retention: pruning failed"),
+    }
+}
+
+/// Log a retention run and update the counters. Deleting unshipped data is logged at error level.
+pub fn log_report(report: &PruneReport, policy: &RetentionPolicy, stats: &SpoolStats) {
+    if let CursorStatus::Error(e) = &report.cursor {
+        stats.ship_cursor_errors.fetch_add(1, Ordering::Relaxed);
+        let dir = policy
+            .ship
+            .as_ref()
+            .map(|s| s.state_dir.display().to_string());
+        tracing::error!(
+            error = %e,
+            ship_state_dir = dir.as_deref().unwrap_or(""),
+            "retention: cannot read the shipper cursor; treating every spool file as unshipped (normal retention \
+             deletes nothing; the hard ceiling still applies). Fix or restore chimera-ship.state.json"
+        );
+    }
+    for d in &report.deleted {
+        stats
+            .retention_deleted_files
+            .fetch_add(1, Ordering::Relaxed);
+        if d.unshipped {
+            stats.pruned_unshipped_files.fetch_add(1, Ordering::Relaxed);
+            stats
+                .pruned_unshipped_bytes
+                .fetch_add(d.bytes, Ordering::Relaxed);
+            tracing::error!(
+                path = %d.path.display(),
+                bytes = d.bytes,
+                reason = ?d.reason,
+                "retention: DELETED UNSHIPPED spool file; its records never reached the SIEM (shipper down or behind \
+                 past the hard ceiling)"
+            );
+        } else if d.reason == DeleteReason::MaxTotalBytes {
+            tracing::warn!(path = %d.path.display(), bytes = d.bytes, "retention: deleted shipped spool file early: spool over max_total_bytes");
+        } else {
+            tracing::info!(path = %d.path.display(), "retention: deleted spool file");
+        }
+    }
+    stats
+        .retention_held_files
+        .store(report.held.len() as u64, Ordering::Relaxed);
+    if let Some(oldest) = report.held.first() {
+        let why = match &report.cursor {
+            CursorStatus::Missing => {
+                "no shipper cursor yet (the shipper has not delivered a batch)"
+            }
+            CursorStatus::Error(_) => "the shipper cursor is unreadable",
+            _ => "the shipper has not sent them yet",
+        };
+        tracing::warn!(
+            files = report.held.len(),
+            oldest = %oldest.display(),
+            reason = why,
+            retention_days = policy.retention_days,
+            "retention: keeping spool files past retention_days because they are not shipped; check chimera-ship"
+        );
+    }
+    for (path, e) in &report.failed {
+        tracing::warn!(path = %path.display(), error = %e, "retention: could not delete spool file; retrying at the next run");
     }
 }
 
@@ -104,6 +365,7 @@ pub async fn run_writer(
     stats: Arc<SpoolStats>,
 ) -> io::Result<()> {
     create_dir(&config.dir)?;
+    let policy = RetentionPolicy::from_config(&config);
     let mut day: Option<Day> = None;
     let mut batch = Vec::with_capacity(256);
     // Retention runs at start-up, hourly, and whenever the UTC day rolls over, so an idle sensor still expires data.
@@ -114,7 +376,7 @@ pub async fn run_writer(
         tokio::select! {
             n = rx.recv_many(&mut batch, 256) => if n == 0 { break },
             _ = retention_tick.tick() => {
-                apply_retention(&config);
+                apply_retention(&config.dir, &policy, &stats);
                 continue;
             }
         }
@@ -123,7 +385,7 @@ pub async fn run_writer(
             if let Some(mut old) = day.take() {
                 old.file.flush().await?;
             }
-            apply_retention(&config);
+            apply_retention(&config.dir, &policy, &stats);
             let (file, len) = open_day(&config.dir, today).await?;
             day = Some(Day {
                 date: today,
@@ -191,6 +453,81 @@ mod tests {
         assert_eq!(parse_file_date("notes.txt"), None);
     }
 
+    fn names(dir: &Path) -> Vec<String> {
+        let mut left: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        left
+    }
+
+    fn deleted_names(r: &PruneReport) -> Vec<String> {
+        r.deleted
+            .iter()
+            .map(|d| d.path.file_name().unwrap().to_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// One spool file per day from `first` to `last` inclusive, each with `records` lines.
+    fn fill(dir: &Path, first: &str, last: &str, records: usize) {
+        let mut d = date(first);
+        while d <= date(last) {
+            let mut text = String::new();
+            for n in 0..records {
+                text.push_str(&format!(
+                    "{{\"schema\":\"chimera.event/1\",\"kind\":\"session.start\",\"n\":{n}}}\n"
+                ));
+            }
+            std::fs::write(dir.join(file_name(d)), text).unwrap();
+            d = d.succ_opt().unwrap();
+        }
+    }
+
+    fn count_records(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| {
+                std::fs::read_to_string(e.unwrap().path())
+                    .unwrap()
+                    .lines()
+                    .count()
+            })
+            .sum()
+    }
+
+    fn store_cursor(state: &Path, file: Option<&str>) {
+        std::fs::create_dir_all(state).unwrap();
+        let c = cursor::ShipCursor {
+            position: file.map(|f| cursor::Position {
+                file: f.into(),
+                offset: 0,
+            }),
+            ..cursor::ShipCursor::default()
+        };
+        // Same pattern as the shipper: temporary file, then rename over the cursor.
+        let tmp = state.join("cursor.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(&c).unwrap()).unwrap();
+        // On Windows the rename can fail briefly while retention has the cursor open (chimera-ship retries too).
+        let mut attempt = 0;
+        while let Err(e) = std::fs::rename(&tmp, cursor::path(state)) {
+            attempt += 1;
+            assert!(attempt < 100, "rename: {e}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn ship_policy(state: &Path, max_days: u32, max_bytes: u64) -> RetentionPolicy {
+        RetentionPolicy {
+            retention_days: 30,
+            ship: Some(ShipAware {
+                state_dir: state.to_owned(),
+                unshipped_max_days: max_days,
+                max_total_bytes: max_bytes,
+            }),
+        }
+    }
+
     #[test]
     fn prune_deletes_only_expired_spool_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -203,16 +540,17 @@ mod tests {
         ] {
             std::fs::write(dir.path().join(name), b"{}\n").unwrap();
         }
-        let removed = prune(dir.path(), date("2026-11-28"), 30).unwrap();
-        assert_eq!(removed.len(), 1);
-        assert!(removed[0].ends_with("events-2026-10-28.jsonl"));
-        let mut left: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect();
-        left.sort();
+        let r = prune(
+            dir.path(),
+            date("2026-11-28"),
+            &RetentionPolicy::age_only(30),
+        )
+        .unwrap();
+        assert_eq!(deleted_names(&r), ["events-2026-10-28.jsonl"]);
+        assert!(matches!(r.cursor, CursorStatus::NotConfigured));
+        assert!(!r.deleted[0].unshipped && r.deleted[0].reason == DeleteReason::Retention);
         assert_eq!(
-            left,
+            names(dir.path()),
             [
                 "events-2020-01-01.txt",
                 "events-2026-10-29.jsonl",
@@ -227,7 +565,299 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("events-2026-11-27.jsonl"), b"").unwrap();
         std::fs::write(dir.path().join("events-2026-11-28.jsonl"), b"").unwrap();
-        let removed = prune(dir.path(), date("2026-11-28"), 0).unwrap();
-        assert_eq!(removed.len(), 1);
+        let r = prune(
+            dir.path(),
+            date("2026-11-28"),
+            &RetentionPolicy::age_only(0),
+        )
+        .unwrap();
+        assert_eq!(deleted_names(&r), ["events-2026-11-27.jsonl"]);
+    }
+
+    #[test]
+    fn shipping_not_configured_keeps_age_retention_even_with_a_cursor_present() {
+        // A sensor without ship_state_dir ignores any cursor: behaviour as before #62.
+        let dir = tempfile::tempdir().unwrap();
+        fill(dir.path(), "2026-10-20", "2026-11-28", 1);
+        let cfg = SpoolConfig {
+            dir: dir.path().to_owned(),
+            ..SpoolConfig::default()
+        };
+        let r = prune(
+            dir.path(),
+            date("2026-11-28"),
+            &RetentionPolicy::from_config(&cfg),
+        )
+        .unwrap();
+        assert_eq!(r.deleted.len(), 9); // 2026-10-20 ..= 2026-10-28
+        assert!(r.held.is_empty());
+    }
+
+    #[test]
+    fn shipping_down_longer_than_retention_loses_no_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("ship-state");
+        let spool = dir.path().join("spool");
+        std::fs::create_dir(&spool).unwrap();
+        // The shipper stopped 45 days ago, part-way through that day's file.
+        fill(&spool, "2026-10-14", "2026-11-28", 3);
+        store_cursor(&state, Some("events-2026-10-14.jsonl"));
+        let before = count_records(&spool);
+        let policy = ship_policy(&state, 60, DEFAULT_TEST_BIG);
+        let r = prune(&spool, date("2026-11-28"), &policy).unwrap();
+        assert!(r.deleted.is_empty(), "{:?}", deleted_names(&r));
+        assert_eq!(r.held.len(), 15); // 2026-10-14 ..= 2026-10-28 are past retention
+        assert_eq!(count_records(&spool), before);
+        let stats = SpoolStats::default();
+        log_report(&r, &policy, &stats);
+        assert_eq!(stats.retention_held_files.load(Ordering::Relaxed), 15);
+        assert_eq!(stats.pruned_unshipped_files.load(Ordering::Relaxed), 0);
+    }
+
+    const DEFAULT_TEST_BIG: u64 = u64::MAX;
+
+    #[test]
+    fn shipped_files_expire_and_the_cursor_file_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("ship-state");
+        let spool = dir.path().join("spool");
+        std::fs::create_dir(&spool).unwrap();
+        fill(&spool, "2026-10-20", "2026-11-28", 1);
+        // Shipped up to (not including) 2026-10-25.
+        store_cursor(&state, Some("events-2026-10-25.jsonl"));
+        let r = prune(
+            &spool,
+            date("2026-11-28"),
+            &ship_policy(&state, 60, DEFAULT_TEST_BIG),
+        )
+        .unwrap();
+        assert_eq!(
+            deleted_names(&r),
+            [
+                "events-2026-10-20.jsonl",
+                "events-2026-10-21.jsonl",
+                "events-2026-10-22.jsonl",
+                "events-2026-10-23.jsonl",
+                "events-2026-10-24.jsonl"
+            ]
+        );
+        assert!(r.deleted.iter().all(|d| !d.unshipped));
+        assert_eq!(r.held.len(), 4); // 2026-10-25 ..= 2026-10-28
+        assert!(spool.join("events-2026-10-25.jsonl").exists());
+
+        // Once the shipper is past them, the held files expire normally.
+        store_cursor(&state, Some("events-2026-11-28.jsonl"));
+        let r = prune(
+            &spool,
+            date("2026-11-28"),
+            &ship_policy(&state, 60, DEFAULT_TEST_BIG),
+        )
+        .unwrap();
+        assert_eq!(r.deleted.len(), 4);
+        assert!(r.held.is_empty());
+        assert_eq!(
+            names(&spool).first().map(String::as_str),
+            Some("events-2026-10-29.jsonl")
+        );
+    }
+
+    #[test]
+    fn missing_cursor_or_no_position_keeps_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("ship-state");
+        let spool = dir.path().join("spool");
+        std::fs::create_dir(&spool).unwrap();
+        fill(&spool, "2026-10-01", "2026-11-28", 1);
+        let policy = ship_policy(&state, 60, DEFAULT_TEST_BIG);
+        let r = prune(&spool, date("2026-11-28"), &policy).unwrap();
+        assert!(matches!(r.cursor, CursorStatus::Missing));
+        assert!(r.deleted.is_empty());
+        assert_eq!(r.held.len(), 28);
+        store_cursor(&state, None);
+        let r = prune(&spool, date("2026-11-28"), &policy).unwrap();
+        assert!(matches!(r.cursor, CursorStatus::At(None)));
+        assert!(r.deleted.is_empty());
+    }
+
+    #[test]
+    fn corrupt_cursor_fails_safe_and_is_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("ship-state");
+        let spool = dir.path().join("spool");
+        std::fs::create_dir(&spool).unwrap();
+        std::fs::create_dir(&state).unwrap();
+        fill(&spool, "2026-10-01", "2026-11-28", 1);
+        let policy = ship_policy(&state, 60, DEFAULT_TEST_BIG);
+        let stats = SpoolStats::default();
+        for bad in [
+            &b"{\"version\":1,\"posi"[..],
+            br#"{"version":7,"position":null,"next_batch_seq":0}"#,
+            br#"{"version":1,"position":{"file":"elsewhere.txt","offset":0},"next_batch_seq":0}"#,
+        ] {
+            std::fs::write(cursor::path(&state), bad).unwrap();
+            let r = prune(&spool, date("2026-11-28"), &policy).unwrap();
+            assert!(matches!(r.cursor, CursorStatus::Error(_)));
+            assert!(r.deleted.is_empty());
+            log_report(&r, &policy, &stats);
+        }
+        assert_eq!(stats.ship_cursor_errors.load(Ordering::Relaxed), 3);
+        assert_eq!(names(&spool).len(), 59);
+
+        // The hard ceiling still applies with a corrupt cursor.
+        let r = prune(
+            &spool,
+            date("2026-11-28"),
+            &ship_policy(&state, 50, DEFAULT_TEST_BIG),
+        )
+        .unwrap();
+        assert_eq!(r.deleted.len(), 8); // 2026-10-01 ..= 2026-10-08
+        assert!(
+            r.deleted
+                .iter()
+                .all(|d| d.unshipped && d.reason == DeleteReason::UnshippedMaxAge)
+        );
+    }
+
+    #[test]
+    fn hard_age_ceiling_deletes_unshipped_loudly_and_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("ship-state");
+        let spool = dir.path().join("spool");
+        std::fs::create_dir(&spool).unwrap();
+        fill(&spool, "2026-09-25", "2026-11-28", 2);
+        store_cursor(&state, Some("events-2026-09-25.jsonl"));
+        let policy = ship_policy(&state, 60, DEFAULT_TEST_BIG);
+        let r = prune(&spool, date("2026-11-28"), &policy).unwrap();
+        // 2026-09-25 ..= 2026-09-28 are more than 60 days old.
+        assert_eq!(r.deleted.len(), 4);
+        assert!(
+            r.deleted
+                .iter()
+                .all(|d| d.unshipped && d.reason == DeleteReason::UnshippedMaxAge)
+        );
+        assert_eq!(r.held.len(), 30); // 2026-09-29 ..= 2026-10-28
+        let stats = SpoolStats::default();
+        log_report(&r, &policy, &stats);
+        assert_eq!(stats.pruned_unshipped_files.load(Ordering::Relaxed), 4);
+        let bytes: u64 = r.deleted.iter().map(|d| d.bytes).sum();
+        assert!(bytes > 0);
+        assert_eq!(stats.pruned_unshipped_bytes.load(Ordering::Relaxed), bytes);
+    }
+
+    #[test]
+    fn size_ceiling_deletes_oldest_but_never_today() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("ship-state");
+        let spool = dir.path().join("spool");
+        std::fs::create_dir(&spool).unwrap();
+        for (name, len) in [
+            ("events-2026-11-24.jsonl", 100), // shipped
+            ("events-2026-11-25.jsonl", 100), // unshipped from here on
+            ("events-2026-11-26.jsonl", 100),
+            ("events-2026-11-27.jsonl", 100),
+            ("events-2026-11-28.jsonl", 500), // today
+            ("events-2026-11-29.jsonl", 100), // future-dated (clock change): never deleted by the ceiling
+        ] {
+            std::fs::write(spool.join(name), vec![b'x'; len]).unwrap();
+        }
+        store_cursor(&state, Some("events-2026-11-25.jsonl"));
+        let policy = ship_policy(&state, 60, 750);
+        let r = prune(&spool, date("2026-11-28"), &policy).unwrap();
+        assert_eq!(
+            deleted_names(&r),
+            [
+                "events-2026-11-24.jsonl",
+                "events-2026-11-25.jsonl",
+                "events-2026-11-26.jsonl"
+            ]
+        );
+        assert!(
+            r.deleted
+                .iter()
+                .all(|d| d.reason == DeleteReason::MaxTotalBytes)
+        );
+        assert_eq!(
+            r.deleted.iter().map(|d| d.unshipped).collect::<Vec<_>>(),
+            [false, true, true]
+        );
+        let stats = SpoolStats::default();
+        log_report(&r, &policy, &stats);
+        assert_eq!(stats.pruned_unshipped_files.load(Ordering::Relaxed), 2);
+        assert_eq!(stats.pruned_unshipped_bytes.load(Ordering::Relaxed), 200);
+
+        // Today's file alone over the ceiling: nothing more to delete, today's file stays.
+        let r = prune(&spool, date("2026-11-28"), &ship_policy(&state, 60, 10)).unwrap();
+        assert_eq!(deleted_names(&r), ["events-2026-11-27.jsonl"]);
+        assert!(spool.join("events-2026-11-28.jsonl").exists());
+        assert!(spool.join("events-2026-11-29.jsonl").exists());
+    }
+
+    #[test]
+    fn deleting_a_file_the_shipper_has_open_is_safe() {
+        // The shipper may still be reading a shipped file when retention deletes it. On Unix and on Windows (std opens
+        // files with FILE_SHARE_DELETE) the open handle keeps reading; if a platform refuses the deletion, it is
+        // reported and retried at the next run rather than aborting retention.
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("ship-state");
+        let spool = dir.path().join("spool");
+        std::fs::create_dir(&spool).unwrap();
+        fill(&spool, "2026-10-01", "2026-10-02", 2);
+        store_cursor(&state, Some("events-2026-11-28.jsonl"));
+        let mut open = std::fs::File::open(spool.join("events-2026-10-01.jsonl")).unwrap();
+        let r = prune(
+            &spool,
+            date("2026-11-28"),
+            &ship_policy(&state, 60, DEFAULT_TEST_BIG),
+        )
+        .unwrap();
+        assert_eq!(r.deleted.len() + r.failed.len(), 2);
+        assert!(r.deleted.iter().all(|d| !d.unshipped));
+        let mut text = String::new();
+        open.read_to_string(&mut text).unwrap();
+        assert_eq!(text.lines().count(), 2);
+    }
+
+    #[test]
+    fn cursor_moving_during_prune_never_deletes_unshipped_files() {
+        // The shipper commits (temporary file + rename) while the sensor prunes. The cursor only moves forward, so
+        // whatever version retention reads, it never deletes a file at or after the oldest cursor position.
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("ship-state");
+        let spool = dir.path().join("spool");
+        std::fs::create_dir(&spool).unwrap();
+        fill(&spool, "2026-09-30", "2026-11-28", 1);
+        store_cursor(&state, Some("events-2026-10-10.jsonl"));
+        let writer_state = state.clone();
+        let writer = std::thread::spawn(move || {
+            let mut d = date("2026-10-10");
+            for _ in 0..200 {
+                store_cursor(&writer_state, Some(&file_name(d)));
+                if d < date("2026-10-25") {
+                    d = d.succ_opt().unwrap();
+                }
+            }
+        });
+        let policy = ship_policy(&state, 60, DEFAULT_TEST_BIG);
+        for _ in 0..50 {
+            let r = prune(&spool, date("2026-11-28"), &policy).unwrap();
+            assert!(r.deleted.iter().all(|d| !d.unshipped));
+            // Everything deleted is before the cursor as it stands now (it can only have moved forward since).
+            let now = loop {
+                if let Ok(Some(c)) = cursor::read(&state) {
+                    break c.first_unshipped_file().map(str::to_owned).unwrap();
+                }
+            };
+            for d in &r.deleted {
+                assert!(d.path.file_name().unwrap().to_str().unwrap() < now.as_str());
+            }
+        }
+        writer.join().unwrap();
+        let r = prune(&spool, date("2026-11-28"), &policy).unwrap();
+        assert!(r.held.is_empty() || r.held[0].ends_with("events-2026-10-25.jsonl"));
+        assert_eq!(
+            names(&spool).first().map(String::as_str),
+            Some("events-2026-10-25.jsonl")
+        );
     }
 }

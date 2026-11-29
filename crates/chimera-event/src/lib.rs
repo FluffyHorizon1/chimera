@@ -91,8 +91,8 @@ pub const SIG_ALG_ED25519: &str = "ed25519";
 /// Length of [`Signature::value`]: a 64-byte Ed25519 signature in unpadded base64url is 86 characters.
 pub const SIG_VALUE_LEN: usize = 86;
 
-/// Naming of the sensor's local JSON Lines spool files, shared by the spool writer (`chimera-sensor`) and the shipper
-/// (`chimera-ship`) so neither depends on the other. Pure functions, no I/O.
+/// The sensor's local JSON Lines spool: file naming, and the shipper's committed cursor. Shared by the spool writer
+/// (`chimera-sensor`) and the shipper (`chimera-ship`) so neither depends on the other.
 pub mod spool {
     use chrono::NaiveDate;
 
@@ -110,6 +110,131 @@ pub mod spool {
     pub fn parse_file_name(name: &str) -> Option<NaiveDate> {
         let date = name.strip_prefix(FILE_PREFIX)?.strip_suffix(FILE_SUFFIX)?;
         NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()
+    }
+
+    /// `true` if `name` is exactly the canonical spool file name of its date, so lexical order is date order.
+    pub fn is_canonical_file_name(name: &str) -> bool {
+        parse_file_name(name).is_some_and(|d| file_name(d) == name)
+    }
+
+    /// The shipper's durable cursor (`chimera-ship.state.json` in the shipper's state directory).
+    ///
+    /// `chimera-ship` writes it atomically (temporary file, fsync, rename) and only after a batch was confirmed, so
+    /// it never points past an unshipped record and only moves forward. `chimera-sensor` reads it, read-only, so
+    /// that retention keeps every spool file the shipper has not finished with: a file whose name sorts before
+    /// [`ShipCursor::position`]'s file is fully shipped; that file and every later one are not.
+    pub mod cursor {
+        use std::io;
+        use std::path::{Path, PathBuf};
+
+        use serde::{Deserialize, Serialize};
+
+        /// File name of the cursor inside the shipper's state directory.
+        pub const FILE_NAME: &str = "chimera-ship.state.json";
+        /// The only cursor format version this crate reads and writes.
+        pub const VERSION: u32 = 1;
+
+        /// Where the next unshipped byte is.
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        pub struct Position {
+            /// Spool file name (`events-YYYY-MM-DD.jsonl`), relative to the spool directory.
+            pub file: String,
+            /// Byte offset of the start of the next unread line.
+            pub offset: u64,
+        }
+
+        /// The committed cursor.
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        pub struct ShipCursor {
+            pub version: u32,
+            /// `None` until the first batch: nothing has been shipped, start at the oldest spool file.
+            pub position: Option<Position>,
+            /// `batch_seq` of the next batch to send.
+            pub next_batch_seq: u64,
+        }
+
+        impl Default for ShipCursor {
+            fn default() -> Self {
+                Self {
+                    version: VERSION,
+                    position: None,
+                    next_batch_seq: 0,
+                }
+            }
+        }
+
+        impl ShipCursor {
+            /// The oldest spool file that is not fully shipped, or `None` when nothing has been shipped yet (every
+            /// file is unshipped).
+            pub fn first_unshipped_file(&self) -> Option<&str> {
+                self.position.as_ref().map(|p| p.file.as_str())
+            }
+        }
+
+        /// Path of the cursor file in `state_dir`.
+        pub fn path(state_dir: &Path) -> PathBuf {
+            state_dir.join(FILE_NAME)
+        }
+
+        /// Read the cursor. `Ok(None)` if the file does not exist (the shipper has not committed a batch yet). A
+        /// file that is not valid JSON, has an unknown version, or names a position that is not a canonical spool
+        /// file is an [`io::ErrorKind::InvalidData`] error: callers must not guess.
+        pub fn read(state_dir: &Path) -> io::Result<Option<ShipCursor>> {
+            let bytes = match std::fs::read(path(state_dir)) {
+                Ok(b) => b,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let cursor: ShipCursor = serde_json::from_slice(&bytes)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            if cursor.version != VERSION {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unsupported shipper cursor version {}", cursor.version),
+                ));
+            }
+            if let Some(p) = &cursor.position
+                && !super::is_canonical_file_name(&p.file)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("shipper cursor names {:?}, not a spool file", p.file),
+                ));
+            }
+            Ok(Some(cursor))
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+
+            #[test]
+            fn missing_is_none_and_round_trip() {
+                let tmp = tempfile::tempdir().unwrap();
+                let d = tmp.path();
+                assert!(read(d).unwrap().is_none());
+                let c = ShipCursor {
+                    position: Some(Position {
+                        file: "events-2026-11-28.jsonl".into(),
+                        offset: 12,
+                    }),
+                    next_batch_seq: 3,
+                    ..ShipCursor::default()
+                };
+                std::fs::write(path(d), serde_json::to_vec(&c).unwrap()).unwrap();
+                let back = read(d).unwrap().unwrap();
+                assert_eq!(back, c);
+                assert_eq!(back.first_unshipped_file(), Some("events-2026-11-28.jsonl"));
+                for bad in [
+                    &b"{not json"[..],
+                    br#"{"version":2,"position":null,"next_batch_seq":0}"#,
+                    br#"{"version":1,"position":{"file":"../etc/x","offset":0},"next_batch_seq":0}"#,
+                ] {
+                    std::fs::write(path(d), bad).unwrap();
+                    assert_eq!(read(d).unwrap_err().kind(), io::ErrorKind::InvalidData);
+                }
+            }
+        }
     }
 }
 
