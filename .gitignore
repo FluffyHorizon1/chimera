@@ -6,6 +6,8 @@
 # (attacker IP addresses) and must never be committed.
 spool/
 *.jsonl
+# ...except the committed compatibility golden files (#11).
+!crates/chimera-event/tests/golden/*.jsonl
 chimera.toml
 !chimera.example.toml
 chimera-ship.toml
