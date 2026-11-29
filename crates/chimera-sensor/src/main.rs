@@ -94,6 +94,7 @@ async fn run(config: Config) -> Result<()> {
         let listener = bind("telnet", telnet.listen).await?;
         let decoy = Arc::new(TelnetDecoy::new(
             telnet,
+            config.sensor.tenant.clone(),
             sensor.clone(),
             config.capture.password,
             config.capture.raw_input_max_bytes,
@@ -105,6 +106,7 @@ async fn run(config: Config) -> Result<()> {
         let listener = bind("http", http.listen).await?;
         let decoy = Arc::new(HttpDecoy::new(
             http,
+            config.sensor.tenant.clone(),
             sensor.clone(),
             config.capture.password,
             config.capture.raw_input_max_bytes,

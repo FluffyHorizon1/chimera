@@ -430,6 +430,7 @@ pub struct HttpDecoy {
 impl HttpDecoy {
     pub fn new(
         config: HttpConfig,
+        tenant: String,
         mut sensor: SensorInfo,
         password_mode: PasswordMode,
         raw_input_max_bytes: usize,
@@ -438,6 +439,7 @@ impl HttpDecoy {
         sensor.decoy = "http".into();
         sensor.profile = config.profile.clone();
         let common = Common::new(
+            tenant,
             sensor,
             sink,
             config.max_sessions,
@@ -514,6 +516,7 @@ impl<'a> Session<'a> {
 
     fn emit(&mut self, body: EventBody) {
         let event = Event::new(
+            self.decoy.common.tenant.clone(),
             self.decoy.common.sensor.clone(),
             self.id,
             self.seq,

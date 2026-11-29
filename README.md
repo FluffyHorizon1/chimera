@@ -40,7 +40,7 @@ cargo test --workspace
 ## Run
 
 ```bash
-cp chimera.example.toml chimera.toml     # git-ignored; edit sensor_id / deployment_id
+cp chimera.example.toml chimera.toml     # git-ignored; edit sensor_id / deployment_id / tenant
 cargo run -p chimera-sensor -- check-config --config chimera.toml
 cargo run -p chimera-sensor -- run --config chimera.toml
 ```

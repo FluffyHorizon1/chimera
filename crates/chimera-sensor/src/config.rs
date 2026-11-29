@@ -147,7 +147,11 @@ impl HttpConfig {
 pub struct SensorConfig {
     pub sensor_id: String,
     pub deployment_id: String,
-    /// `lab` (default) or `production`. Only `production` data is eligible for training.
+    /// SIEM tenant written into every event (`tenant`, required): a lowercase slug, see
+    /// [`chimera_event::TENANT_PATTERN`].
+    pub tenant: String,
+    /// `lab` (default) or `production`. Only `production` data is eligible for training. `production` is refused
+    /// until the sensor signs events (#57), because the SIEM requires signatures on production events.
     #[serde(default)]
     pub environment: Environment,
     /// Capacity of the queue between decoys and the spool writer.
@@ -337,6 +341,15 @@ impl Config {
             );
         }
         ensure!(
+            chimera_event::is_valid_tenant(&self.sensor.tenant),
+            "sensor.tenant must be 1-63 characters of [a-z0-9-], starting and ending with a letter or digit"
+        );
+        ensure!(
+            self.sensor.environment != Environment::Production,
+            "sensor.environment = \"production\" needs per-event signatures, which the sensor does not implement \
+             yet (issue #57); use \"lab\""
+        );
+        ensure!(
             (1..=1_000_000).contains(&self.sensor.queue_capacity),
             "sensor.queue_capacity must be 1..=1000000"
         );
@@ -378,7 +391,7 @@ mod tests {
     #[test]
     fn minimal_config_uses_safe_defaults() {
         let c = Config::parse(
-            "[sensor]\nsensor_id = \"lab-01\"\ndeployment_id = \"scs-lab\"\n[telnet]\n",
+            "[sensor]\nsensor_id = \"lab-01\"\ndeployment_id = \"scs-lab\"\ntenant = \"scs\"\n[telnet]\n",
         )
         .unwrap();
         assert_eq!(c.sensor.environment, Environment::Lab);
@@ -397,7 +410,7 @@ mod tests {
 
     #[test]
     fn rejects_unknown_fields_and_bad_limits() {
-        let base = "[sensor]\nsensor_id = \"a\"\ndeployment_id = \"b\"\n";
+        let base = "[sensor]\nsensor_id = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n";
         assert!(Config::parse(&format!("{base}[telnet]\nmax_atempts = 3\n")).is_err());
         assert!(Config::parse(&format!("{base}[telnet]\nmax_attempts = 0\n")).is_err());
         assert!(Config::parse(&format!("{base}[telnet]\nhostname = \"a b\"\n")).is_err());
@@ -417,7 +430,7 @@ mod tests {
 
     #[test]
     fn password_modes_parse_and_unimplemented_hmac_is_rejected() {
-        let base = "[sensor]\nsensor_id = \"a\"\ndeployment_id = \"b\"\n[telnet]\n";
+        let base = "[sensor]\nsensor_id = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n[telnet]\n";
         for (value, mode) in [
             ("plain", PasswordMode::Plain),
             ("sha256", PasswordMode::Sha256),
@@ -434,9 +447,36 @@ mod tests {
 
     #[test]
     fn http_only_config_is_accepted_with_loopback_default() {
-        let c =
-            Config::parse("[sensor]\nsensor_id = \"a\"\ndeployment_id = \"b\"\n[http]\n").unwrap();
+        let c = Config::parse(
+            "[sensor]\nsensor_id = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n[http]\n",
+        )
+        .unwrap();
         assert!(c.telnet.is_none());
         assert!(c.http.unwrap().listen.ip().is_loopback());
+    }
+
+    #[test]
+    fn tenant_is_required_and_validated() {
+        let head = "[sensor]\nsensor_id = \"a\"\ndeployment_id = \"b\"\n";
+        let err = Config::parse(&format!("{head}[telnet]\n")).unwrap_err();
+        assert!(format!("{err:#}").contains("tenant"), "{err:#}");
+        for bad in ["", "SCS", "scs_lab", "-scs", "scs-", &"a".repeat(64)] {
+            let text = format!("{head}tenant = \"{bad}\"\n[telnet]\n");
+            let err = Config::parse(&text).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("sensor.tenant"),
+                "{bad:?}: {err:#}"
+            );
+        }
+        let c = Config::parse(&format!("{head}tenant = \"client-01\"\n[telnet]\n")).unwrap();
+        assert_eq!(c.sensor.tenant, "client-01");
+    }
+
+    #[test]
+    fn production_is_refused_until_events_are_signed() {
+        let text = "[sensor]\nsensor_id = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n\
+                    environment = \"production\"\n[telnet]\n";
+        let err = Config::parse(text).unwrap_err();
+        assert!(format!("{err:#}").contains("#57"), "{err:#}");
     }
 }

@@ -2,6 +2,7 @@
   "schema": "chimera.event/1",
   "event_id": "01a2237a-0c11-7a01-9b02-0c0d0e0f1011",
   "ts": "2026-11-28T19:02:03.250Z",
+  "tenant": "scs",
   "sensor": {
     "sensor_id": "3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93",
     "display_name": "lab-sensor-01",

@@ -22,6 +22,7 @@ use tokio::time::timeout;
 const IAC: u8 = 255;
 const WILL: u8 = 251;
 const T: Duration = Duration::from_secs(10);
+const TENANT: &str = "test-tenant";
 
 struct Harness {
     addr: std::net::SocketAddr,
@@ -53,7 +54,14 @@ async fn start(config: TelnetConfig, mode: PasswordMode) -> Harness {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (sink, events) = EventSink::channel(1024);
-    let decoy = Arc::new(TelnetDecoy::new(config, sensor(), mode, 4096, sink));
+    let decoy = Arc::new(TelnetDecoy::new(
+        config,
+        TENANT.into(),
+        sensor(),
+        mode,
+        4096,
+        sink,
+    ));
     let (stop, stop_rx) = watch::channel(false);
     let server = tokio::spawn(decoy.serve(listener, stop_rx));
     Harness {
@@ -375,6 +383,7 @@ async fn spool_writes_parseable_json_lines() {
     let addr = listener.local_addr().unwrap();
     let decoy = Arc::new(TelnetDecoy::new(
         fast_config(),
+        TENANT.into(),
         sensor(),
         PasswordMode::Plain,
         4096,
@@ -412,6 +421,13 @@ async fn spool_writes_parseable_json_lines() {
         events.iter().map(Event::kind).collect::<Vec<_>>(),
         ["session.start", "auth.attempt", "session.end"]
     );
+    // Every spooled record carries the configured tenant and, until signing lands (#57), no signature.
+    for line in text.lines() {
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(v["tenant"], TENANT, "{line}");
+        assert!(v.get("sig").is_none(), "{line}");
+    }
+    assert!(events.iter().all(|e| e.tenant == TENANT && e.sig.is_none()));
     // Control characters in attacker input are escaped in the spool, not written raw.
     assert!(!text.contains('\x1b'));
     assert_eq!(

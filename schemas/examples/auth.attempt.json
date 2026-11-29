@@ -2,6 +2,7 @@
   "schema": "chimera.event/1",
   "event_id": "01a22379-f97e-70d0-aba1-66dd2431755d",
   "ts": "2026-11-28T18:45:26.014Z",
+  "tenant": "scs",
   "sensor": {
     "sensor_id": "3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93",
     "display_name": "lab-sensor-01",
@@ -35,5 +36,10 @@
       "key_id": "scs-lab-2026-11"
     },
     "success": false
+  },
+  "sig": {
+    "alg": "ed25519",
+    "key_id": "test-only-k1",
+    "value": "NdCxz1_cFLOMi1xD7XGvdn4EJRQ9S8-ZyUKwX8w84jVlHgNokc3uEDT6OYttsC4CPcX5H3FOB2NjZbTN9Iy_Cg"
   }
 }

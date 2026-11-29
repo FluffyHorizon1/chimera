@@ -24,6 +24,7 @@ base64 = "0.22"
 boon = "0.6"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 clap = { version = "4", features = ["derive"] }
+ed25519-dalek = "3"
 fastrand = "2"
 hmac = "0.12"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }

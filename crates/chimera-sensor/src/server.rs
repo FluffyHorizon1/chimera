@@ -23,6 +23,8 @@ const REJECT_TRACKED: usize = 4096;
 
 /// State every decoy shares with the accept loop.
 pub struct Common {
+    /// SIEM tenant written into every event.
+    pub tenant: String,
     pub sensor: SensorInfo,
     pub sink: EventSink,
     limiter: ConnectionLimiter,
@@ -31,12 +33,14 @@ pub struct Common {
 
 impl Common {
     pub fn new(
+        tenant: String,
         sensor: SensorInfo,
         sink: EventSink,
         max_sessions: usize,
         max_sessions_per_source: usize,
     ) -> Self {
         Self {
+            tenant,
             sensor,
             sink,
             limiter: ConnectionLimiter::new(max_sessions, max_sessions_per_source),
@@ -115,6 +119,7 @@ fn admit<D: Decoy>(
             if let Some(suppressed) = common.rejections.record(src.ip, Instant::now()) {
                 tracing::debug!(src = %src.ip, ?reason, suppressed, "connection rejected");
                 common.sink.emit(Event::new(
+                    common.tenant.clone(),
                     common.sensor.clone(),
                     Uuid::now_v7(),
                     0,
