@@ -291,12 +291,15 @@ pub enum Environment {
 /// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SensorInfo {
-    /// Stable identifier of the sensor. Approved model (#13): a random UUID generated on first run and persisted, to
-    /// which the SIEM maps its `device_id` at enrolment (never derived from hostname or IP address). Until #13 lands,
-    /// sensors send an operator-assigned identifier, so any value matching the pattern is accepted.
+    /// Stable identifier of the sensor (#13). `chimera-sensor` generates a random (version 4) UUID on first run,
+    /// persists it and sends it in canonical lowercase hyphenated form; the SIEM maps its `device_id` to it at
+    /// enrolment (never derived from hostname or IP address). Treat it as an opaque key: the schema keeps the broader
+    /// pattern so that identifiers from earlier builds still validate.
     #[schemars(length(min = 1, max = 128), regex(pattern = r"^[A-Za-z0-9._:-]+$"))]
     pub sensor_id: String,
-    /// Operator-set, human-readable name of the sensor (#13). Display only: never use it as a key.
+    /// Operator-set, human-readable name of the sensor (#13, `[sensor] name`). Display only: never use it as a key.
+    /// `chimera-sensor` sends it in every event (1-64 characters of ASCII letters, digits, space and `._-:/#()`);
+    /// it is optional in the schema because earlier builds omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 128))]
     pub display_name: Option<String>,

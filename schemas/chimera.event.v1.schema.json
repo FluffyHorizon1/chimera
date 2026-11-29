@@ -516,7 +516,7 @@
           "type": "string"
         },
         "display_name": {
-          "description": "Operator-set, human-readable name of the sensor (#13). Display only: never use it as a key.",
+          "description": "Operator-set, human-readable name of the sensor (#13, `[sensor] name`). Display only: never use it as a key.\n`chimera-sensor` sends it in every event (1-64 characters of ASCII letters, digits, space and `._-:/#()`);\nit is optional in the schema because earlier builds omit it.",
           "maxLength": 128,
           "minLength": 1,
           "type": "string"
@@ -529,7 +529,7 @@
           "type": "string"
         },
         "sensor_id": {
-          "description": "Stable identifier of the sensor. Approved model (#13): a random UUID generated on first run and persisted, to\nwhich the SIEM maps its `device_id` at enrolment (never derived from hostname or IP address). Until #13 lands,\nsensors send an operator-assigned identifier, so any value matching the pattern is accepted.",
+          "description": "Stable identifier of the sensor (#13). `chimera-sensor` generates a random (version 4) UUID on first run,\npersists it and sends it in canonical lowercase hyphenated form; the SIEM maps its `device_id` to it at\nenrolment (never derived from hostname or IP address). Treat it as an opaque key: the schema keeps the broader\npattern so that identifiers from earlier builds still validate.",
           "maxLength": 128,
           "minLength": 1,
           "pattern": "^[A-Za-z0-9._:-]+$",

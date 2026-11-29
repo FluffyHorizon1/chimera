@@ -16,6 +16,7 @@ pub mod bind;
 pub mod capture;
 pub mod config;
 pub mod http;
+pub mod identity;
 pub mod key;
 pub mod limits;
 pub mod server;
