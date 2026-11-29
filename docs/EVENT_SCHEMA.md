@@ -38,8 +38,9 @@ The SIEM has reserved agent-protocol message type **`0x0D` (`MSG_DECEPTION`)** f
 (`0x0C` is its `MSG_LOG_BATCH`); see SecureSeaHorseSIEM#28. It is accepted only on HMAC-verified protocol v2 sessions
 over the existing mutual-TLS agent port; servers without a handler log a warning and skip it. The value is exported
 as `chimera_event::MSG_DECEPTION`. Only the shipper sends it, reading the sensor's local spool; decoys never hold
-SIEM credentials. Payload framing, batching, size caps and acknowledgement belong to the ingest contract (#10) and
-the shipper (#7, #14), not to this schema.
+SIEM credentials. Framing, batching, size caps (64 KiB per event, 256 KiB and 32 records per batch) and delivery
+rules are in [SHIPPING.md](SHIPPING.md). The shipper forwards records as written, except that the legacy password
+mode `omit` is sent as `none` (the SIEM rejects `omit`).
 
 ## Compatibility
 
@@ -67,6 +68,10 @@ reason.
 
 `chimera.event/1` carries no severity field. Severity is assigned on the SIEM side when an event is mapped to the
 SIEM's correlation event (#12). `environment` drives it: `lab` events must not raise production alerts.
+
+Neither the sensor nor the shipper assigns or implies a severity. When the SIEM maps decoy events, a single sensor's
+event is at most `high` (credential submission and command execution are `high`), never `critical`: `critical` is
+reserved for the SIEM's own escalation of activity across several decoys or devices.
 
 ### Golden fixture
 

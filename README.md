@@ -26,6 +26,7 @@ connections are reported at most once per source per minute.
 
 - Architecture and phase plan: [`docs/DESIGN.md`](docs/DESIGN.md)
 - Event format: [`docs/EVENT_SCHEMA.md`](docs/EVENT_SCHEMA.md)
+- Shipping to the SIEM: [`docs/SHIPPING.md`](docs/SHIPPING.md); crate layout: [`docs/adr/0001-crate-layout.md`](docs/adr/0001-crate-layout.md)
 
 ## Build
 
@@ -55,6 +56,9 @@ follow the deployment guidance in [`docs/DESIGN.md`](docs/DESIGN.md) §7:
 Leave `environment = "lab"` unless the sensor is a real deployment.
 
 Spool files contain personal data (attacker IP addresses). Never commit them.
+
+To forward events to the SecureSeaHorse SIEM, run the separate shipper (`chimera-ship`, disabled by default); see
+[`docs/SHIPPING.md`](docs/SHIPPING.md).
 
 ## Licence
 

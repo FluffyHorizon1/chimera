@@ -18,9 +18,6 @@ use tokio::time::MissedTickBehavior;
 
 use crate::config::SpoolConfig;
 
-const PREFIX: &str = "events-";
-const SUFFIX: &str = ".jsonl";
-
 #[derive(Debug, Default)]
 pub struct SpoolStats {
     pub written: AtomicU64,
@@ -31,12 +28,11 @@ pub struct SpoolStats {
 }
 
 pub fn file_name(date: NaiveDate) -> String {
-    format!("{PREFIX}{}{SUFFIX}", date.format("%Y-%m-%d"))
+    chimera_event::spool::file_name(date)
 }
 
 fn parse_file_date(name: &str) -> Option<NaiveDate> {
-    let date = name.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?;
-    NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()
+    chimera_event::spool::parse_file_name(name)
 }
 
 /// Delete spool files dated more than `retention_days` before `today`. Files that do not follow the naming scheme are

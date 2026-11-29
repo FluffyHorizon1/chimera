@@ -1,0 +1,54 @@
+//! `chimera-ship`: forwards `chimera.event/1` records from the sensor's local spool to the SecureSeaHorse SIEM.
+//!
+//! Records go to the SIEM as agent-protocol v2 message type `0x0D` (`MSG_DECEPTION`, reserved in
+//! FluffyHorizon1/SecureSeaHorseSIEM#28) over the SIEM's existing mutual-TLS agent port, on HMAC-verified sessions
+//! only. Delivery is at-least-once with a durable cursor; see `docs/SHIPPING.md` for the protocol details, the
+//! delivery rules and the open gaps.
+//!
+//! Modules:
+//!
+//! - [`frame`]: v2 frame header, HMAC and heartbeat encoding, matched to the SIEM's C++ code.
+//! - [`batch`]: the `MSG_DECEPTION` payload (`CHIMERA-DECEPTION/1`). PROVISIONAL.
+//! - [`spool`]: reads complete records from the sensor's spool files, within the SIEM's limits.
+//! - [`state`]: the durable cursor.
+//! - [`transport`]: the [`transport::Connector`] / [`transport::Session`] seam and the SIEM implementation.
+//! - [`shipper`]: the loop that ties them together.
+//!
+//! Shipping is disabled by default; with it disabled, nothing in this crate opens a connection.
+
+pub mod backoff;
+pub mod batch;
+pub mod config;
+pub mod frame;
+pub mod shipper;
+pub mod spool;
+pub mod state;
+pub mod tls;
+pub mod transport;
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use tokio::sync::watch;
+
+/// Run the shipper for a loaded configuration. Returns immediately, without any network activity, when shipping
+/// is disabled.
+pub async fn run(
+    config: &config::Config,
+    stats: Arc<shipper::ShipStats>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    config.validate()?;
+    if !config.ship.enabled {
+        tracing::info!("shipping is disabled (ship.enabled = false); not connecting anywhere");
+        return Ok(());
+    }
+    let connector = transport::SiemConnector::new(config)?;
+    shipper::run(
+        shipper::Settings::from(&config.ship),
+        connector,
+        stats,
+        shutdown,
+    )
+    .await
+}

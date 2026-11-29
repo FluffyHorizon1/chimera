@@ -1,0 +1,545 @@
+//! Reading the sensor's JSON Lines spool (`events-YYYY-MM-DD.jsonl`, written by `chimera-sensor`).
+//!
+//! The spool stays the source of truth: the shipper never modifies or deletes spool files. It reads complete lines
+//! from a [`Position`] (file name and byte offset of the next unshipped byte) and hands back a [`Chunk`] of records
+//! that fits one batch, plus the position just after the last line it consumed.
+//!
+//! Records are forwarded as the JSON values the sensor wrote, byte for byte. The shipper checks only that a line is a
+//! JSON object whose `schema` is `chimera.event/1`; it does not build or re-serialise records field by field, so
+//! fields added to the schema later (for example a tenant or a per-event signature) pass through untouched. The one
+//! exception is the legacy password mode `omit`, which the SIEM rejects: such a record is rewritten with mode `none`
+//! (legacy records only; nothing current produces `omit`).
+//!
+//! Lines are consumed only when complete (newline-terminated), so a line the sensor is still writing is left for the
+//! next read. A partial last line in an *older* file (a crash mid-write) is skipped once a newer file exists.
+
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
+use std::path::Path;
+
+use chimera_event::{MAX_EVENT_BYTES, SCHEMA_VERSION};
+use serde::{Deserialize, Serialize};
+
+/// Where the next unshipped byte is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Position {
+    /// Spool file name (`events-YYYY-MM-DD.jsonl`), relative to the spool directory.
+    pub file: String,
+    /// Byte offset of the start of the next unread line.
+    pub offset: u64,
+}
+
+/// Bounds for one chunk.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// At most this many records.
+    pub max_records: usize,
+    /// Records longer than this (bytes, without the newline) are skipped.
+    pub max_record_bytes: usize,
+    /// Sum of record lengths plus one newline each must not exceed this.
+    pub record_budget: usize,
+}
+
+/// Lines consumed without producing a record.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Skipped {
+    /// Not a JSON object with `schema` = `chimera.event/1`.
+    pub invalid: u64,
+    /// Longer than [`Limits::max_record_bytes`] (64 KiB): the SIEM would reject it.
+    pub oversized: u64,
+    /// A partial last line in a file the sensor has finished with.
+    pub truncated: u64,
+    /// The file at the saved position disappeared (retention) before it was fully shipped.
+    pub missing_files: u64,
+}
+
+/// One batch worth of records.
+#[derive(Debug, Default)]
+pub struct Chunk {
+    /// Records to send, each one JSON object without the trailing newline.
+    pub records: Vec<Vec<u8>>,
+    /// Position after the last consumed line. Equal to the start position when nothing was consumed.
+    pub end: Option<Position>,
+    pub skipped: Skipped,
+    /// Records rewritten from password mode `omit` to `none`.
+    pub normalised: u64,
+}
+
+/// The canonical spool file names in `dir`, oldest first. A missing directory has no files.
+pub fn list_files(dir: &Path) -> io::Result<Vec<String>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        // Only canonical names, so that lexical order is date order.
+        if chimera_event::spool::parse_file_name(&name)
+            .is_some_and(|d| chimera_event::spool::file_name(d) == name)
+        {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+enum Line {
+    Complete {
+        bytes: Vec<u8>,
+        consumed: u64,
+    },
+    Oversized {
+        consumed: u64,
+    },
+    /// End of file before a newline; `len` bytes of an unfinished line.
+    Partial {
+        len: u64,
+    },
+}
+
+/// Read one line, keeping at most `max` bytes of it in memory.
+fn next_line<R: BufRead>(r: &mut R, max: usize) -> io::Result<Line> {
+    let mut buf = Vec::new();
+    let mut consumed = 0u64;
+    let mut over = false;
+    loop {
+        let avail = r.fill_buf()?;
+        if avail.is_empty() {
+            return Ok(Line::Partial { len: consumed });
+        }
+        let (take, done) = match avail.iter().position(|&b| b == b'\n') {
+            Some(i) => (i, true),
+            None => (avail.len(), false),
+        };
+        if !over {
+            if buf.len() + take > max {
+                over = true;
+                buf = Vec::new();
+            } else {
+                buf.extend_from_slice(&avail[..take]);
+            }
+        }
+        let used = take + usize::from(done);
+        r.consume(used);
+        consumed += used as u64;
+        if done {
+            return Ok(if over {
+                Line::Oversized { consumed }
+            } else {
+                Line::Complete {
+                    bytes: buf,
+                    consumed,
+                }
+            });
+        }
+    }
+}
+
+enum Prepared {
+    Blank,
+    Invalid,
+    Oversized,
+    Record { bytes: Vec<u8>, normalised: bool },
+}
+
+/// Check a spool line and apply the `omit` -> `none` normalisation. Everything else passes through unchanged.
+fn prepare(mut line: Vec<u8>, max: usize) -> Prepared {
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    if line.iter().all(u8::is_ascii_whitespace) {
+        return Prepared::Blank;
+    }
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&line) else {
+        return Prepared::Invalid;
+    };
+    if value.get("schema").and_then(|s| s.as_str()) != Some(SCHEMA_VERSION) {
+        return Prepared::Invalid;
+    }
+    let mode = value
+        .get_mut("data")
+        .and_then(|d| d.get_mut("password"))
+        .and_then(|p| p.get_mut("mode"));
+    match mode {
+        Some(m) if m.as_str() == Some("omit") => {
+            *m = serde_json::Value::from("none");
+            match serde_json::to_vec(&value) {
+                Ok(bytes) if bytes.len() <= max => Prepared::Record {
+                    bytes,
+                    normalised: true,
+                },
+                Ok(_) => Prepared::Oversized,
+                Err(_) => Prepared::Invalid,
+            }
+        }
+        _ => Prepared::Record {
+            bytes: line,
+            normalised: false,
+        },
+    }
+}
+
+/// Read the next chunk starting at `start` (`None`: the beginning of the oldest spool file).
+pub fn read_chunk(dir: &Path, start: Option<&Position>, limits: Limits) -> io::Result<Chunk> {
+    let files = list_files(dir)?;
+    let mut chunk = Chunk {
+        end: start.cloned(),
+        ..Chunk::default()
+    };
+    if files.is_empty() {
+        return Ok(chunk);
+    }
+    let (mut idx, mut offset) = match start {
+        None => (0, 0),
+        Some(p) => match files.binary_search(&p.file) {
+            Ok(i) => (i, p.offset),
+            Err(i) if i < files.len() => {
+                tracing::warn!(
+                    missing = %p.file,
+                    next = %files[i],
+                    "spool file at the saved position no longer exists (retention?); continuing with the next file"
+                );
+                chunk.skipped.missing_files += 1;
+                chunk.end = Some(Position {
+                    file: files[i].clone(),
+                    offset: 0,
+                });
+                (i, 0)
+            }
+            Err(_) => return Ok(chunk),
+        },
+    };
+    let mut used = 0usize;
+
+    'files: loop {
+        let name = files[idx].clone();
+        let mut file = match File::open(dir.join(&name)) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if idx + 1 < files.len() {
+                    chunk.skipped.missing_files += 1;
+                    idx += 1;
+                    offset = 0;
+                    chunk.end = Some(Position {
+                        file: files[idx].clone(),
+                        offset: 0,
+                    });
+                    continue 'files;
+                }
+                return Ok(chunk);
+            }
+            Err(e) => return Err(e),
+        };
+        let len = file.metadata()?.len();
+        if offset > len {
+            // Spool files only grow. If one shrank, re-read it from the start: duplicates, not loss.
+            tracing::warn!(file = %name, offset, len, "spool file is shorter than the saved offset; re-reading it");
+            offset = 0;
+        }
+        file.seek(SeekFrom::Start(offset))?;
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        loop {
+            if chunk.records.len() >= limits.max_records {
+                return Ok(chunk);
+            }
+            match next_line(&mut reader, limits.max_record_bytes)? {
+                Line::Complete { bytes, consumed } => {
+                    match prepare(bytes, limits.max_record_bytes) {
+                        Prepared::Blank => {}
+                        Prepared::Invalid => {
+                            tracing::warn!(file = %name, offset, "skipping spool line that is not a chimera.event/1 record");
+                            chunk.skipped.invalid += 1;
+                        }
+                        Prepared::Oversized => {
+                            tracing::warn!(file = %name, offset, "skipping spool record over the 64 KiB event limit");
+                            chunk.skipped.oversized += 1;
+                        }
+                        Prepared::Record { bytes, normalised } => {
+                            if used + bytes.len() + 1 > limits.record_budget {
+                                // Does not fit: leave it for the next chunk.
+                                return Ok(chunk);
+                            }
+                            used += bytes.len() + 1;
+                            chunk.records.push(bytes);
+                            chunk.normalised += u64::from(normalised);
+                        }
+                    }
+                    offset += consumed;
+                }
+                Line::Oversized { consumed } => {
+                    tracing::warn!(file = %name, offset, "skipping spool record over the 64 KiB event limit");
+                    chunk.skipped.oversized += 1;
+                    offset += consumed;
+                }
+                Line::Partial { len } => {
+                    if idx + 1 < files.len() {
+                        if len > 0 {
+                            tracing::warn!(file = %name, offset, "skipping unterminated last line of a finished spool file");
+                            chunk.skipped.truncated += 1;
+                        }
+                        idx += 1;
+                        offset = 0;
+                        chunk.end = Some(Position {
+                            file: files[idx].clone(),
+                            offset: 0,
+                        });
+                        continue 'files;
+                    }
+                    return Ok(chunk);
+                }
+            }
+            chunk.end = Some(Position {
+                file: name.clone(),
+                offset,
+            });
+        }
+    }
+}
+
+/// Limits matching the SIEM's caps for a batch payload of at most `max_batch_bytes`.
+pub fn limits(max_records: usize, max_batch_bytes: usize) -> Limits {
+    Limits {
+        max_records: max_records.min(crate::batch::MAX_BATCH_RECORDS),
+        max_record_bytes: MAX_EVENT_BYTES,
+        record_budget: crate::batch::record_budget(max_batch_bytes),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn rec(n: usize) -> String {
+        format!(r#"{{"schema":"chimera.event/1","kind":"session.start","n":{n}}}"#)
+    }
+
+    fn write(dir: &Path, name: &str, content: &str) {
+        std::fs::write(dir.join(name), content).unwrap();
+    }
+
+    fn lim() -> Limits {
+        limits(32, crate::batch::MAX_BATCH_BYTES)
+    }
+
+    fn strs(c: &Chunk) -> Vec<String> {
+        c.records
+            .iter()
+            .map(|r| String::from_utf8(r.clone()).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn reads_complete_lines_and_leaves_partial_line() {
+        let d = tempfile::tempdir().unwrap();
+        write(
+            d.path(),
+            "events-2026-11-28.jsonl",
+            &format!("{}\n{}\n{{\"sch", rec(1), rec(2)),
+        );
+        let c = read_chunk(d.path(), None, lim()).unwrap();
+        assert_eq!(strs(&c), [rec(1), rec(2)]);
+        let end = c.end.unwrap();
+        assert_eq!(end.offset as usize, rec(1).len() + rec(2).len() + 2);
+        // Nothing more until the line is finished.
+        let c2 = read_chunk(d.path(), Some(&end), lim()).unwrap();
+        assert!(c2.records.is_empty());
+        assert_eq!(c2.end.as_ref(), Some(&end));
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(d.path().join("events-2026-11-28.jsonl"))
+            .unwrap();
+        f.write_all(b"ema\":\"chimera.event/1\"}\n").unwrap();
+        let c3 = read_chunk(d.path(), Some(&end), lim()).unwrap();
+        assert_eq!(strs(&c3), [r#"{"schema":"chimera.event/1"}"#]);
+    }
+
+    #[test]
+    fn records_pass_through_byte_for_byte_including_unknown_fields() {
+        let d = tempfile::tempdir().unwrap();
+        let line = r#"{"schema":"chimera.event/1","tenant":"t-1","sig":{"alg":"ed25519","key_id":"k","value":"AA=="},"kind":"future.kind","z":1,"a":2}"#;
+        write(d.path(), "events-2026-11-28.jsonl", &format!("{line}\n"));
+        let c = read_chunk(d.path(), None, lim()).unwrap();
+        assert_eq!(strs(&c), [line]);
+    }
+
+    #[test]
+    fn chunks_at_32_records() {
+        let d = tempfile::tempdir().unwrap();
+        let body: String = (0..70).map(|i| rec(i) + "\n").collect();
+        write(d.path(), "events-2026-11-28.jsonl", &body);
+        let mut pos = None;
+        let mut sizes = Vec::new();
+        loop {
+            let c = read_chunk(d.path(), pos.as_ref(), lim()).unwrap();
+            if c.records.is_empty() {
+                break;
+            }
+            sizes.push(c.records.len());
+            pos = c.end;
+        }
+        assert_eq!(sizes, [32, 32, 6]);
+        // A configured lower cap is honoured; a higher one is clamped to the SIEM's 32.
+        assert_eq!(
+            read_chunk(d.path(), None, limits(5, 1 << 20))
+                .unwrap()
+                .records
+                .len(),
+            5
+        );
+        assert_eq!(
+            read_chunk(d.path(), None, limits(100, 1 << 20))
+                .unwrap()
+                .records
+                .len(),
+            32
+        );
+    }
+
+    fn padded(n: usize, len: usize) -> String {
+        let base = rec(n);
+        let pad = len - base.len() - r#","p":"""#.len();
+        let s = format!(r#"{},"p":"{}"}}"#, &base[..base.len() - 1], "x".repeat(pad));
+        assert_eq!(s.len(), len);
+        s
+    }
+
+    #[test]
+    fn chunks_at_the_byte_budget_and_accepts_exactly_64_kib_records() {
+        let d = tempfile::tempdir().unwrap();
+        let big = MAX_EVENT_BYTES; // exactly at the limit: shippable
+        let body: String = (0..5).map(|i| padded(i, big) + "\n").collect();
+        write(d.path(), "events-2026-11-28.jsonl", &body);
+        let l = lim();
+        let c = read_chunk(d.path(), None, l).unwrap();
+        // 256 KiB minus the header budget holds three 64 KiB records plus newlines, not four.
+        assert_eq!(c.records.len(), 3);
+        assert!(c.records.iter().map(|r| r.len() + 1).sum::<usize>() <= l.record_budget);
+        let payload = crate::batch::encode(
+            &crate::batch::BatchHeader {
+                device_id: i32::MAX,
+                batch_seq: u64::MAX,
+                timestamp_ms: i64::MAX,
+            },
+            &c.records,
+        )
+        .unwrap();
+        assert!(payload.len() <= crate::batch::MAX_BATCH_BYTES);
+        let c2 = read_chunk(d.path(), c.end.as_ref(), l).unwrap();
+        assert_eq!(c2.records.len(), 2);
+    }
+
+    #[test]
+    fn skips_and_counts_records_over_64_kib_without_blocking() {
+        let d = tempfile::tempdir().unwrap();
+        let over = padded(1, MAX_EVENT_BYTES + 1);
+        write(
+            d.path(),
+            "events-2026-11-28.jsonl",
+            &format!("{}\n{over}\n{}\n", rec(0), rec(2)),
+        );
+        let c = read_chunk(d.path(), None, lim()).unwrap();
+        assert_eq!(strs(&c), [rec(0), rec(2)]);
+        assert_eq!(c.skipped.oversized, 1);
+    }
+
+    #[test]
+    fn skips_invalid_and_blank_lines() {
+        let d = tempfile::tempdir().unwrap();
+        write(
+            d.path(),
+            "events-2026-11-28.jsonl",
+            &format!(
+                "not json\n\n{{\"schema\":\"chimera.event/2\"}}\n[1]\n{}\n",
+                rec(1)
+            ),
+        );
+        let c = read_chunk(d.path(), None, lim()).unwrap();
+        assert_eq!(strs(&c), [rec(1)]);
+        assert_eq!(c.skipped.invalid, 3);
+    }
+
+    #[test]
+    fn normalises_legacy_omit_to_none() {
+        let d = tempfile::tempdir().unwrap();
+        let legacy = r#"{"schema":"chimera.event/1","kind":"auth.attempt","data":{"password":{"mode":"omit","length":6}}}"#;
+        write(
+            d.path(),
+            "events-2026-11-28.jsonl",
+            &format!("{legacy}\n{}\n", rec(1)),
+        );
+        let c = read_chunk(d.path(), None, lim()).unwrap();
+        assert_eq!(c.normalised, 1);
+        let v: serde_json::Value = serde_json::from_slice(&c.records[0]).unwrap();
+        assert_eq!(v["data"]["password"]["mode"], "none");
+        assert_eq!(v["data"]["password"]["length"], 6);
+        assert!(
+            !String::from_utf8(c.records[0].clone())
+                .unwrap()
+                .contains("omit")
+        );
+        assert_eq!(strs(&c)[1], rec(1));
+    }
+
+    #[test]
+    fn crosses_files_and_skips_truncated_tail_of_finished_file() {
+        let d = tempfile::tempdir().unwrap();
+        write(
+            d.path(),
+            "events-2026-11-27.jsonl",
+            &format!("{}\n{{\"half", rec(1)),
+        );
+        write(
+            d.path(),
+            "events-2026-11-28.jsonl",
+            &format!("{}\n", rec(2)),
+        );
+        write(d.path(), "notes.jsonl", &format!("{}\n", rec(9)));
+        write(d.path(), "events-2026-1-1.jsonl", &format!("{}\n", rec(9)));
+        let c = read_chunk(d.path(), None, lim()).unwrap();
+        assert_eq!(strs(&c), [rec(1), rec(2)]);
+        assert_eq!(c.skipped.truncated, 1);
+        assert_eq!(c.end.unwrap().file, "events-2026-11-28.jsonl");
+    }
+
+    #[test]
+    fn missing_position_file_moves_to_the_next_file() {
+        let d = tempfile::tempdir().unwrap();
+        write(
+            d.path(),
+            "events-2026-11-28.jsonl",
+            &format!("{}\n", rec(2)),
+        );
+        let gone = Position {
+            file: "events-2026-11-20.jsonl".into(),
+            offset: 99,
+        };
+        let c = read_chunk(d.path(), Some(&gone), lim()).unwrap();
+        assert_eq!(strs(&c), [rec(2)]);
+        assert_eq!(c.skipped.missing_files, 1);
+        // A position newer than every file reads nothing and keeps the position.
+        let ahead = Position {
+            file: "events-2026-12-01.jsonl".into(),
+            offset: 0,
+        };
+        let c = read_chunk(d.path(), Some(&ahead), lim()).unwrap();
+        assert!(c.records.is_empty());
+        assert_eq!(c.end, Some(ahead));
+    }
+
+    #[test]
+    fn missing_directory_is_empty() {
+        let d = tempfile::tempdir().unwrap();
+        let c = read_chunk(&d.path().join("nope"), None, lim()).unwrap();
+        assert!(c.records.is_empty() && c.end.is_none());
+    }
+}
