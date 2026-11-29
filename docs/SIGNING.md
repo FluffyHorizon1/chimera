@@ -46,8 +46,9 @@ against a key enrolled for that event's `sensor.sensor_id` and `tenant`.
    `"status":"pending"` follows.
 
 2. Hand the record to the SIEM operator over an authenticated channel. The SIEM:
-   - checks that `key_id` equals the value recomputed from `public_key` (see above) and that the key is not a
-     small-order point;
+   - checks that `key_id` equals the value recomputed from `public_key` (see above), that the key is a valid point,
+     not a small-order point, and canonically encoded (re-encoding gives the same 32 bytes), as
+     `chimera_event::signing::decode_public_key` does (#75);
    - maps its `device_id` to `sensor_id` (see [EVENT_SCHEMA.md](EVENT_SCHEMA.md#sensor-identity-and-enrolment));
    - stores `key_id` → (`public_key`, `sensor_id`, `tenant`) in its key registry, state `active`.
 

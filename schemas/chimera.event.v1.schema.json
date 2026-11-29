@@ -516,7 +516,7 @@
           "type": "string"
         },
         "display_name": {
-          "description": "Operator-set, human-readable name of the sensor (#13, `[sensor] name`). Display only: never use it as a key.\n`chimera-sensor` sends it in every event (1-64 characters of ASCII letters, digits, space and `._-:/#()`);\nit is optional in the schema because earlier builds omit it. PROVISIONAL: added by #13 after the #8 review;\nthe SIEM side confirms identity binding in #75.",
+          "description": "Operator-set, human-readable name of the sensor (#13, `[sensor] name`). Display only: never use it as a key;\nthe SIEM treats it as an untrusted label (#75). `chimera-sensor` sends it in every event (1-64 characters of\nASCII letters, digits, space and `._-:/#()`); it is optional in the schema because earlier builds omit it.",
           "maxLength": 128,
           "minLength": 1,
           "type": "string"
@@ -529,10 +529,10 @@
           "type": "string"
         },
         "sensor_id": {
-          "description": "Stable identifier of the sensor (#13). `chimera-sensor` generates a random (version 4) UUID on first run,\npersists it and sends it in canonical lowercase hyphenated form; the SIEM maps its `device_id` to it at\nenrolment (never derived from hostname or IP address). Treat it as an opaque key: the schema keeps the broader\npattern so that identifiers from earlier builds still validate.",
-          "maxLength": 128,
-          "minLength": 1,
-          "pattern": "^[A-Za-z0-9._:-]+$",
+          "description": "Stable identifier of the sensor (#13): a random version 4 UUID in canonical lowercase hyphenated form, which\n`chimera-sensor` generates on first run and persists. The SIEM keys the sensor on it (with `tenant`), maps\nits `device_id` to it at enrolment (never derived from hostname or IP address) and rejects anything that is\nnot a lowercase hyphenated v4 UUID (agreed in #75).",
+          "maxLength": 36,
+          "minLength": 36,
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
           "type": "string"
         },
         "software": {

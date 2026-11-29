@@ -163,6 +163,9 @@ pub fn check_not_writable_by_others(
     Ok(())
 }
 
+/// Smallest derived SIEM `device_id` (`2^30`). The SIEM reserves `2^30..=2^31 - 1` for derived IDs (#75).
+pub const SIEM_DEVICE_ID_MIN: i32 = 0x4000_0000;
+
 /// Domain-separation prefix of the `device_id` derivation.
 const DEVICE_ID_DOMAIN: &[u8] = b"chimera.device_id/1\0";
 
@@ -194,7 +197,7 @@ mod tests {
         let d = siem_device_id(&id);
         // Published vector (docs/SHIPPING.md), computed independently of this code.
         assert_eq!(d, 1_988_090_721);
-        assert!((0x4000_0000..=i32::MAX).contains(&d));
+        assert!((SIEM_DEVICE_ID_MIN..=i32::MAX).contains(&d));
         let mut seen = std::collections::HashSet::new();
         for _ in 0..2000 {
             let mut bytes = [0u8; 16];

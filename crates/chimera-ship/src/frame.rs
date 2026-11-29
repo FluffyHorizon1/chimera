@@ -300,12 +300,12 @@ mod tests {
     fn heartbeat_is_big_endian_packed() {
         let hb = Heartbeat {
             timestamp_ms: 0x0102_0304_0506_0708,
-            device_id: 7001,
+            device_id: 1_988_090_721,
             seq: 5,
         };
         let b = hb.to_bytes();
         assert_eq!(&b[0..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
-        assert_eq!(&b[8..12], &7001i32.to_be_bytes());
+        assert_eq!(&b[8..12], &1_988_090_721i32.to_be_bytes());
         assert_eq!(&b[12..16], &[0, 0, 0, 5]);
         assert_eq!(Heartbeat::from_bytes(&b), Some(hb));
         assert_eq!(Heartbeat::from_bytes(&b[..15]), None);

@@ -57,7 +57,7 @@ pub const KINDS: &[&str] = &[
 ///
 /// The SIEM accepts it only on HMAC-verified protocol v2 sessions over its mutual-TLS agent port; servers without a
 /// handler log and skip it. Framing, batching and acknowledgement are defined by the ingest contract (#10) and
-/// implemented by the shipper (#7, #14), not by this crate. PROVISIONAL until the SIEM handler ships.
+/// implemented by the shipper (#7, #14), not by this crate; the batch format is agreed with the SIEM side (#10, #75).
 pub const MSG_DECEPTION: u8 = 0x0D;
 
 /// Upper bound, in bytes, for one serialised event (one JSON Lines line, without the newline), agreed with the SIEM
@@ -295,16 +295,18 @@ pub enum Environment {
 /// Part of `chimera.event/1` as agreed with the SIEM side in #8.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SensorInfo {
-    /// Stable identifier of the sensor (#13). `chimera-sensor` generates a random (version 4) UUID on first run,
-    /// persists it and sends it in canonical lowercase hyphenated form; the SIEM maps its `device_id` to it at
-    /// enrolment (never derived from hostname or IP address). Treat it as an opaque key: the schema keeps the broader
-    /// pattern so that identifiers from earlier builds still validate.
-    #[schemars(length(min = 1, max = 128), regex(pattern = r"^[A-Za-z0-9._:-]+$"))]
+    /// Stable identifier of the sensor (#13): a random version 4 UUID in canonical lowercase hyphenated form, which
+    /// `chimera-sensor` generates on first run and persists. The SIEM keys the sensor on it (with `tenant`), maps
+    /// its `device_id` to it at enrolment (never derived from hostname or IP address) and rejects anything that is
+    /// not a lowercase hyphenated v4 UUID (agreed in #75).
+    #[schemars(
+        length(min = 36, max = 36),
+        regex(pattern = r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+    )]
     pub sensor_id: String,
-    /// Operator-set, human-readable name of the sensor (#13, `[sensor] name`). Display only: never use it as a key.
-    /// `chimera-sensor` sends it in every event (1-64 characters of ASCII letters, digits, space and `._-:/#()`);
-    /// it is optional in the schema because earlier builds omit it. PROVISIONAL: added by #13 after the #8 review;
-    /// the SIEM side confirms identity binding in #75.
+    /// Operator-set, human-readable name of the sensor (#13, `[sensor] name`). Display only: never use it as a key;
+    /// the SIEM treats it as an untrusted label (#75). `chimera-sensor` sends it in every event (1-64 characters of
+    /// ASCII letters, digits, space and `._-:/#()`); it is optional in the schema because earlier builds omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 128))]
     pub display_name: Option<String>,

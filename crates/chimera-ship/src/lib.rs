@@ -9,7 +9,7 @@
 //!
 //! - [`frame`]: v2 frame header, HMAC and heartbeat encoding, matched to the SIEM's C++ code.
 //! - [`identity`]: the sensor's `sensor_id` and the SIEM `device_id` derived from it.
-//! - [`batch`]: the `MSG_DECEPTION` payload (`CHIMERA-DECEPTION/1`). PROVISIONAL.
+//! - [`batch`]: the `MSG_DECEPTION` payload (`CHIMERA-DECEPTION/1`), agreed with the SIEM side (#10, #75).
 //! - [`spool`]: reads complete records from the sensor's spool files, within the SIEM's limits.
 //! - [`state`]: the durable cursor.
 //! - [`transport`]: the [`transport::Connector`] / [`transport::Session`] seam and the SIEM implementation.

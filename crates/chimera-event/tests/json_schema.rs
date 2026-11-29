@@ -410,6 +410,33 @@ fn schema_rejects_what_the_encoding_forbids() {
             "bad sensor_id",
             Box::new(|v| v["sensor"]["sensor_id"] = "has space".into()),
         ),
+        // #75: only a lowercase hyphenated version 4 UUID.
+        (
+            "pre-#13 sensor_id",
+            Box::new(|v| v["sensor"]["sensor_id"] = "lab-sensor-01".into()),
+        ),
+        (
+            "uppercase sensor_id",
+            Box::new(|v| v["sensor"]["sensor_id"] = "3F6C2A1E-8B4D-4E7A-9C15-2D8E6F0A7B93".into()),
+        ),
+        (
+            "version 1 sensor_id",
+            Box::new(|v| v["sensor"]["sensor_id"] = "3f6c2a1e-8b4d-1e7a-9c15-2d8e6f0a7b93".into()),
+        ),
+        (
+            "wrong-variant sensor_id",
+            Box::new(|v| v["sensor"]["sensor_id"] = "3f6c2a1e-8b4d-4e7a-cc15-2d8e6f0a7b93".into()),
+        ),
+        (
+            "unhyphenated sensor_id",
+            Box::new(|v| v["sensor"]["sensor_id"] = "3f6c2a1e8b4d4e7a9c152d8e6f0a7b93".into()),
+        ),
+        (
+            "braced sensor_id",
+            Box::new(|v| {
+                v["sensor"]["sensor_id"] = "{3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93}".into()
+            }),
+        ),
         (
             "missing tenant",
             Box::new(|v| {

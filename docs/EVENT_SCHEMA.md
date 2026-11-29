@@ -5,8 +5,8 @@
 > [FluffyHorizon1/SecureSeaHorseSIEM#28](https://github.com/FluffyHorizon1/SecureSeaHorseSIEM/issues/28)): the field
 > set including `http.request`, the limits, the required `tenant`, the `sig` format and test vectors, the keyed
 > `raw_input` fields and the `session.rejected` additions from #16. The compatibility rules below now apply strictly.
-> Anything added after that review is labelled where it is described; today that is the sensor identity model (#13),
-> which stays PROVISIONAL until the SIEM side confirms identity binding in #75.
+> The sensor identity model added after that review (#13) was confirmed by the SIEM side in #75, which also narrowed
+> `sensor.sensor_id` to a lowercase version 4 UUID.
 
 The source of truth is `crates/chimera-event/src/lib.rs`. This document must stay in step with it. The version string
 is the public constant `chimera_event::SCHEMA_VERSION` (`"chimera.event/1"`).
@@ -119,8 +119,8 @@ shows up as a test failure.
 | `event_id` | UUID string | UUIDv7, unique and time-ordered; consumers deduplicate on it |
 | `ts` | RFC 3339 string, UTC (`Z`), milliseconds | When the sensor observed the event |
 | `tenant` | string, 1–63 characters, `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` | **Required.** SIEM tenant the event belongs to; see [Tenant](#tenant) |
-| `sensor.sensor_id` | string, 1–128 of `[A-Za-z0-9._:-]` | Stable sensor identifier (#13): a random version 4 UUID that the sensor generates on first run and persists, sent in lowercase hyphenated form. The SIEM maps its `device_id` to it at enrolment, never to hostname or IP address; see [Sensor identity and enrolment](#sensor-identity-and-enrolment). Treat it as opaque. |
-| `sensor.display_name` | string, 1–128, optional in the schema | PROVISIONAL (added by #13 after the #8 review, see #75). Operator-set display name (`[sensor] name`, #13). Display only, never a key. `chimera-sensor` sends it in every event (1–64 characters of ASCII letters, digits, space and `._-:/#()`); builds before #13 omit it. |
+| `sensor.sensor_id` | lowercase hyphenated version 4 UUID, `^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$` | Stable sensor identifier (#13): a random version 4 UUID that the sensor generates on first run and persists. The SIEM keys the sensor on it (with `tenant`) and maps its `device_id` to it at enrolment, never to hostname or IP address; it rejects any other form at parse time (#75). See [Sensor identity and enrolment](#sensor-identity-and-enrolment). |
+| `sensor.display_name` | string, 1–128, optional in the schema | Operator-set display name (`[sensor] name`, #13). Display only, never a key: the SIEM treats it as an untrusted label (#75). `chimera-sensor` sends it in every event (1–64 characters of ASCII letters, digits, space and `._-:/#()`); builds before #13 omit it. |
 | `sensor.deployment_id` | string, 1–128 of `[A-Za-z0-9._:-]` | Client or deployment identifier |
 | `sensor.environment` | `"lab"` \| `"production"` | Only `production` events are eligible as training data; `lab` events must not raise production alerts |
 | `sensor.decoy` | string | Decoy type: `"telnet"` or `"http"`; new values are additive |
@@ -150,8 +150,7 @@ every event.
 
 ## Sensor identity and enrolment
 
-PROVISIONAL: added after the #8 review, pending the SIEM side's confirmation of identity binding in #75 (the
-`sensor.sensor_id` field itself is part of the agreed schema). Owner decision (#13): each sensor has a random UUID `sensor_id`,
+Added after the #8 review and confirmed by the SIEM side in #75. Owner decision (#13): each sensor has a random UUID `sensor_id`,
 generated on first run and persisted, plus an operator-set display name.
 
 - **Generation.** On first start `chimera-sensor` generates a random version 4 UUID (version 4 rather than 7 so the
@@ -169,8 +168,16 @@ generated on first run and persisted, plus an operator-set display name.
   creates the device record and maps its integer `device_id` to the `sensor_id`. The `device_id` is derived from the
   `sensor_id` (#74): `chimera-sensor sensor-id`, `chimera-sensor signing-key show` and `chimera-ship check-config`
   print it, and `chimera-ship` reads the sensor's `sensor-id` and sends it; it is no longer set by hand (see
-  [SHIPPING.md](SHIPPING.md#device-identity)). The SIEM should reject `0x0D` records whose `sensor.sensor_id` is not the one enrolled
-  for the sending device, and should key per-sensor state on `sensor_id`, never on `display_name`.
+  [SHIPPING.md](SHIPPING.md#device-identity)).
+- **SIEM binding (confirmed in #75).** The SIEM keys dedup, correlation, enrolment and key lookup on `sensor_id`
+  with `tenant`, never on `display_name`. Enrolment binds `device_id` → `sensor_id` → `tenant` → signing `key_id`.
+  Every record of a `0x0D` batch is checked on its own: it is rejected, and counted as a mismatch alert, if its
+  `sensor.sensor_id` is not the one enrolled for the sending `device_id`, or if the `device_id` recomputed from it
+  differs; the other records are still processed. This lands with the SIEM's device and tenant binding work; until
+  then `0x0D` data is lab/untrusted only (#8).
+- **Format.** `sensor_id` must be a lowercase hyphenated version 4 UUID (the schema pattern above); identifiers
+  from builds before #13 no longer validate. The shipper already skips them, since they never match the sensor's
+  persisted identity.
 - **Display name.** `[sensor] name` is required in the configuration and is written into every event as
   `sensor.display_name`. It can be changed at any time without affecting identity.
 
@@ -232,7 +239,13 @@ written unsigned. `environment = "production"` is therefore accepted again.
 exact canonical form (`canonical`, a JSON string whose UTF-8 encoding is the signing input) and that form's
 SHA-256, the signature, the signed event and the signed event as one JSON Lines record. One vector is a `production`
 `http.request` with quotes, a backslash, control characters, non-ASCII text and an unknown field whose member names
-sort differently in UTF-16 and UTF-8 order. The `invalid` list holds records that must fail verification. The key is
+sort differently in UTF-16 and UTF-8 order. The `invalid` list holds records that must fail verification under the
+test key. Besides tampering and canonicalisation cases it has crypto-edge cases (#75): `S` not reduced (`S + L`), a
+small-order `R` whose signature passes the plain cofactorless equation (so only a small-order check rejects it), and
+a non-canonical encoding of `R`. `invalid_public_keys` lists keys that must be refused at enrolment: a small-order
+key (the identity) with a record whose signature satisfies the plain equation under it for any message, a
+non-canonical encoding (`y` ≥ p) of a valid point of large order, and a non-canonical small-order encoding.
+`chimera_event::signing::decode_public_key` refuses all three. The key is
 **test-only and public**: its seed is SHA-256 of a fixed ASCII label given in the file, so it can be reproduced from
 the file alone. It must never be enrolled or accepted outside tests. The vectors are checked in CI by
 `crates/chimera-event/tests/signature_vectors.rs` and were also checked against an independent RFC 8785 and Ed25519
@@ -424,8 +437,6 @@ capture), then the SIEM transport (SecureSeaHorseSIEM#28), then wire compatibili
   sensor (#71). Proposal for a later schema revision, to agree with the SIEM side first: a sensor health event, or a
   `session.rejected`-style counter such as `events_dropped_oversized` on `session.end`, so the SIEM sees the loss.
   **End-to-end validation of the sensor's own output against the JSON Schema**: #31.
-- **Sensor identity sign-off.** The identity model of #13 (`sensor_id` as a random UUID, `display_name`, the
-  enrolment mapping) stays PROVISIONAL until the SIEM side confirms identity binding in #75.
 
 ## Example
 
