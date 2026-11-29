@@ -10,6 +10,7 @@ use chimera_sensor::config::Config;
 use chimera_sensor::http::HttpDecoy;
 use chimera_sensor::identity;
 use chimera_sensor::key::{GENERATED_KEY_BYTES, generate_key_file};
+use chimera_sensor::signing;
 use chimera_sensor::sink::EventSink;
 use chimera_sensor::spool::{SpoolStats, run_writer};
 use chimera_sensor::telnet::TelnetDecoy;
@@ -53,6 +54,24 @@ enum Command {
         #[arg(short, long, default_value = "chimera.toml")]
         config: PathBuf,
     },
+    /// Manage this sensor's event-signing key (#57) and print its enrolment record for the SIEM.
+    SigningKey {
+        #[command(subcommand)]
+        action: SigningKeyAction,
+    },
+    /// Verify the signatures of spool files (JSON Lines) with this sensor's active and pending keys, or with a given
+    /// public key. Prints one summary line per file; exits with an error if any record fails.
+    Verify {
+        #[arg(short, long, default_value = "chimera.toml")]
+        config: PathBuf,
+        /// Verify with this public key (unpadded base64url, as printed by `signing-key show`) instead of this
+        /// sensor's own keys.
+        #[arg(long)]
+        public_key: Option<String>,
+        /// Spool files to check.
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
     /// Write a new random per-deployment credential-capture key (32 bytes, hex) to a new file, owner-only (0600) on
     /// Unix. Never overwrites an existing file and never prints the key.
     GenKey {
@@ -60,6 +79,129 @@ enum Command {
         #[arg(short, long)]
         out: PathBuf,
     },
+}
+
+#[derive(Subcommand)]
+enum SigningKeyAction {
+    /// Print the enrolment record (JSON: sensor_id, tenant, alg, key_id, public_key, status) of the active key, and of
+    /// the pending key if a rotation is in progress. Generates the identity and the key on first run; never replaces
+    /// an existing one. Never prints private key material.
+    Show {
+        #[arg(short, long, default_value = "chimera.toml")]
+        config: PathBuf,
+    },
+    /// Rotation step 1: create a pending key (signing-key.next) and print its enrolment record. The sensor keeps
+    /// signing with the active key. Enrol the pending key in the SIEM, then run `activate`.
+    Rotate {
+        #[arg(short, long, default_value = "chimera.toml")]
+        config: PathBuf,
+    },
+    /// Rotation step 2: make the pending key active (from the sensor's next start) and print the key_id to retire.
+    Activate {
+        #[arg(short, long, default_value = "chimera.toml")]
+        config: PathBuf,
+    },
+}
+
+fn print_json(value: &serde_json::Value) -> Result<()> {
+    println!("{}", serde_json::to_string(value)?);
+    Ok(())
+}
+
+fn signing_key(action: SigningKeyAction) -> Result<()> {
+    match action {
+        SigningKeyAction::Show { config } => {
+            let config = Config::load(&config)?;
+            let dir = &config.sensor.state_dir;
+            let identity = identity::load_or_create(dir)?;
+            let key = signing::load_or_create(dir, identity.sensor_id)?;
+            if key.created {
+                eprintln!(
+                    "generated a new signing key in {} (owner-only; never shown). Enrol it in the SIEM and back up                      the state directory",
+                    signing::key_path(dir).display()
+                );
+            }
+            print_json(&key.signer.enrolment(&config.sensor.tenant, "active"))?;
+            if let Some(pending) = signing::load_pending(dir, identity.sensor_id)? {
+                print_json(&pending.enrolment(&config.sensor.tenant, "pending"))?;
+            }
+            Ok(())
+        }
+        SigningKeyAction::Rotate { config } => {
+            let config = Config::load(&config)?;
+            let dir = &config.sensor.state_dir;
+            let sensor_id = identity::load(dir)?.context(
+                "this sensor has no identity yet; run `chimera-sensor signing-key show` first",
+            )?;
+            let pending = signing::rotate(dir, sensor_id)?;
+            eprintln!(
+                "{} pending signing key {} ({}). Enrol it in the SIEM alongside the active key, then run                  `chimera-sensor signing-key activate` and restart the sensor",
+                if pending.created {
+                    "created"
+                } else {
+                    "already have a"
+                },
+                pending.signer.key_id(),
+                signing::pending_key_path(dir).display()
+            );
+            print_json(&pending.signer.enrolment(&config.sensor.tenant, "pending"))
+        }
+        SigningKeyAction::Activate { config } => {
+            let config = Config::load(&config)?;
+            let dir = &config.sensor.state_dir;
+            let sensor_id = identity::load(dir)?.context("this sensor has no identity yet")?;
+            let done = signing::activate(dir, sensor_id)?;
+            eprintln!(
+                "activated signing key {}; restart the sensor to use it. Retire key {} in the SIEM once every event                  signed with it has shipped (keep it for verification until then)",
+                done.active.key_id(),
+                done.retired_key_id
+            );
+            let mut record = done.active.enrolment(&config.sensor.tenant, "active");
+            record["retires_key_id"] = done.retired_key_id.into();
+            print_json(&record)
+        }
+    }
+}
+
+fn verify(config: PathBuf, public_key: Option<String>, files: Vec<PathBuf>) -> Result<()> {
+    use chimera_event::signing::{decode_public_key, verify_record_with_key};
+    let keys = match public_key {
+        Some(text) => vec![decode_public_key(&text).context("--public-key")?],
+        None => {
+            let config = Config::load(&config)?;
+            let dir = &config.sensor.state_dir;
+            let sensor_id = identity::load(dir)?.context("this sensor has no identity yet")?;
+            let mut keys = Vec::new();
+            if let Some(k) = signing::load(dir, sensor_id)? {
+                keys.push(k.verifying_key());
+            }
+            if let Some(k) = signing::load_pending(dir, sensor_id)? {
+                keys.push(k.verifying_key());
+            }
+            anyhow::ensure!(!keys.is_empty(), "this sensor has no signing key yet");
+            keys
+        }
+    };
+    let mut failed_total = 0u64;
+    for file in files {
+        let text = std::fs::read_to_string(&file)
+            .with_context(|| format!("reading {}", file.display()))?;
+        let (mut ok, mut failed) = (0u64, 0u64);
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            if keys.iter().any(|k| verify_record_with_key(line, k).is_ok()) {
+                ok += 1;
+            } else {
+                failed += 1;
+            }
+        }
+        println!("{}: {ok} verified, {failed} failed", file.display());
+        failed_total += failed;
+    }
+    anyhow::ensure!(
+        failed_total == 0,
+        "{failed_total} record(s) did not verify with the given key(s) (unsigned, tampered, or signed by a retired key)"
+    );
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -81,10 +223,30 @@ fn main() -> Result<()> {
                 ),
                 PasswordPolicy::LengthOnly => println!("credential capture: none (length only)"),
             }
-            // Read-only: check-config never creates the identity.
-            let path = identity::sensor_id_path(&config.sensor.state_dir);
-            match identity::load(&config.sensor.state_dir)? {
-                Some(id) => println!("sensor_id: {id} ({})", path.display()),
+            // Read-only: check-config never creates the identity or the signing key.
+            let dir = &config.sensor.state_dir;
+            let path = identity::sensor_id_path(dir);
+            match identity::load(dir)? {
+                Some(id) => {
+                    println!("sensor_id: {id} ({})", path.display());
+                    match signing::load(dir, id)? {
+                        Some(key) => println!(
+                            "signing key: {} ({})",
+                            key.key_id(),
+                            signing::key_path(dir).display()
+                        ),
+                        None => println!(
+                            "signing key: not generated yet; `run` or `signing-key show` creates {}",
+                            signing::key_path(dir).display()
+                        ),
+                    }
+                    if let Some(key) = signing::load_pending(dir, id)? {
+                        println!(
+                            "pending signing key: {} (rotation in progress)",
+                            key.key_id()
+                        );
+                    }
+                }
                 None => println!(
                     "sensor_id: not generated yet; `run` or `sensor-id` creates {}",
                     path.display()
@@ -105,6 +267,12 @@ fn main() -> Result<()> {
             println!("{}", identity.sensor_id);
             Ok(())
         }
+        Command::SigningKey { action } => signing_key(action),
+        Command::Verify {
+            config,
+            public_key,
+            files,
+        } => verify(config, public_key, files),
         Command::GenKey { out } => {
             generate_key_file(&out)?;
             eprintln!(
@@ -149,6 +317,25 @@ async fn run(config: Config, policy: PasswordPolicy) -> Result<()> {
     } else {
         tracing::info!(sensor_id = %identity.sensor_id, name = %config.sensor.name, "sensor identity");
     }
+    // The per-event signing key (#57), bound to the identity. Created on first run; a corrupt, unsafe or mismatched
+    // key file stops the sensor. Every event is signed by the spool writer.
+    let key = signing::load_or_create(&config.sensor.state_dir, identity.sensor_id)?;
+    if key.created {
+        tracing::warn!(
+            key_id = key.signer.key_id(),
+            "generated a new event-signing key: enrol it in the SIEM (`chimera-sensor signing-key show` prints the \
+             enrolment record) and back up the state directory"
+        );
+    } else {
+        tracing::info!(key_id = key.signer.key_id(), "event-signing key");
+    }
+    if let Some(pending) = signing::load_pending(&config.sensor.state_dir, identity.sensor_id)? {
+        tracing::info!(
+            pending_key_id = pending.key_id(),
+            "a rotated signing key is pending; run `chimera-sensor signing-key activate` once the SIEM has enrolled it"
+        );
+    }
+    let signer = Arc::new(key.signer);
     if sensor.environment == Environment::Lab {
         tracing::info!("environment = lab: events are excluded from training data");
     }
@@ -172,7 +359,12 @@ async fn run(config: Config, policy: PasswordPolicy) -> Result<()> {
 
     let (sink, rx) = EventSink::channel(config.sensor.queue_capacity);
     let stats = Arc::new(SpoolStats::default());
-    let mut writer = tokio::spawn(run_writer(config.spool.clone(), rx, Arc::clone(&stats)));
+    let mut writer = tokio::spawn(run_writer(
+        config.spool.clone(),
+        rx,
+        Arc::clone(&stats),
+        signer,
+    ));
 
     // One admission controller for all decoys: per-source limits and event budgets are sensor-wide (#16).
     let admission = Arc::new(Admission::new(&config.limits));

@@ -161,9 +161,10 @@ The shipper carries no severity: the SIEM assigns severity when it maps an event
   takes the enrolled `device_id` by hand (`[ship] device_id`) and does not check it against the records it sends;
   deriving or looking it up automatically is a follow-up.
 - **Schema fields `tenant` and `sig`.** The required `tenant` field and the per-event signature `sig` (specified in
-  [EVENT_SCHEMA.md](EVENT_SCHEMA.md#signatures-sig); signing itself is #57) pass through unchanged, because the
-  shipper forwards records as written; a test ships the signed test vectors and checks them byte for byte. The one
-  rewrite the shipper makes, legacy `omit` to `none`, would invalidate a signature, but it applies only to records
-  from builds that predate signing: signing sensors write `none`.
+  [EVENT_SCHEMA.md](EVENT_SCHEMA.md#signatures-sig); signed by the sensor since #57) pass through unchanged, because
+  the shipper forwards records as written; tests ship the signed test vectors and check them byte for byte. The one
+  rewrite the shipper makes, legacy `omit` to `none`, would invalidate a signature, so it applies only to unsigned
+  records from builds that predate signing. A signed record with `omit` (which no signing sensor writes) is skipped
+  and counted as invalid rather than rewritten.
 - **TLS options not mirrored.** The SIEM agent's CRL and OCSP-stapling options are not implemented; certificate
   pinning (`cert_pin_sha256`) and server-name checking are.

@@ -11,6 +11,9 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+base64 = { workspace = true }
+ed25519-dalek = { workspace = true }
+sha2 = { workspace = true }
 chrono = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
@@ -18,9 +21,6 @@ serde_json = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
-base64 = { workspace = true }
 boon = { workspace = true }
-# Test-only: produces and checks the signature test vectors. Signing in the sensor is #57.
-ed25519-dalek = { workspace = true }
-sha2 = { workspace = true }
+fastrand = { workspace = true }
 tempfile = { workspace = true }

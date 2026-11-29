@@ -148,8 +148,8 @@ generated on first run and persisted, plus an operator-set display name.
 
 Each event can carry a signature by its sensor's own Ed25519 key, on top of the transport's mutual TLS and per-packet
 HMAC, so that an event can be attributed to one sensor end to end and checked at rest. **Owner decision:** signatures
-are **required before production ingest**. Producing them (key generation, storage, rotation and the SIEM's public-key
-enrolment) is #57; this section fixes the format so both sides can implement it.
+are **required before production ingest**. `chimera-sensor` signs every event (#57); key generation, storage,
+enrolment, rotation and revocation are in [SIGNING.md](SIGNING.md). This section fixes the format.
 
 ```json
 "sig": {"alg": "ed25519", "key_id": "test-only-k1", "value": "<86 characters of base64url>"}
@@ -158,7 +158,7 @@ enrolment) is #57; this section fixes the format so both sides can implement it.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `sig.alg` | `"ed25519"` | Ed25519 as in RFC 8032 (pure Ed25519: no pre-hash, no context). New values are additive. |
-| `sig.key_id` | string, 1–128 of `[A-Za-z0-9._:-]` | Identifies the sensor's public key, as assigned at enrolment (#57). An opaque label, never key material. The SIEM's key registry binds each `key_id` to exactly one `sensor.sensor_id` (#13) and its tenant. |
+| `sig.key_id` | string, 1–128 of `[A-Za-z0-9._:-]` | Identifies the sensor's public key. Never key material. `chimera-sensor` derives it from the public key: `ed25519:` plus the first 16 bytes of SHA-256 of the raw 32-byte public key in lowercase hex (40 characters, `chimera_event::signing::key_id_for`), so the SIEM can recompute it at enrolment and a rotated key always has a new one. Verifiers treat it as an opaque lookup label: the SIEM's key registry binds each `key_id` to exactly one public key, one `sensor.sensor_id` (#13) and one tenant. |
 | `sig.value` | string, exactly 86 of `[A-Za-z0-9_-]` | The 64-byte signature in base64url **without padding** (RFC 4648 section 5) |
 
 **Signing input.** The signature is over the UTF-8 bytes of the **RFC 8785 JSON Canonicalization Scheme (JCS)** form
@@ -190,12 +190,13 @@ Restrictions, so that every implementation produces the same bytes:
    event may be unsigned; if it carries `sig`, the SIEM should verify it the same way.
 
 **Required or optional.** The JSON Schema makes `sig` **required when `sensor.environment` is `production`** and
-optional for `lab`; the typed Rust field is `Option<Signature>`. The sensor does not sign yet (#57), so today it emits
-no `sig` and, to stay consistent with the schema, refuses to start with `environment = "production"`. Once #57 lands
-the sensor signs every event and production is allowed again.
+optional for `lab`; the typed Rust field is `Option<Signature>`. `chimera-sensor` signs **every** event, `lab` and
+`production` alike, as its spool writer serialises it; an event that cannot be signed is dropped and counted, never
+written unsigned. `environment = "production"` is therefore accepted again.
 
 **Shipper.** The shipper forwards records byte for byte, so signatures survive. Its one rewrite (legacy password mode
-`omit` to `none`) would invalidate a signature, but signing sensors never write `omit`.
+`omit` to `none`) would invalidate a signature, so it applies only to unsigned legacy records; a signed record with
+`omit` (never written by a signing sensor) is skipped and counted as invalid.
 
 **Test vectors.** `schemas/test-vectors/chimera.event.v1.sig.json` contains, for each vector: the unsigned event, its
 exact canonical form (`canonical`, a JSON string whose UTF-8 encoding is the signing input) and that form's
@@ -205,8 +206,9 @@ sort differently in UTF-16 and UTF-8 order. The `invalid` list holds records tha
 **test-only and public**: its seed is SHA-256 of a fixed ASCII label given in the file, so it can be reproduced from
 the file alone. It must never be enrolled or accepted outside tests. The vectors are checked in CI by
 `crates/chimera-event/tests/signature_vectors.rs` and were also checked against an independent RFC 8785 and Ed25519
-implementation (a one-off manual check). Sign and verify code in this repository is test code only; the library provides the canonical form
-(`chimera_event::canonical`).
+implementation (a one-off manual check). The library's signer and verifier (`chimera_event::signing::sign_value`,
+`verify_record`) reproduce and accept them (`crates/chimera-event/tests/signing.rs`). `verify_record` implements the
+verifying steps above, including the enrolment binding, for Rust consumers; the SIEM has its own implementation.
 
 ## Kinds
 
@@ -374,15 +376,13 @@ capture), then the SIEM transport (SecureSeaHorseSIEM#28), then wire compatibili
 | `password_class` | Not adopted | Not in the approved design for #24; it would be computed on the sensor before hashing and needs its own decision |
 | `redaction` object | Not adopted; per-field `truncated` / `redacted` flags and the password mode are kept | Existing producers; the key id now travels with the hash |
 | Spool file `chimera-YYYYMMDD-HH.jsonl` and syslog/CEF transport | Not adopted | Spool layout is the sensor's; transport is `0x0D` over the agent protocol (SecureSeaHorseSIEM#28, #14) |
-| `sig` (signed events, Ed25519 over RFC 8785 canonical JSON) | Adopted: `sig` `{alg, key_id, value}`, required for `production` | Owner decision (#8, #57); signing is implemented in #57 |
+| `sig` (signed events, Ed25519 over RFC 8785 canonical JSON) | Adopted: `sig` `{alg, key_id, value}`, required for `production` | Owner decision (#8, #57); implemented in #57 ([SIGNING.md](SIGNING.md)) |
 | `artifacts`, `attack`, `labels` | Deferred | See the TODOs below |
 | JSON Schema export via `schemars` | Adopted (`schemas/chimera.event.v1.schema.json`) | Machine-checkable contract (#10) |
 | `time` crate instead of `chrono` | Deferred | Tracked in #51 |
 
 ## TODO (out of scope for this version of the document)
 
-- **Signing implementation.** Sensor-side signing, key lifecycle (generation, storage, rotation, revocation) and
-  SIEM public-key enrolment: #57. The format is fixed above.
 - **Artifacts.** Download URLs and uploaded payload metadata only become relevant once a decoy accepts commands or
   uploads (for example the SSH decoy, #22). Decoys must never fetch attacker-supplied URLs. Needs its own issue.
 - **ATT&CK tagging.** Whether the sensor or the SIEM tags techniques is part of the mapping in #12.

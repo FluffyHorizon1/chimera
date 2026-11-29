@@ -635,13 +635,13 @@
       "type": "object"
     },
     "Signature": {
-      "description": "Per-event signature (`sig`) by the sensor's own key, on top of the transport's mutual TLS and HMAC.\n\n`value` is the signature over the *signing input*: the RFC 8785 (JCS) canonical JSON of the whole event object\nwith its top-level `sig` member removed, unknown fields included ([`canonical::signing_input`]). Verifiers compute\nit from the received JSON text, never from a re-serialised typed [`Event`] (which drops unknown fields).\n`alg` and `key_id` are not covered: the verifier looks the public key up by `key_id`, and must reject the event if\nthat key is not enrolled for `sensor.sensor_id`. The full rules are in `docs/EVENT_SCHEMA.md`. Signing and key\nlifecycle are #57. PROVISIONAL.",
+      "description": "Per-event signature (`sig`) by the sensor's own key, on top of the transport's mutual TLS and HMAC.\n\n`value` is the signature over the *signing input*: the RFC 8785 (JCS) canonical JSON of the whole event object\nwith its top-level `sig` member removed, unknown fields included ([`canonical::signing_input`]). Verifiers compute\nit from the received JSON text, never from a re-serialised typed [`Event`] (which drops unknown fields).\n`alg` and `key_id` are not covered: the verifier looks the public key up by `key_id`, and must reject the event if\nthat key is not enrolled for `sensor.sensor_id` and `tenant`. The full rules are in `docs/EVENT_SCHEMA.md`; sign and\nverify with [`signing`]. PROVISIONAL.",
       "properties": {
         "alg": {
           "$ref": "#/$defs/SignatureAlg"
         },
         "key_id": {
-          "description": "Identifier of the sensor's signing key, assigned at enrolment (#57). An opaque label, never key material.\nThe SIEM's key registry binds each `key_id` to exactly one `sensor_id` (#13).",
+          "description": "Identifier of the sensor's signing key, never key material. `chimera-sensor` derives it from the public key\n([`signing::key_id_for`]); verifiers treat it as an opaque label. The SIEM's key registry binds each `key_id` to\nexactly one public key, `sensor_id` (#13) and tenant.",
           "maxLength": 128,
           "minLength": 1,
           "pattern": "^[A-Za-z0-9._:-]+$",
@@ -880,7 +880,7 @@
     },
     "sig": {
       "$ref": "#/$defs/Signature",
-      "description": "Per-event, per-sensor signature ([`Signature`]). Required for `production` events before production ingest\n(the JSON Schema enforces this); optional for `lab` events. The sensor does not sign yet (#57), so it emits\nnone. PROVISIONAL."
+      "description": "Per-event, per-sensor signature ([`Signature`]). Required for `production` events before production ingest\n(the JSON Schema enforces this); optional for `lab` events. `chimera-sensor` signs every event (#57, see\n[`signing`]). PROVISIONAL."
     },
     "src": {
       "$ref": "#/$defs/Endpoint",

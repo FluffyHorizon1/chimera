@@ -40,6 +40,8 @@ pub const SCHEMA: &str = SCHEMA_VERSION;
 pub const JSON_SCHEMA_ID: &str =
     "https://github.com/FluffyHorizon1/chimera/blob/main/schemas/chimera.event.v1.schema.json";
 
+pub mod signing;
+
 /// Every `kind` this crate version understands, in declaration order.
 pub const KINDS: &[&str] = &[
     "session.start",
@@ -381,8 +383,8 @@ pub struct Event {
     #[serde(flatten)]
     pub body: EventBody,
     /// Per-event, per-sensor signature ([`Signature`]). Required for `production` events before production ingest
-    /// (the JSON Schema enforces this); optional for `lab` events. The sensor does not sign yet (#57), so it emits
-    /// none. PROVISIONAL.
+    /// (the JSON Schema enforces this); optional for `lab` events. `chimera-sensor` signs every event (#57, see
+    /// [`signing`]). PROVISIONAL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sig: Option<Signature>,
 }
@@ -452,13 +454,14 @@ pub enum SignatureAlg {
 /// with its top-level `sig` member removed, unknown fields included ([`canonical::signing_input`]). Verifiers compute
 /// it from the received JSON text, never from a re-serialised typed [`Event`] (which drops unknown fields).
 /// `alg` and `key_id` are not covered: the verifier looks the public key up by `key_id`, and must reject the event if
-/// that key is not enrolled for `sensor.sensor_id`. The full rules are in `docs/EVENT_SCHEMA.md`. Signing and key
-/// lifecycle are #57. PROVISIONAL.
+/// that key is not enrolled for `sensor.sensor_id` and `tenant`. The full rules are in `docs/EVENT_SCHEMA.md`; sign and
+/// verify with [`signing`]. PROVISIONAL.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Signature {
     pub alg: SignatureAlg,
-    /// Identifier of the sensor's signing key, assigned at enrolment (#57). An opaque label, never key material.
-    /// The SIEM's key registry binds each `key_id` to exactly one `sensor_id` (#13).
+    /// Identifier of the sensor's signing key, never key material. `chimera-sensor` derives it from the public key
+    /// ([`signing::key_id_for`]); verifiers treat it as an opaque label. The SIEM's key registry binds each `key_id` to
+    /// exactly one public key, `sensor_id` (#13) and tenant.
     #[schemars(length(min = 1, max = 128), regex(pattern = r"^[A-Za-z0-9._:-]+$"))]
     pub key_id: String,
     /// The 64-byte Ed25519 signature, base64url without padding (RFC 4648 section 5): exactly 86 characters.

@@ -7,8 +7,10 @@
 //! Records are forwarded as the JSON values the sensor wrote, byte for byte. The shipper checks only that a line is a
 //! JSON object whose `schema` is `chimera.event/1`; it does not build or re-serialise records field by field, so
 //! fields added to the schema later (for example a tenant or a per-event signature) pass through untouched. The one
-//! exception is the legacy password mode `omit`, which the SIEM rejects: such a record is rewritten with mode `none`
-//! (legacy records only; nothing current produces `omit`).
+//! exception is the legacy password mode `omit`, which the SIEM rejects: an *unsigned* such record is rewritten with
+//! mode `none` (legacy records only; nothing current produces `omit`). A *signed* record is never modified, because
+//! any change would invalidate its signature (#57): a signed record with `omit` cannot be repaired, so it is skipped
+//! and counted as invalid. Signing sensors never write `omit`.
 //!
 //! Lines are consumed only when complete (newline-terminated), so a line the sensor is still writing is left for the
 //! next read. A partial last line in an *older* file (a crash mid-write) is skipped once a newer file exists.
@@ -156,11 +158,14 @@ fn prepare(mut line: Vec<u8>, max: usize) -> Prepared {
     if value.get("schema").and_then(|s| s.as_str()) != Some(SCHEMA_VERSION) {
         return Prepared::Invalid;
     }
+    let signed = value.get("sig").is_some();
     let mode = value
         .get_mut("data")
         .and_then(|d| d.get_mut("password"))
         .and_then(|p| p.get_mut("mode"));
     match mode {
+        // Rewriting would break the signature, and the SIEM rejects `omit`: skip it (never produced by a signing sensor).
+        Some(m) if m.as_str() == Some("omit") && signed => Prepared::Invalid,
         Some(m) if m.as_str() == Some("omit") => {
             *m = serde_json::Value::from("none");
             match serde_json::to_vec(&value) {
@@ -479,6 +484,32 @@ mod tests {
                 .contains("omit")
         );
         assert_eq!(strs(&c)[1], rec(1));
+    }
+
+    #[test]
+    fn signed_records_pass_byte_for_byte_and_are_never_rewritten() {
+        let d = tempfile::tempdir().unwrap();
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../schemas/test-vectors/chimera.event.v1.sig.json"
+        ))
+        .unwrap();
+        let lines: Vec<&str> = vectors["vectors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["signed_event_line"].as_str().unwrap())
+            .collect();
+        // A signed record with the legacy `omit` mode cannot be rewritten without breaking its signature.
+        let signed_omit = r#"{"schema":"chimera.event/1","kind":"auth.attempt","data":{"password":{"mode":"omit","length":6}},"sig":{"alg":"ed25519","key_id":"k","value":"x"}}"#;
+        write(
+            d.path(),
+            "events-2026-11-28.jsonl",
+            &format!("{}\n{signed_omit}\n{}\n", lines[0], lines[1]),
+        );
+        let c = read_chunk(d.path(), None, lim()).unwrap();
+        assert_eq!(strs(&c), lines);
+        assert_eq!(c.normalised, 0);
+        assert_eq!(c.skipped.invalid, 1);
     }
 
     #[test]

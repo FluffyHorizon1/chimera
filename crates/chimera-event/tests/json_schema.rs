@@ -603,7 +603,7 @@ fn siem_message_type_is_0x0d() {
 #[test]
 fn sig_is_required_for_production_events_only() {
     let validator = Validator::new();
-    // Lab events may be unsigned (the sensor does not sign until #57) or signed.
+    // Lab events may be unsigned (for example from builds before #57) or signed.
     let mut lab = auth_example();
     validator.check(&lab).unwrap();
     lab.as_object_mut().unwrap().remove("sig");

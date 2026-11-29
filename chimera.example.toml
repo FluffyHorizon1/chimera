@@ -11,14 +11,19 @@ name = "lab-sensor-01"
 # rather than being replaced. Print the sensor_id for enrolment with:
 #   chimera-sensor sensor-id --config chimera.toml
 # sensor_id itself is not configurable (issue #13).
+# The same directory holds the sensor's event-signing key (<state_dir>/signing-key, owner-only,
+# issue #57). Every event is signed with it. Print the enrolment record for the SIEM with:
+#   chimera-sensor signing-key show --config chimera.toml
+# Rotate with `signing-key rotate`, enrol the new key, then `signing-key activate` (docs/SIGNING.md).
 state_dir = "state"
 deployment_id = "scs-lab"
 # Required. SIEM tenant written into every event: 1-63 characters of a-z, 0-9 and "-",
 # starting and ending with a letter or digit (docs/EVENT_SCHEMA.md).
 tenant = "scs"
 # "lab" (default) or "production". Only production events are eligible as training data,
-# so leave this as "lab" for development, tests and demonstrations. "production" is refused
-# until the sensor signs events (issue #57): the SIEM requires signed production events.
+# so leave this as "lab" for development, tests and demonstrations. The SIEM ingests production
+# events only when their signature verifies against the key enrolled for this sensor and tenant,
+# so enrol the signing key before switching to "production" (docs/SIGNING.md).
 environment = "lab"
 queue_capacity = 4096
 

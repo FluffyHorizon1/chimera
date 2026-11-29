@@ -152,7 +152,7 @@ fn parse(text: &[u8]) -> Result<Uuid> {
 }
 
 /// Create `dir` if needed (mode `0700` on Unix) and check it is a directory other users cannot write.
-fn prepare_dir(dir: &Path) -> Result<()> {
+pub(crate) fn prepare_dir(dir: &Path) -> Result<()> {
     let shown = dir.display();
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
@@ -220,14 +220,14 @@ fn write_tmp(tmp: &Path, id: Uuid) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn sync_dir(dir: &Path) -> Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     File::open(dir)
         .and_then(|d| d.sync_all())
         .with_context(|| format!("flushing sensor.state_dir {}", dir.display()))
 }
 
 #[cfg(not(unix))]
-fn sync_dir(_dir: &Path) -> Result<()> {
+pub(crate) fn sync_dir(_dir: &Path) -> Result<()> {
     // Windows cannot open a directory as a file to flush it; NTFS journals the link itself.
     Ok(())
 }

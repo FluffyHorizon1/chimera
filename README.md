@@ -60,6 +60,15 @@ address. `chimera-sensor sensor-id` prints it (creating it if needed) so it can 
 display only. Keep and back up the state directory: without the file the sensor gets a new identity, which must be
 enrolled again. A corrupt identity file stops the sensor; it is never silently replaced.
 
+### Event signing
+
+Every event carries `sig`, an Ed25519 signature by the sensor's own key (issue #57), so the SIEM can attribute it to
+one enrolled sensor and tenant and detect any change. The key is generated on first run in `state/signing-key`
+(owner-only, bound to the `sensor_id`) and is never printed. `chimera-sensor signing-key show` prints the enrolment
+record (`sensor_id`, `tenant`, `alg`, `key_id`, `public_key`) for the SIEM; `signing-key rotate` and
+`signing-key activate` rotate the key with an overlap; `chimera-sensor verify FILE...` checks spool files. See
+[`docs/SIGNING.md`](docs/SIGNING.md) for enrolment, rotation and revocation.
+
 ### Credential capture
 
 Captured passwords may be real credentials of third parties, so by default the sensor never stores them
@@ -146,9 +155,9 @@ not a configuration default. Before you set `expose = true`, follow the deployme
 - forward port 23 (or 80) to the decoy's high port in the host firewall rather than binding a privileged port;
 - prefer one specific interface address over `0.0.0.0` / `::`, which listen on every interface.
 
-`environment = "production"` stays refused until events are signed (issue #57), whether or not a decoy is exposed.
-
-Leave `environment = "lab"` unless the sensor is a real deployment.
+Leave `environment = "lab"` unless the sensor is a real deployment. The SIEM ingests `production` events only when
+their signature verifies against the key enrolled for that sensor and tenant, so enrol the signing key first
+([`docs/SIGNING.md`](docs/SIGNING.md)). Production does not lift the exposure rules above.
 
 Spool files contain personal data (attacker IP addresses). Never commit them.
 
