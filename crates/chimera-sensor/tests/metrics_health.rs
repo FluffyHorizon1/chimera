@@ -388,11 +388,12 @@ const BASE: &str = "[sensor]\nname = \"lab-sensor-01\"\ndeployment_id = \"scs-la
                     environment = \"lab\"\n[capture]\npassword = \"none\"\n[telnet]\n";
 
 #[test]
-fn metrics_and_health_are_off_by_default() {
+fn metrics_are_off_and_health_is_on_by_default() {
     let c = Config::parse(BASE).unwrap();
     assert!(c.metrics.listen.is_none());
     assert!(c.metrics.log_interval().is_none());
-    assert!(c.health.event_interval().is_none());
+    // sensor.health is on by default every 300 s (owner decision, #123).
+    assert_eq!(c.health.event_interval(), Some(Duration::from_secs(300)));
 }
 
 #[test]
@@ -538,13 +539,17 @@ fn health_interval_minimum_and_reserved_profile_are_enforced_by_config() {
     for secs in [0, 60, 300, 86_400] {
         Config::parse(&format!("{BASE}[health]\nevent_interval_secs = {secs}\n")).unwrap();
     }
+    // On by default every 300 s (owner decision); 0 turns it off.
+    assert_eq!(
+        Config::parse(BASE).unwrap().health.event_interval(),
+        Some(Duration::from_secs(300))
+    );
     assert!(
-        Config::parse(BASE)
+        Config::parse(&format!("{BASE}[health]\nevent_interval_secs = 0\n"))
             .unwrap()
             .health
             .event_interval()
-            .is_none(),
-        "off by default"
+            .is_none()
     );
     let telnet = format!("{BASE}profile = \"{SENSOR_WIDE}\"\n");
     let e = Config::parse(&telnet).unwrap_err();

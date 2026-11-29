@@ -458,7 +458,7 @@ async fn run(config: Config, policy: PasswordPolicy) -> Result<()> {
     let stats = Arc::new(SpoolStats::default());
     // One admission controller for all decoys: per-source limits and event budgets are sensor-wide (#16).
     let admission = Arc::new(Admission::new(&config.limits));
-    // #123: sensor-wide reports of lost events, off unless [health] event_interval_secs is set.
+    // #123: sensor-wide reports of lost events; on by default (300 s), off with [health] event_interval_secs = 0.
     let health = config.health.event_interval().map(|interval| {
         let probe = sink.probe();
         let budget = Arc::clone(&admission);

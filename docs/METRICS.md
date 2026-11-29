@@ -54,7 +54,8 @@ cap is too small.
 
 ### The `sensor.health` event
 
-With `[health] event_interval_secs` set (60 to 86400; off by default, #123, agreed with the SIEM), the
+With `[health] event_interval_secs` (60 to 86400; **on by default every 300 s**, 0 turns it off; #123, agreed with
+the SIEM), the
 sensor also reports lost events in its own event stream as `sensor.health` events, which reach the SIEM like any
 other event. Each one carries the drops since the previous report: queue full, daily cap, errors, oversized drops no
 `session.end` reports, and budget drops. The SIEM has agreed the mapping (`low`, `deception.sensor.health`, health

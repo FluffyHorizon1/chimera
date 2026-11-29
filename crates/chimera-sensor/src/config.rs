@@ -34,7 +34,7 @@ pub struct Config {
     /// Local runtime metrics (#25). Off by default.
     #[serde(default)]
     pub metrics: MetricsConfig,
-    /// The sensor-wide `sensor.health` event (#123, agreed with the SIEM). Off by default.
+    /// The sensor-wide `sensor.health` event (#123, agreed with the SIEM). On by default, every 300 s.
     #[serde(default)]
     pub health: HealthConfig,
 }
@@ -80,13 +80,23 @@ impl MetricsConfig {
 
 /// `[health]`: the sensor-wide `sensor.health` event (#123, agreed with the SIEM), which reports
 /// events the sensor lost that no `session.end` can report.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct HealthConfig {
     /// Write a `sensor.health` event at most this often, in seconds, when events were lost since the previous one
-    /// (and once more at shutdown). 0 (the default) turns it off; otherwise
-    /// 60..=86400.
+    /// (and once more at shutdown): 60..=86400, default [`DEFAULT_HEALTH_INTERVAL_SECS`] (300). 0 turns it off.
     pub event_interval_secs: u64,
+}
+
+/// Default `health.event_interval_secs`: on, every five minutes (owner decision, #123).
+pub const DEFAULT_HEALTH_INTERVAL_SECS: u64 = 300;
+
+impl Default for HealthConfig {
+    fn default() -> Self {
+        Self {
+            event_interval_secs: DEFAULT_HEALTH_INTERVAL_SECS,
+        }
+    }
 }
 
 impl HealthConfig {

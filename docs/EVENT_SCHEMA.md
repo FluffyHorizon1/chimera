@@ -445,8 +445,9 @@ evaluate or interpolate them.
 
 **Agreed with the SIEM (#123, PR #128), counter set field rev 1.** A sensor-wide report of events the sensor lost
 that no `session.end` can report, so that the loss is visible in the event stream and not only in local counters.
-The SIEM whitelists the counter set by revision (as for `events_dropped_oversized`). Off by default; enabled with
-`[health] event_interval_secs` (60 to 86400; a value under 60 is refused).
+The SIEM whitelists the counter set by revision (as for `events_dropped_oversized`). **On by default** every 300 s
+(`[health] event_interval_secs`, 60 to 86400; a value under 60 is refused; 0 turns it off). Nothing is sent while
+nothing is lost.
 
 It is a sensor-health signal, not a security one. The SIEM maps it as `low`, category `deception.sensor.health`. It
 updates only the per-sensor health view (lab and production, labelled by `environment`) and never feeds correlation,

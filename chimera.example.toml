@@ -138,8 +138,8 @@ failure_delay_ms = 500
 # Log every non-zero counter at info level this often (seconds, 10..=86400; 0 = off).
 log_interval_secs = 0
 
-# Sensor-wide sensor.health events (#123, agreed with the SIEM; docs/EVENT_SCHEMA.md). Off by default. When on,
-# the sensor writes one at most this often (seconds, 60..=86400) if events were lost since the previous one, and
-# once more at shutdown.
+# Sensor-wide sensor.health events (#123, agreed with the SIEM; docs/EVENT_SCHEMA.md). On by default: the sensor
+# writes one at most this often (seconds, 60..=86400) if events were lost since the previous one, and once more at
+# shutdown. Nothing is written while nothing is lost. 0 turns it off.
 [health]
-event_interval_secs = 0
+event_interval_secs = 300
