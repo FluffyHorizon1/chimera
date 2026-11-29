@@ -63,7 +63,7 @@ For each record of a `0x0D` batch, the SIEM:
 - `auth.attempt`: `method`, `password_mode`, `password_length`, and `password_hmac_sha256` with `password_key_id`
   when the mode is `hmac_sha256`. Never a password value.
 - `session.end`: `reason`, `duration_ms`, `bytes_in`, `auth_attempts`, and `events_dropped_oversized` when it is
-  present (**PROVISIONAL since 0.1.0, field rev 1**; #86). This is an informational sensor-health counter for
+  present (**agreed for 0.1.0, field rev 1**; #86, PR #121). This is an informational sensor-health counter for
   events of the session the sensor dropped for exceeding 64 KiB. The SIEM shows it in detail only when
   non-zero and never uses it to change severity. Strict parse: a JSON integer from 1 to 2^32−1; absent
   means 0; an explicit 0 or any other value fails parse and is not coerced.

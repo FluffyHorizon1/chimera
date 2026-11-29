@@ -200,9 +200,10 @@ Goal: a published, machine-checkable schema and an agreed, authenticated path in
   hard disk-safety ceiling. **Done (#62, PR #66).**
 - 64 KiB per-event limit enforced on the signed line: oversized events are dropped and counted, never truncated.
   **Done (#71, PR #84).**
-- `session.end` reports oversized-event drops as `events_dropped_oversized` (**PROVISIONAL since 0.1.0, field rev 1**).
-  **Done (#86, PR #120).** The SIEM indexes it as an informational sensor-health counter (shown when non-zero, never
-  used to change severity). Drops that cannot be tied to a `session.end` are counted locally as `oversized_unreported`;
+- `session.end` reports oversized-event drops as `events_dropped_oversized` (**agreed for 0.1.0, field rev 1**).
+  **Done (#86, PRs #120 and #121).** The SIEM indexes it as an informational sensor-health counter (shown when
+  non-zero, never used to change severity). Valid only on `session.end`, as a JSON integer from 1 to 2^32−1;
+  omitted when 0. Drops that cannot be tied to a `session.end` are counted locally as `oversized_unreported`;
   a sensor-wide health event for those is later work under #25.
 - DESIGN §5 refreshed to match the SIEM's current protocol (done).
 
@@ -278,8 +279,13 @@ Issues: #42–#49 (label `M6 Packaging & release-ready`).
 - Release build profile, version stamping, reproducible builds.
 - Container image: minimal, non-root, read-only root filesystem.
 - Linux packaging with the hardened service unit.
-- SBOM generation and artefact signing.
-- Release workflow that builds draft artefacts only.
+- SBOM generation and artefact signing. **SBOM done (PR #126):** the release workflow writes a CycloneDX 1.5 SBOM
+  per binary. **Artefact signing remains open (#45).**
+- Release workflow. **Done for build, SBOM and checksums (PR #126):** [`.github/workflows/release.yml`](../.github/workflows/release.yml)
+  runs on `release` published (or `workflow_dispatch` with a tag), builds Linux and Windows `chimera-sensor` and
+  `chimera-ship`, writes CycloneDX 1.5 SBOMs and `SHA256SUMS`, and uploads them only to an existing release. It never
+  creates a release or a tag. See [`RELEASING.md`](RELEASING.md). **Draft creation is not automated and remains open
+  (#46).**
 - Changelog and versioning policy (crate semver and schema version).
 - **Owner decision:** first release, publishing channels and any registry or hosting costs.
 - **Owner decision:** first production or internet-facing deployment (pilot).

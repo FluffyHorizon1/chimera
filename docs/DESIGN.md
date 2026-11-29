@@ -117,7 +117,7 @@ object per line, UTF-8.
 the event with the top-level `sig` removed. It is required when `sensor.environment` is `production`. The sensor
 signs every event (#57, PR #76). The 64 KiB per-event limit is enforced on the signed line: oversized events are
 dropped and counted, never truncated (#71, PR #84). A session's `session.end` may include
-`events_dropped_oversized` (**PROVISIONAL since 0.1.0, field rev 1**; #86, PR #120), an informational
+`events_dropped_oversized` (**agreed for 0.1.0, field rev 1**; #86, PR #121), an informational
 sensor-health counter. Pending signing keys expire after 7 days (#79, PR #118); see
 [`SIGNING.md`](SIGNING.md#pending-key-age-limit-79). Details are in [`EVENT_SCHEMA.md`](EVENT_SCHEMA.md) and
 [`SIGNING.md`](SIGNING.md).
