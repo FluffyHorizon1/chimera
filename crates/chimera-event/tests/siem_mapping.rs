@@ -283,7 +283,7 @@ fn corr_event_fields_follow_the_spec() {
         assert_eq!(ce.device_id, DEVICE_ID);
         assert_eq!(ce.source, SOURCE);
         if let EventBody::SensorHealth(_) = &event.body {
-            // PROVISIONAL (#123): sensor-wide, no connection, so no addresses.
+            // #123: sensor-wide, no connection, so no addresses.
             assert_eq!((ce.machine_ip.as_str(), ce.indicator.as_str()), ("", ""));
         } else {
             assert_eq!(ce.machine_ip, event.dst.ip.to_string());
@@ -329,13 +329,13 @@ fn lab_events_do_not_feed_correlation() {
         event.sensor.environment = Environment::Lab;
         assert!(!feeds_correlation(&event));
         event.sensor.environment = Environment::Production;
-        // PROVISIONAL (#123): sensor.health is a health signal and never feeds correlation, even in production.
+        // #123: sensor.health is a health signal and never feeds correlation, even in production.
         let health = matches!(event.body, EventBody::SensorHealth(_));
         assert_eq!(feeds_correlation(&event), !health, "{}", event.kind());
     }
 }
 
-/// PROVISIONAL (#123): a sensor.health maps to low, with its present counters in `detail` and nothing else.
+/// #123 (agreed): a sensor.health maps to low, with its present counters in `detail` and nothing else.
 #[test]
 fn sensor_health_maps_to_low_with_counters_in_detail() {
     let mut seen = 0;

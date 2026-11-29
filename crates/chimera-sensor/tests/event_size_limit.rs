@@ -64,6 +64,7 @@ fn event(decoy: &str, body: EventBody) -> Event {
         ep("[2001:db8:ffff:ffff:ffff:ffff:ffff:fffe]:65535"),
         body,
     )
+    .unwrap()
 }
 
 fn signed_len(signer: &EventSigner, e: &Event) -> usize {

@@ -10,7 +10,6 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,9 +18,7 @@ use std::time::{Duration, Instant};
 
 use chimera_event::spool::cursor;
 use chimera_event::timestamp::today_utc;
-use chimera_event::{
-    Endpoint, Event, EventBody, MAX_EVENT_BYTES, SENSOR_WIDE, SensorHealth, SensorInfo,
-};
+use chimera_event::{Event, EventBody, MAX_EVENT_BYTES, SensorHealth, SensorInfo};
 use time::Date;
 use tokio::fs::{File, OpenOptions};
 use tokio::io::AsyncWriteExt;
@@ -508,13 +505,13 @@ pub fn within_event_limit(line: &[u8]) -> bool {
 /// A counter the writer reads for `sensor.health` (#123), owned by another component.
 pub type CounterFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 
-/// Settings for the sensor-wide `sensor.health` event (PROVISIONAL, #123): written by the spool writer every
-/// `interval` when events were lost since the previous one, and once more at shutdown.
+/// Settings for the sensor-wide `sensor.health` event (#123, agreed with the SIEM): written by the spool writer at
+/// most once per `interval` when events were lost since the previous written report, and once more at shutdown.
 #[derive(Clone)]
 pub struct HealthSettings {
     pub interval: Duration,
     pub tenant: String,
-    /// The sensor's provenance; `decoy` and `profile` are replaced by [`SENSOR_WIDE`].
+    /// The sensor's provenance; `decoy` and `profile` are replaced by [`chimera_event::SENSOR_WIDE`].
     pub sensor: SensorInfo,
     /// Events dropped because the decoys' queue was full ([`crate::sink::EventSink::dropped`]).
     pub queue_full: CounterFn,
@@ -539,9 +536,7 @@ fn health_count(delta: u64) -> Option<NonZeroU32> {
 }
 
 impl Health {
-    fn new(mut settings: HealthSettings) -> Self {
-        settings.sensor.decoy = SENSOR_WIDE.into();
-        settings.sensor.profile = SENSOR_WIDE.into();
+    fn new(settings: HealthSettings) -> Self {
         Self {
             settings,
             session_id: uuid::Uuid::now_v7(),
@@ -574,22 +569,22 @@ impl Health {
             events_dropped_oversized_unreported: d[3],
             events_dropped_budget: d[4],
         };
-        if body.is_empty() {
-            return None;
-        }
-        let none = Endpoint {
-            ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            port: 0,
-        };
-        Some(Event::new(
+        // `sensor_health` refuses an empty report (and forces the sensor-wide envelope): nothing was lost.
+        Event::sensor_health(
             self.settings.tenant.clone(),
             self.settings.sensor.clone(),
             self.session_id,
             self.seq,
-            none,
-            none,
-            EventBody::SensorHealth(body),
-        ))
+            body,
+        )
+        .ok()
+    }
+
+    /// Record that the report for `totals` was written. Until then its counts stay unreported, so a report that
+    /// could not be written carries forward into the next one.
+    fn written(&mut self, totals: [u64; HEALTH_COUNTERS]) {
+        self.reported = totals;
+        self.seq = self.seq.saturating_add(1);
     }
 }
 
@@ -667,8 +662,7 @@ async fn write_health(
         .fetch_add(line.len() as u64, Ordering::Relaxed);
     stats.written.fetch_add(1, Ordering::Relaxed);
     stats.count_written(&event.sensor.decoy, event.kind());
-    health.reported = totals;
-    health.seq = health.seq.saturating_add(1);
+    health.written(totals);
     Ok(())
 }
 
@@ -688,8 +682,10 @@ pub async fn run_writer(
     run_writer_with_health(config, rx, stats, signer, None).await
 }
 
-/// [`run_writer`], also writing `sensor.health` reports (PROVISIONAL, #123) when `health` is set: every
-/// `health.interval` if events were lost since the previous report, and once more after the queue is drained.
+/// [`run_writer`], also writing `sensor.health` reports (#123) when `health` is set: at most once per
+/// `health.interval` if events were lost since the previous written report, and once more after the queue is drained.
+/// Only the writer creates them: a `sensor.health` (or any event whose envelope does not fit its kind) arriving
+/// through the queue is dropped and counted in [`SpoolStats::dropped_error`].
 pub async fn run_writer_with_health(
     config: SpoolConfig,
     mut rx: mpsc::Receiver<Event>,
@@ -738,6 +734,16 @@ pub async fn run_writer_with_health(
 
         let mut buf = Vec::with_capacity(batch.len() * 512);
         for mut event in batch.drain(..) {
+            // Decoys never emit sensor.health, and decoy events never use the sensor-wide envelope (#123).
+            if matches!(event.body, EventBody::SensorHealth(_)) || event.check_envelope().is_err() {
+                tracing::error!(
+                    kind = event.kind(),
+                    decoy = %event.sensor.decoy,
+                    "event from the queue does not fit its kind's envelope; dropped"
+                );
+                stats.dropped_error.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             // #86: report this session's oversized drops on its session.end (and only there), before it is signed.
             let reported = match &mut event.body {
                 EventBody::SessionEnd(end) => {
@@ -835,6 +841,80 @@ mod tests {
             assert!(t.record(s));
         }
         assert_eq!(t.take(s).map(|n| n.get()), Some(u32::MAX));
+    }
+
+    fn health(queue_full: u64) -> Health {
+        Health::new(HealthSettings {
+            interval: Duration::from_secs(60),
+            tenant: "scs".into(),
+            sensor: SensorInfo {
+                sensor_id: "3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93".into(),
+                display_name: None,
+                deployment_id: "scs-lab".into(),
+                environment: chimera_event::Environment::Lab,
+                decoy: "telnet".into(),
+                profile: "generic-router".into(),
+                software: "chimera-sensor 0.0.0".into(),
+            },
+            queue_full: Arc::new(move || queue_full),
+            budget: Arc::new(|| 0),
+        })
+    }
+
+    fn data(event: &Event) -> &SensorHealth {
+        match &event.body {
+            EventBody::SensorHealth(h) => h,
+            _ => unreachable!("a health report"),
+        }
+    }
+
+    /// #123 (SIEM condition 4): counts are deltas since the last written report; an unwritten report's counts carry
+    /// forward into the next one, and only a written report advances `seq`.
+    #[test]
+    fn health_counts_carry_forward_until_a_report_is_written() {
+        let stats = SpoolStats::default();
+        let mut h = health(3);
+        assert!(h.report(&[0; HEALTH_COUNTERS]).is_none(), "nothing lost");
+        let first = h.report(&h.totals(&stats)).unwrap();
+        assert_eq!(
+            data(&first).events_dropped_queue_full.map(|n| n.get()),
+            Some(3)
+        );
+        assert_eq!(first.seq, 0);
+        // `first` could not be written: the next report covers its counts too, with the same seq.
+        stats.dropped_error.store(1, Ordering::Relaxed);
+        let totals = h.totals(&stats);
+        let second = h.report(&totals).unwrap();
+        assert_eq!(second.seq, 0);
+        assert_eq!(
+            data(&second).events_dropped_queue_full.map(|n| n.get()),
+            Some(3)
+        );
+        assert_eq!(data(&second).events_dropped_error.map(|n| n.get()), Some(1));
+        h.written(totals);
+        assert!(h.report(&totals).is_none(), "everything reported");
+        stats.dropped_cap.store(2, Ordering::Relaxed);
+        let third = h.report(&h.totals(&stats)).unwrap();
+        assert_eq!(third.seq, 1);
+        assert_eq!(
+            *data(&third),
+            SensorHealth {
+                events_dropped_daily_cap: NonZeroU32::new(2),
+                ..SensorHealth::default()
+            }
+        );
+        // The sensor-wide envelope, whatever provenance the settings carried.
+        assert_eq!(third.check_envelope(), Ok(()));
+        assert_eq!(third.sensor.decoy, chimera_event::SENSOR_WIDE);
+        assert_eq!(third.session_id, first.session_id);
+    }
+
+    /// #123 (condition 4): every run is its own stream: a fresh session_id, seq from 0.
+    #[test]
+    fn each_run_gets_a_fresh_health_session() {
+        let (a, b) = (health(1), health(1));
+        assert_ne!(a.session_id, b.session_id);
+        assert_eq!((a.seq, b.seq), (0, 0));
     }
 
     /// #86: per-session drop tracking is bounded; a session's count is reported once and then forgotten.

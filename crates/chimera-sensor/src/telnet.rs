@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use chimera_event::{
-    AuthAttempt, EndReason, Endpoint, Event, EventBody, SensorInfo, SessionEnd, SessionStart,
+    AuthAttempt, EndReason, Endpoint, EventBody, SensorInfo, SessionEnd, SessionStart,
     TelnetCommand, TelnetFingerprint, TelnetOption, Transport,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -324,17 +324,14 @@ impl<'a> Session<'a> {
     }
 
     fn emit(&mut self, body: EventBody) {
-        let event = Event::new(
-            self.decoy.common.tenant.clone(),
-            self.decoy.common.sensor.clone(),
-            self.id,
-            self.seq,
-            self.src,
-            self.dst,
-            body,
-        );
+        let event = self
+            .decoy
+            .common
+            .event(self.id, self.seq, self.src, self.dst, body);
         self.seq += 1;
-        self.decoy.common.emit(event);
+        if let Some(event) = event {
+            self.decoy.common.emit(event);
+        }
     }
 
     async fn send(&mut self, stream: &mut TcpStream, bytes: &[u8]) -> Step {

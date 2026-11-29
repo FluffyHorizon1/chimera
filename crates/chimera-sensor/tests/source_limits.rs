@@ -57,6 +57,7 @@ fn start_event(src: &str) -> Event {
             transport: Transport::Tcp,
         }),
     )
+    .unwrap()
 }
 
 /// Floods 20 000 events from one source, then sends 50 from another, through the sensor's emit path into a spool with

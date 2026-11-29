@@ -50,6 +50,33 @@ impl Common {
         }
     }
 
+    /// Build one of this decoy's events. `None` (logged) if the envelope is refused, which a validated
+    /// configuration rules out: decoy events never carry a `sensor.health` body or the reserved sensor-wide name
+    /// (#123, [`Event::check_envelope`]).
+    pub fn event(
+        &self,
+        session_id: Uuid,
+        seq: u32,
+        src: Endpoint,
+        dst: Endpoint,
+        body: EventBody,
+    ) -> Option<Event> {
+        let kind = body.kind();
+        Event::new(
+            self.tenant.clone(),
+            self.sensor.clone(),
+            session_id,
+            seq,
+            src,
+            dst,
+            body,
+        )
+        .inspect_err(|e| {
+            tracing::error!(error = %e, kind, decoy = %self.sensor.decoy, "decoy event refused; dropped");
+        })
+        .ok()
+    }
+
     /// Use a (shared) sensor-wide admission controller.
     pub fn set_admission(&mut self, admission: Arc<Admission>) {
         self.admission = admission;
@@ -173,9 +200,7 @@ fn admit<D: Decoy>(
                     "connection rejected"
                 );
                 // Not charged to the source's event budget: these reports are rate-limited separately.
-                common.sink.emit(Event::new(
-                    common.tenant.clone(),
-                    common.sensor.clone(),
+                if let Some(event) = common.event(
                     Uuid::now_v7(),
                     0,
                     src,
@@ -185,7 +210,9 @@ fn admit<D: Decoy>(
                         suppressed: report.suppressed,
                         events_dropped: report.events_dropped,
                     }),
-                ));
+                ) {
+                    common.sink.emit(event);
+                }
             }
         }
     }

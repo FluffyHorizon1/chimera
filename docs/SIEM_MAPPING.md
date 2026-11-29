@@ -69,14 +69,12 @@ For each record of a `0x0D` batch, the SIEM:
   events of the session the sensor dropped for exceeding 64 KiB. The SIEM shows it in detail only when
   non-zero and never uses it to change severity. Strict parse: a JSON integer from 1 to 2^32−1; absent
   means 0; an explicit 0 or any other value fails parse and is not coerced.
-- `sensor.health` (**PROVISIONAL**, #123, PR #128): each `events_dropped_*` counter that is present
-  (`queue_full`, `daily_cap`, `error`, `oversized_unreported`, `budget`). The SIEM has agreed the mapping
-  below; the kind stays provisional until a follow-up adds a field-rev marker for the counter set. A
-  sensor-health signal, not a security one: it updates only the per-sensor health view (lab and production,
-  labelled by `environment`) and never feeds correlation, alerts, response, or the source-prefix and
-  fingerprint stores. An enrolled-key verification is required to update that view. It involves no
-  connection, so `machine_ip` and `indicator` are empty and `src_port`/`dst_port` are 0. Strict parse is in
-  [sensor.health (PROVISIONAL)](#sensorhealth-provisional).
+- `sensor.health` (**agreed, counter set field rev 1**; #123, PR #128): each `events_dropped_*` counter that is
+  present (`queue_full`, `daily_cap`, `error`, `oversized_unreported`, `budget`). A sensor-health signal, not a
+  security one: it updates only the per-sensor health view (lab and production, labelled by `environment`) and
+  never feeds correlation, alerts, response, or the source-prefix and fingerprint stores. An enrolled-key
+  verification is required to update that view. It involves no connection, so `machine_ip` and `indicator` are
+  empty and `src_port`/`dst_port` are 0. Strict parse is in [sensor.health](#sensorhealth).
 - `http.request`: `method`, `target` and `status`. `target` is the path only (at most 256 bytes): user
   information, query, fragment and path parameters are removed, so no parameter value reaches correlation. Never
   header values or the body (which sensors no longer store).
@@ -91,7 +89,7 @@ For each record of a `0x0D` batch, the SIEM:
 | `auth.attempt` | `password.length` > 0 | `deception.auth.credential` | `medium` | Credential submission (`high` only through the repeat rules) |
 | `session.end` | | `deception.session.end` | `low` | Session summary |
 | `http.request` | | `deception.http.request` | `low` | Request to an HTTP decoy |
-| `sensor.health` | | `deception.sensor.health` | `low` | **PROVISIONAL** (#123): sensor-wide counts of lost events; health view only, never correlated |
+| `sensor.health` | | `deception.sensor.health` | `low` | Sensor-wide counts of lost events (#123, agreed, field rev 1); health view only, never correlated |
 
 - The condition uses `password.length`, which is present in every password mode, so the result does not depend on
   how the sensor captures passwords.
@@ -102,12 +100,13 @@ For each record of a `0x0D` batch, the SIEM:
 - New kinds are additive (EVENT_SCHEMA.md). Until a mapping is agreed for one, the SIEM stores it and maps it as
   `deception.<kind>` at `low`.
 
-### `sensor.health` (PROVISIONAL)
+### `sensor.health`
 
-The SIEM has agreed this kind (#123, PR #128). It stays provisional, and off by default on the sensor, until a
-follow-up adds a field-rev marker so the SIEM can whitelist the counter set by revision. The SIEM recommends
-turning it on by default with `event_interval_secs = 300` once the provisional marker comes off; that default is
-an owner decision.
+The SIEM has agreed this kind (#123, PR #128). The counter set is **field rev 1** (`SENSOR_HEALTH_FIELD_REV` in
+`chimera-event`, `field_rev` in `schemas/siem-mapping.v1.json`), so the SIEM can whitelist it by revision. The
+sensor sends it **on by default** every 300 s (`[health] event_interval_secs`, at least 60; 0 turns it off), and
+only when something was lost. `chimera-event` enforces the envelope, the counter bounds and the non-empty `data`
+below when it builds and when it parses an event, and the JSON Schema expresses the same rules.
 
 SIEM v5.2 strict parse:
 

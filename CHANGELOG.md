@@ -8,9 +8,12 @@ All notable changes to this project are recorded here.
 
 - Local Prometheus-text `/metrics` endpoints and periodic metric logs for the sensor and shipper, off by default
   (#25, PR #128). See [`docs/METRICS.md`](docs/METRICS.md).
-- `sensor.health` event kind (**PROVISIONAL**, #123, PR #128): sensor-wide dropped-event counts, off by default.
-  The SIEM mapping is agreed (`low`, category `deception.sensor.health`, health view only, never correlation,
-  alerts or response). The kind stays provisional until a field-rev marker is added.
+- `sensor.health` event kind (#123, PRs #128 and #131): sensor-wide dropped-event counts, **on by default every
+  300 s** (`[health] event_interval_secs`, at least 60; 0 turns it off) and sent only when something was lost.
+  Agreed with the SIEM (`low`, category `deception.sensor.health`, health view only, never correlation, alerts or
+  response), counter set **field rev 1**. The envelope (`src` = `dst` = `0.0.0.0:0`, `sensor.decoy` =
+  `sensor.profile` = `sensor`) and a non-empty `data` are enforced when events are built and parsed, and in the
+  JSON Schema. `sensor` is reserved: a decoy `profile = "sensor"` is a configuration error.
 - Eight cargo-fuzz targets with synthetic seeds, [`docs/FUZZING.md`](docs/FUZZING.md), and a non-required CI
   workflow that builds the targets and replays committed seeds only (#29, #78, PR #129).
 
@@ -28,6 +31,8 @@ All notable changes to this project are recorded here.
 ### Rust API breaks
 
 - `chimera_event::EventBody` gains a `SensorHealth` variant (#123, PR #128).
+- `chimera_event::Event::new` returns `Result<Event, EnvelopeError>` and is for decoy events only; build
+  `sensor.health` with `Event::sensor_health`. `ParseError` gains an `Envelope` variant (#123, PR #131).
 - In v0.1.0, `SessionEnd::events_dropped_oversized` changed from `u64` to `Option<NonZeroU32>` (#86, PR #121).
   The wire format is unchanged for valid values.
 

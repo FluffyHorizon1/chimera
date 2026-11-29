@@ -1,4 +1,4 @@
-//! Runtime metrics (#25) and the sensor-wide `sensor.health` event (PROVISIONAL, #123). All traffic here is
+//! Runtime metrics (#25) and the sensor-wide `sensor.health` event (#123, agreed with the SIEM). All traffic here is
 //! synthetic and local: the only connections are scrapes of the metrics endpoint on loopback.
 
 // Test helpers outside `#[test]` functions are not covered by clippy's allow-unwrap-in-tests.
@@ -57,6 +57,7 @@ fn start(decoy: &str) -> Event {
             transport: Transport::Tcp,
         }),
     )
+    .unwrap()
 }
 
 fn counter(c: &Arc<AtomicU64>) -> Arc<dyn Fn() -> u64 + Send + Sync> {
@@ -387,11 +388,12 @@ const BASE: &str = "[sensor]\nname = \"lab-sensor-01\"\ndeployment_id = \"scs-la
                     environment = \"lab\"\n[capture]\npassword = \"none\"\n[telnet]\n";
 
 #[test]
-fn metrics_and_health_are_off_by_default() {
+fn metrics_are_off_and_health_is_on_by_default() {
     let c = Config::parse(BASE).unwrap();
     assert!(c.metrics.listen.is_none());
     assert!(c.metrics.log_interval().is_none());
-    assert!(c.health.event_interval().is_none());
+    // sensor.health is on by default every 300 s (owner decision, #123).
+    assert_eq!(c.health.event_interval(), Some(Duration::from_secs(300)));
 }
 
 #[test]
@@ -428,4 +430,131 @@ fn metrics_listen_needs_loopback_or_the_expose_opt_in() {
         Config::parse(&format!("{BASE}[metrics]\nlisten = \"0.0.0.0:9464\"\n")).unwrap_err()
     );
     assert!(err.contains("metrics.expose = true"), "{err}");
+}
+
+/// #123 (condition 3): only the writer creates `sensor.health`. One arriving through the decoys' queue, or a decoy
+/// event using the reserved sensor-wide name, is dropped and counted as an error, never written.
+#[tokio::test]
+async fn queued_health_and_reserved_decoy_names_are_never_written() {
+    let work = tempfile::tempdir().unwrap();
+    let signer = common::test_signer(&work.path().join("state"));
+    let spool = work.path().join("spool");
+    let config = SpoolConfig {
+        dir: spool.clone(),
+        ..SpoolConfig::default()
+    };
+    let stats = Arc::new(SpoolStats::default());
+    let (tx, rx) = mpsc::channel(8);
+    let writer = tokio::spawn(run_writer(config, rx, stats.clone(), signer));
+    let forged = Event::sensor_health(
+        "scs".into(),
+        sensor("telnet"),
+        Uuid::now_v7(),
+        0,
+        chimera_event::SensorHealth {
+            events_dropped_error: std::num::NonZeroU32::new(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    tx.send(forged).await.unwrap();
+    let mut reserved = start("telnet");
+    reserved.sensor.profile = SENSOR_WIDE.into();
+    tx.send(reserved).await.unwrap();
+    tx.send(start("telnet")).await.unwrap();
+    drop(tx);
+    timeout(T, writer).await.unwrap().unwrap().unwrap();
+    let written = lines(&spool);
+    assert_eq!(written.len(), 1);
+    assert!(written[0].contains("\"kind\":\"session.start\""));
+    assert!(!written[0].contains("\"profile\":\"sensor\""));
+    assert_eq!(stats.dropped_error.load(Ordering::Relaxed), 2);
+}
+
+/// #123 (condition 5): at most one report per interval, however often events are lost, plus one at shutdown.
+#[tokio::test]
+async fn health_reports_at_most_once_per_interval() {
+    let work = tempfile::tempdir().unwrap();
+    let signer = common::test_signer(&work.path().join("state"));
+    let spool = work.path().join("spool");
+    let config = SpoolConfig {
+        dir: spool.clone(),
+        ..SpoolConfig::default()
+    };
+    let stats = Arc::new(SpoolStats::default());
+    let queue_full = Arc::new(AtomicU64::new(0));
+    let budget = Arc::new(AtomicU64::new(0));
+    let interval = Duration::from_millis(250);
+    let (tx, rx) = mpsc::channel(4);
+    let started = std::time::Instant::now();
+    let writer = tokio::spawn(run_writer_with_health(
+        config,
+        rx,
+        stats.clone(),
+        signer,
+        Some(health(interval, &queue_full, &budget)),
+    ));
+    // Lose an event every 10 ms for about four intervals.
+    for _ in 0..100 {
+        budget.fetch_add(1, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(tx);
+    timeout(T, writer).await.unwrap().unwrap().unwrap();
+    let elapsed = started.elapsed();
+    let reports = health_lines(&spool);
+    let ticks = usize::try_from(elapsed.as_millis() / interval.as_millis()).unwrap();
+    assert!(
+        reports.len() <= ticks + 1,
+        "{} reports in {elapsed:?} at one per {interval:?} plus shutdown",
+        reports.len()
+    );
+    assert!(
+        reports.len() >= 2,
+        "periodic reports and the one at shutdown"
+    );
+    // Every loss is reported exactly once across the reports.
+    let total: u64 = reports
+        .iter()
+        .map(|l| {
+            let v: serde_json::Value = serde_json::from_str(l).unwrap();
+            v["data"]["events_dropped_budget"].as_u64().unwrap()
+        })
+        .sum();
+    assert_eq!(total, 100);
+}
+
+/// #123 (condition 5) and the reserved name: the interval is 0 (off) or at least 60 s, and no decoy profile may
+/// be `sensor`.
+#[test]
+fn health_interval_minimum_and_reserved_profile_are_enforced_by_config() {
+    for secs in [1, 30, 59, 86_401] {
+        let e =
+            Config::parse(&format!("{BASE}[health]\nevent_interval_secs = {secs}\n")).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("health.event_interval_secs"),
+            "{secs}: {e:#}"
+        );
+    }
+    for secs in [0, 60, 300, 86_400] {
+        Config::parse(&format!("{BASE}[health]\nevent_interval_secs = {secs}\n")).unwrap();
+    }
+    // On by default every 300 s (owner decision); 0 turns it off.
+    assert_eq!(
+        Config::parse(BASE).unwrap().health.event_interval(),
+        Some(Duration::from_secs(300))
+    );
+    assert!(
+        Config::parse(&format!("{BASE}[health]\nevent_interval_secs = 0\n"))
+            .unwrap()
+            .health
+            .event_interval()
+            .is_none()
+    );
+    let telnet = format!("{BASE}profile = \"{SENSOR_WIDE}\"\n");
+    let e = Config::parse(&telnet).unwrap_err();
+    assert!(format!("{e:#}").contains("reserved"), "{e:#}");
+    let http = format!("{BASE}[http]\nprofile = \"{SENSOR_WIDE}\"\n");
+    let e = Config::parse(&http).unwrap_err();
+    assert!(format!("{e:#}").contains("reserved"), "{e:#}");
 }
