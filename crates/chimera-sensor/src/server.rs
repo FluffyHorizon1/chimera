@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chimera_event::{EndReason, Endpoint, Event, EventBody, SensorInfo, SessionRejected};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -201,4 +202,155 @@ pub(crate) fn io_end_reason(e: &std::io::Error) -> EndReason {
 pub(crate) async fn stopped(shutdown: &mut watch::Receiver<bool>) {
     // The returned guard is not `Send`; drop it here rather than hold it across an await point.
     let _ = shutdown.wait_for(|stop| *stop).await.map(drop);
+}
+
+/// Write all of `bytes` within `idle` and the session `deadline`, ending early at shutdown (#20).
+///
+/// A peer that stops reading fills the socket buffers and would otherwise block the write forever, holding a session
+/// slot and delaying sensor shutdown. A write that cannot finish in time ends the session like a read that times out.
+pub(crate) async fn write_bounded(
+    stream: &mut TcpStream,
+    bytes: &[u8],
+    idle: Duration,
+    deadline: Instant,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<(), EndReason> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(EndReason::SessionTimeout);
+    }
+    let wait = idle.min(deadline - now);
+    tokio::select! {
+        () = stopped(shutdown) => Err(EndReason::SensorShutdown),
+        written = tokio::time::timeout(wait, stream.write_all(bytes)) => match written {
+            Err(_) if Instant::now() >= deadline => Err(EndReason::SessionTimeout),
+            Err(_) => Err(EndReason::IdleTimeout),
+            Ok(Err(e)) => Err(io_end_reason(&e)),
+            Ok(Ok(())) => Ok(()),
+        },
+    }
+}
+
+/// Sleep until `until` (the failed-login delay), ending early at shutdown (#20).
+pub(crate) async fn pause_until(
+    until: Instant,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<(), EndReason> {
+    tokio::select! {
+        () = stopped(shutdown) => Err(EndReason::SensorShutdown),
+        () = tokio::time::sleep_until(until) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A connected pair whose client side never reads.
+    async fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        (server, client)
+    }
+
+    // More than any loopback socket buffers hold, so the write must stall once the peer stops reading.
+    const STALL: usize = 64 * 1024 * 1024;
+
+    #[tokio::test]
+    async fn a_peer_that_never_reads_cannot_stall_a_write_past_the_idle_timeout() {
+        let (mut server, _client) = pair().await;
+        let (_stop, mut shutdown) = watch::channel(false);
+        let bytes = vec![b'x'; STALL];
+        let started = Instant::now();
+        let r = write_bounded(
+            &mut server,
+            &bytes,
+            Duration::from_millis(300),
+            started + Duration::from_secs(60),
+            &mut shutdown,
+        )
+        .await;
+        assert_eq!(r, Err(EndReason::IdleTimeout));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn a_stalled_write_ends_at_the_session_deadline() {
+        let (mut server, _client) = pair().await;
+        let (_stop, mut shutdown) = watch::channel(false);
+        let bytes = vec![b'x'; STALL];
+        let started = Instant::now();
+        let r = write_bounded(
+            &mut server,
+            &bytes,
+            Duration::from_secs(60),
+            started + Duration::from_millis(300),
+            &mut shutdown,
+        )
+        .await;
+        assert_eq!(r, Err(EndReason::SessionTimeout));
+        let r = write_bounded(
+            &mut server,
+            b"x",
+            Duration::from_secs(60),
+            started,
+            &mut shutdown,
+        )
+        .await;
+        assert_eq!(r, Err(EndReason::SessionTimeout), "deadline already passed");
+    }
+
+    #[tokio::test]
+    async fn shutdown_ends_a_stalled_write_and_a_pause() {
+        let (mut server, _client) = pair().await;
+        let (stop, mut shutdown) = watch::channel(false);
+        let bytes = vec![b'x'; STALL];
+        let far = Instant::now() + Duration::from_secs(60);
+        let stopper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            stop.send(true).unwrap();
+            stop
+        });
+        let r = write_bounded(
+            &mut server,
+            &bytes,
+            Duration::from_secs(60),
+            far,
+            &mut shutdown,
+        )
+        .await;
+        assert_eq!(r, Err(EndReason::SensorShutdown));
+        let _stop = stopper.await.unwrap();
+        assert_eq!(
+            pause_until(far, &mut shutdown).await,
+            Err(EndReason::SensorShutdown)
+        );
+    }
+
+    #[tokio::test]
+    async fn small_writes_and_pauses_complete() {
+        let (mut server, mut client) = pair().await;
+        let (_stop, mut shutdown) = watch::channel(false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        write_bounded(
+            &mut server,
+            b"hello",
+            Duration::from_secs(5),
+            deadline,
+            &mut shutdown,
+        )
+        .await
+        .unwrap();
+        let mut buf = [0u8; 5];
+        tokio::io::AsyncReadExt::read_exact(&mut client, &mut buf)
+            .await
+            .unwrap();
+        assert_eq!(&buf, b"hello");
+        pause_until(Instant::now() + Duration::from_millis(10), &mut shutdown)
+            .await
+            .unwrap();
+    }
 }

@@ -468,3 +468,70 @@ async fn rejected_connections_are_rate_limited_per_source() {
     assert_eq!(rejected[0].reason, RejectReason::PerSourceLimit);
     assert_eq!(rejected[0].suppressed, 0);
 }
+
+/// #20: password field names hidden by percent-encoding or JSON escapes still withhold the body outside `plain`.
+#[tokio::test]
+async fn encoded_password_field_names_still_withhold_bodies() {
+    for policy in non_plain() {
+        let h = start(fast(), policy.clone()).await;
+        let form = "user=root&%70assphrase=Enc-Secret-7";
+        let json = r#"{"user":"root","\u0070asswd":"Enc-Secret-8"}"#;
+        let req = format!(
+            "POST /api/data HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\n\
+             Content-Length: {}\r\n\r\n{form}\
+             POST /api/data HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{json}",
+            form.len(),
+            json.len()
+        );
+        exchange(h.addr, req.as_bytes()).await;
+        let events = h.stop().await;
+        let all = json_lines(&events);
+        for secret in ["Enc-Secret-7", "Enc-Secret-8"] {
+            assert!(!all.contains(secret), "{policy:?}: {secret} leaked");
+        }
+        let r = requests(&events);
+        assert_eq!(r.len(), 2);
+        assert!(r.iter().all(|r| r.body.as_ref().unwrap().redacted));
+    }
+}
+
+/// #20: a head whose final empty line uses a different line ending from the header before it is still complete.
+#[tokio::test]
+async fn mixed_line_endings_end_the_head() {
+    let h = start(fast(), PasswordPolicy::Plain).await;
+    let reply = exchange(
+        h.addr,
+        b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\n\r\n",
+    )
+    .await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let events = h.stop().await;
+    assert_eq!(requests(&events).len(), 1);
+}
+
+/// #20: sensor shutdown is not held up by the failed-login delay.
+#[tokio::test]
+async fn shutdown_interrupts_the_failed_login_delay() {
+    let config = HttpConfig {
+        failure_delay_ms: 10_000,
+        ..fast()
+    };
+    let mut h = start(config, PasswordPolicy::Plain).await;
+    let mut s = TcpStream::connect(h.addr).await.unwrap();
+    s.write_all(b"GET /login?user=a&pass=b HTTP/1.1\r\nHost: x\r\n\r\n")
+        .await
+        .unwrap();
+    // session.start, http.request, auth.attempt: the session is now in the delay.
+    for _ in 0..3 {
+        h.next().await;
+    }
+    let started = std::time::Instant::now();
+    let events = h.stop().await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(end(&events).reason, EndReason::SensorShutdown);
+}

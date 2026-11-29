@@ -27,7 +27,7 @@ use uuid::Uuid;
 use crate::admission::Admission;
 use crate::capture::{self, PasswordPolicy, RawRecorder};
 use crate::config::HttpConfig;
-use crate::server::{self, Common, Decoy, io_end_reason, stopped};
+use crate::server::{self, Common, Decoy, io_end_reason, pause_until, stopped, write_bounded};
 use crate::sink::EventSink;
 
 /// Room kept for the event envelope (schema, IDs, sensor, addresses, timestamp, signature: about 1 KiB at most) when
@@ -74,17 +74,24 @@ const REDACTED: &[u8] = b"REDACTED";
 // Request parsing (pure, bounded)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Position of the end of the request head: `(head_len, separator_len)`.
+/// Position of the end of the request head: `(head_len, separator_len)`. The head ends at the first empty line,
+/// whatever mix of CR LF and bare LF line endings the client uses (#20): `\r\n\r\n`, `\n\n`, `\n\r\n` (and
+/// `\r\n\n`).
 pub fn find_head_end(buf: &[u8]) -> Option<(usize, usize)> {
-    let crlf = buf
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|p| (p, 4));
-    let lf = buf.windows(2).position(|w| w == b"\n\n").map(|p| (p, 2));
-    match (crlf, lf) {
-        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
-        (a, b) => a.or(b),
+    for (i, _) in buf.iter().enumerate().filter(|&(_, &b)| b == b'\n') {
+        let end = match &buf[i + 1..] {
+            [b'\n', ..] => i + 2,
+            [b'\r', b'\n', ..] => i + 3,
+            _ => continue,
+        };
+        let head_len = if i > 0 && buf[i - 1] == b'\r' {
+            i - 1
+        } else {
+            i
+        };
+        return Some((head_len, end - head_len));
     }
+    None
 }
 
 /// Whether `buf` could still be the start of an HTTP request: optional leading blank lines, then a method token
@@ -319,6 +326,25 @@ fn mentions_password(body: &[u8]) -> bool {
     PASS_MARKERS.iter().any(|m| contains_ignore_case(body, m))
 }
 
+/// Undo JSON `\u00XX` escapes of single bytes, leaving everything else as is, so that [`mentions_password`] sees
+/// field names written as `"\u0070assword"` (#20).
+fn json_unescape_ascii(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        if let [b'\\', b'u' | b'U', b'0', b'0', h, l, ..] = s[i..]
+            && let (Some(h), Some(l)) = (hex_val(h), hex_val(l))
+        {
+            out.push(h << 4 | l);
+            i += 6;
+        } else {
+            out.push(s[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Replace the values of password-like fields in a query string; `None` when there was none.
 fn redact_query_target(target: &[u8]) -> Option<Vec<u8>> {
     let q = target.iter().position(|&b| b == b'?')?;
@@ -505,7 +531,9 @@ impl Decoy for HttpDecoy {
         dst: Endpoint,
         shutdown: watch::Receiver<bool>,
     ) {
-        Session::new(&self, src, dst).run(stream, shutdown).await;
+        Session::new(&self, src, dst, shutdown.clone())
+            .run(stream, shutdown)
+            .await;
     }
 }
 
@@ -519,6 +547,10 @@ struct Credential {
 
 struct Session<'a> {
     decoy: &'a HttpDecoy,
+    /// End of the session's time budget; also bounds every write.
+    deadline: Instant,
+    /// Shutdown signal for writes and delays (reads use the one passed down).
+    shutdown: watch::Receiver<bool>,
     id: Uuid,
     seq: u32,
     src: Endpoint,
@@ -529,9 +561,16 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn new(decoy: &'a HttpDecoy, src: Endpoint, dst: Endpoint) -> Self {
+    fn new(
+        decoy: &'a HttpDecoy,
+        src: Endpoint,
+        dst: Endpoint,
+        shutdown: watch::Receiver<bool>,
+    ) -> Self {
         Self {
             decoy,
+            deadline: Instant::now() + decoy.config.session_timeout(),
+            shutdown,
             id: Uuid::now_v7(),
             seq: 0,
             src,
@@ -557,10 +596,8 @@ impl<'a> Session<'a> {
     }
 
     async fn send(&mut self, stream: &mut TcpStream, bytes: &[u8]) -> Step {
-        stream
-            .write_all(bytes)
-            .await
-            .map_err(|e| io_end_reason(&e))?;
+        let idle = self.decoy.config.idle_timeout();
+        write_bounded(stream, bytes, idle, self.deadline, &mut self.shutdown).await?;
         self.bytes_out += bytes.len() as u64;
         Ok(())
     }
@@ -568,7 +605,7 @@ impl<'a> Session<'a> {
     async fn run(mut self, mut stream: TcpStream, mut shutdown: watch::Receiver<bool>) {
         let decoy: &'a HttpDecoy = self.decoy;
         let started = Instant::now();
-        let deadline = started + decoy.config.session_timeout();
+        let deadline = self.deadline;
         tracing::info!(src = %self.src.ip, port = self.src.port, session = %self.id, "http: session start");
         self.emit(EventBody::SessionStart(SessionStart {
             transport: Transport::Tcp,
@@ -725,8 +762,11 @@ impl<'a> Session<'a> {
                 self.record_attempt(cred);
             }
             if !creds.is_empty() {
-                tokio::time::sleep_until((Instant::now() + cfg.failure_delay()).min(deadline))
-                    .await;
+                pause_until(
+                    (Instant::now() + cfg.failure_delay()).min(deadline),
+                    shutdown,
+                )
+                .await?;
             }
             let head_only = head.method == b"HEAD";
             self.send(
@@ -839,7 +879,11 @@ impl<'a> Session<'a> {
         // method), or any body (JSON, XML, multipart, ...) that mentions a password-like name.
         let body_has_password = creds.iter().any(|c| c.method == "http_form")
             || form_credential(body).is_some()
-            || mentions_password(body);
+            || mentions_password(body)
+            // Field names may be percent-encoded (`%70ass=`), and a form may have more fields than
+            // `form_credential` looks at (#20).
+            || mentions_password(&form_decode(body))
+            || mentions_password(&json_unescape_ascii(body));
         let target = match redact.then(|| redact_query_target(&head.target)).flatten() {
             Some(t) => capture::text_within(&t, false, MAX_TARGET_JSON),
             None => capture::text_within(&head.target, false, MAX_TARGET_JSON),
@@ -979,6 +1023,61 @@ mod tests {
         assert_eq!(find_head_end(b"GET / HTTP/1.1\r\n\r\nbody"), Some((14, 4)));
         assert_eq!(find_head_end(b"GET / HTTP/1.0\n\n"), Some((14, 2)));
         assert_eq!(find_head_end(b"GET / HTTP/1.1\r\nHost: a\r\n"), None);
+    }
+
+    #[test]
+    fn finds_head_end_with_mixed_line_endings() {
+        // #20: the empty line may follow a header line ended differently.
+        assert_eq!(
+            find_head_end(b"GET / HTTP/1.1\r\nHost: a\n\r\nrest"),
+            Some((23, 3))
+        );
+        assert_eq!(
+            find_head_end(b"GET / HTTP/1.1\r\nHost: a\r\n\nrest"),
+            Some((23, 3))
+        );
+        assert_eq!(
+            find_head_end(b"GET / HTTP/1.1\nHost: a\r\n\r\n"),
+            Some((22, 4))
+        );
+        // A lone CR is not a line ending, and a buffer ending in a partial terminator is not complete.
+        assert_eq!(find_head_end(b"GET / HTTP/1.1\r\r\n"), None);
+        assert_eq!(find_head_end(b"GET / HTTP/1.1\r\n\r"), None);
+        assert_eq!(find_head_end(b""), None);
+        // Whatever the endings, the head parses to the same request.
+        for raw in [
+            &b"GET / HTTP/1.1\r\nHost: a\n\r\n"[..],
+            b"GET / HTTP/1.1\r\nHost: a\r\n\n",
+        ] {
+            let (len, _) = find_head_end(raw).unwrap();
+            let head = parse_head(&raw[..len], 8).unwrap();
+            assert_eq!(head.headers, vec![(b"Host".to_vec(), b"a".to_vec())]);
+        }
+    }
+
+    #[test]
+    fn percent_encoded_password_names_are_detected() {
+        // #20: `mentions_password` on the decoded form catches what the raw bytes hide.
+        let body = b"user=root&%70assphrase=x";
+        assert!(!mentions_password(body));
+        assert!(mentions_password(&form_decode(body)));
+    }
+
+    #[test]
+    fn json_escaped_password_names_are_detected() {
+        let body = br#"{"user":"root","\u0070ass\u0077ord":"x"}"#;
+        assert!(!mentions_password(body));
+        assert_eq!(
+            json_unescape_ascii(body),
+            br#"{"user":"root","password":"x"}"#.to_vec()
+        );
+        assert!(mentions_password(&json_unescape_ascii(body)));
+        // Incomplete or non-ASCII escapes are kept literally; nothing panics at the end of the input.
+        assert_eq!(json_unescape_ascii(br"\u00"), br"\u00".to_vec());
+        assert_eq!(
+            json_unescape_ascii(br"\u00zz\u2603"),
+            br"\u00zz\u2603".to_vec()
+        );
     }
 
     #[test]

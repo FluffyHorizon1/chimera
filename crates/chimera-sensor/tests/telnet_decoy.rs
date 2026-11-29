@@ -525,3 +525,29 @@ async fn spool_writes_parseable_json_lines() {
         Some("\"quoted\"\x1b[31m")
     );
 }
+
+/// #20: sensor shutdown is not held up by the failed-login delay.
+#[tokio::test]
+async fn shutdown_interrupts_the_failed_login_delay() {
+    let config = TelnetConfig {
+        failure_delay_ms: 10_000,
+        ..fast_config()
+    };
+    let mut h = start(config, PasswordPolicy::Plain).await;
+    let mut s = TcpStream::connect(h.addr).await.unwrap();
+    let mut seen = Vec::new();
+    read_until(&mut s, &mut seen, b"login: ").await;
+    s.write_all(b"root\r\nsecret\r\n").await.unwrap();
+    // session.start, auth.attempt: the session is now in the delay.
+    for _ in 0..2 {
+        h.next().await;
+    }
+    let started = std::time::Instant::now();
+    let events = h.stop().await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(session_end(&events).reason, EndReason::SensorShutdown);
+}
