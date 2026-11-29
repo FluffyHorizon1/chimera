@@ -57,9 +57,23 @@ pub fn format_rfc3339_millis(t: Timestamp) -> String {
     )
 }
 
-/// Parse an RFC 3339 timestamp (any precision, any offset) and convert it to UTC.
+/// Parse an RFC 3339 timestamp (any precision, any offset) and convert it to UTC. The UTC equivalent must be in
+/// years 0000 to 9999, the range RFC 3339 can write, so that every accepted timestamp re-serialises as a valid `ts`:
+/// `9999-12-31T23:59:59-01:00` (year 10000 in UTC) and `0000-01-01T00:00:00+01:00` (year -1) are errors, never a
+/// panic or an invalid re-serialisation (both found by fuzzing, #29).
 pub fn parse_rfc3339(text: &str) -> Result<Timestamp, time::error::Parse> {
-    OffsetDateTime::parse(text, &Rfc3339).map(|t| t.to_offset(UtcOffset::UTC))
+    let invalid = |what| {
+        time::error::Parse::ParseFromDescription(
+            time::error::ParseFromDescription::InvalidComponent(what),
+        )
+    };
+    let t = OffsetDateTime::parse(text, &Rfc3339)?
+        .checked_to_offset(UtcOffset::UTC)
+        .ok_or(invalid("offset"))?;
+    if !(0..=9999).contains(&t.year()) {
+        return Err(invalid("year"));
+    }
+    Ok(t)
 }
 
 /// `YYYY-MM-DD`.
@@ -125,6 +139,34 @@ pub fn format_http_date(t: Timestamp) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression (fuzzing, #29): an offset that moves the UTC equivalent out of range used to panic.
+    #[test]
+    fn out_of_range_utc_equivalents_are_errors_not_panics() {
+        for text in [
+            "9999-12-31T23:59:50-08:50",
+            "9999-12-31T23:59:59-00:01",
+            "9999-12-31T12:00:00.000-23:59",
+            // Year -1 in UTC: not writable as RFC 3339.
+            "0000-01-01T00:00:26+01:00",
+            "0000-01-01T00:00:00.000+00:01",
+        ] {
+            assert!(parse_rfc3339(text).is_err(), "{text}");
+        }
+        // The extremes themselves still parse.
+        assert_eq!(
+            format_rfc3339_millis(ts("9999-12-31T23:59:59.999Z")),
+            "9999-12-31T23:59:59.999Z"
+        );
+        assert_eq!(
+            format_rfc3339_millis(ts("9999-12-31T23:59:59+00:00")),
+            "9999-12-31T23:59:59.000Z"
+        );
+        assert_eq!(
+            format_rfc3339_millis(ts("0000-01-01T00:00:00Z")),
+            "0000-01-01T00:00:00.000Z"
+        );
+    }
 
     fn ts(s: &str) -> Timestamp {
         parse_rfc3339(s).unwrap()

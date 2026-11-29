@@ -1,0 +1,9 @@
+[sensor]
+name = "lab-sensor-01"
+deployment_id = "scs-lab"
+tenant = "scs"
+environment = "lab"
+[capture]
+password = "none"
+[telnet]
+[http]

@@ -1,0 +1,4 @@
+GET http://user:secret@example.test/%70ass?token=abc HTTP/1.1
+Host: example.test
+X-Api-Key: k
+

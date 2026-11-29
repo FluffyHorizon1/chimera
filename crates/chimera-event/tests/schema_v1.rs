@@ -150,3 +150,13 @@ fn published_examples_round_trip_ts_byte_for_byte() {
     }
     assert!(seen >= 5, "expected the published examples, saw {seen}");
 }
+
+/// Regression (fuzzing, #29): a `ts` whose UTC equivalent is out of range is a parse error, not a panic.
+#[test]
+fn out_of_range_ts_offset_is_rejected_without_panicking() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/examples");
+    let text = std::fs::read_to_string(format!("{dir}/session.start.json")).unwrap();
+    let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    value["ts"] = "9999-12-31T23:59:50-08:50".into();
+    assert!(chimera_event::Event::from_json(&value.to_string()).is_err());
+}
