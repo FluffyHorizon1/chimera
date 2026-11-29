@@ -251,6 +251,9 @@ Issues: #42–#49 (label `M6 Packaging & release-ready`).
 | Issue | Decision |
 | --- | --- |
 | #12 Severity escalation | `high` events from several decoys escalate to a `critical` incident through the SIEM's coordinated-attack rule. Sensors never emit `critical` themselves. |
+| #8 SIEM contract | Field set accepted (including `http.request`). No severity on the wire; the SIEM assigns it on mapping. Limits: 64 KiB per event, 256 KiB and 32 records per batch. No application ACK; a corrupt envelope drops the batch, bad or unknown records in a valid batch are skipped. Producers write credential mode `none`, never `omit`. A **required** `tenant` field is added to the schema. |
+| #57 Event signatures | **Required** per-event, per-sensor signatures (Ed25519, key tied to `sensor_id`) before production ingest, on top of mTLS and HMAC. |
+| SIEM plaintext handling | The SIEM strips plaintext password fields at ingest and still raises the alert. |
 | #13 Sensor identity | Each sensor generates a random UUID `sensor_id` on first run, persists it, and carries an operator-set display name. The SIEM `device_id` maps to `sensor_id` at enrolment, never derived from hostname or IP. |
 | #24 Credential capture | Default is a keyed hash (HMAC-SHA256 with a per-deployment key, plus length). `none` is supported. `plain` needs explicit opt-in and logs a startup warning. |
 | #39 Data protection | Captured IPs and credentials are personal data. Default spool retention 30 days, with data minimisation. A DPIA is completed before any pilot that touches third-party traffic. The project owner's organisation is controller for its own sensors and processor for customer-hosted ones. |
