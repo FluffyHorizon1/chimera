@@ -70,8 +70,14 @@ Crates:
 - `chimera-event` defines the event schema. It has no I/O and is shared by the sensor, shipper, collector and any
   SIEM-side adapter.
 - `chimera-sensor` contains the decoys, the spool writer, retention, configuration and the `chimera-sensor` binary.
-- Later: `chimera-ship`, the shipper and collector protocol, and `chimera-siem`, the adapter to the SecureSeaHorse
-  agent protocol.
+- `chimera-ship` contains the spool reader, durable cursor, batching and the `chimera-ship` binary. It connects
+  outbound only, to one configured endpoint, and is disabled by default. The SIEM adapter is a transport module
+  inside `chimera-ship` (behind a connector/session seam) that speaks the SecureSeaHorse agent protocol over message
+  type `0x0D`; it is not a separate crate. A future SCS collector transport would be a second implementation of the
+  same seam.
+
+The layout, dependency direction and the spool-to-shipper boundary are recorded in
+[ADR 0001: crate layout](adr/0001-crate-layout.md). Operator notes for shipping are in [SHIPPING.md](SHIPPING.md).
 
 The sensor writes to a local spool first, so a network or collector outage never loses data or stalls a decoy.
 

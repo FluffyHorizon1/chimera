@@ -15,9 +15,9 @@ money. Contributors prepare options and evidence for those items; they do not ca
 
 | Area | State on `main` |
 | --- | --- |
-| Crates | `chimera-event` (schema types, no I/O) and `chimera-sensor` (decoys, spool, config, binary). Rust 2024, `unsafe_code` forbidden. |
+| Crates | `chimera-event` (schema types, no I/O), `chimera-sensor` (decoys, spool, config, binary) and `chimera-ship` (outbound-only shipper, off by default; #7, PR #60). Layout in [ADR 0001](adr/0001-crate-layout.md). Rust 2024, `unsafe_code` forbidden. |
 | Decoys | Low-interaction **Telnet** and **HTTP admin-panel** decoys behind a shared decoy server (HTTP re-landed in #52). |
-| Event schema | `chimera.event/1`: Rust types, Markdown spec and one example. No machine-readable JSON Schema yet. |
+| Event schema | `chimera.event/1`: Rust types, Markdown spec, JSON Schema and one example per kind (PR #56). Provisional until SIEM review of the `tenant` and signature fields (#8). |
 | Storage | Local JSON Lines spool, one file per UTC day, owner-only permissions on Unix, daily size cap, retention pruning. |
 | Config | TOML, validated at load (`check-config`), loopback defaults, documented by example file only. |
 | Logging | `tracing` with `RUST_LOG` filter, human-readable format only. No metrics. |
@@ -25,7 +25,7 @@ money. Contributors prepare options and evidence for those items; they do not ca
 | CI | GitHub Actions: rustfmt, clippy (`-D warnings`), tests on Ubuntu and Windows, cargo-audit and cargo-deny (#50). All six are required checks on `main`. |
 | Docs | README, CONTRIBUTING, DESIGN (safety model, GDPR, phases, open questions), EVENT_SCHEMA. |
 | Packaging | None: no release profile, container image, service unit, SBOM or release workflow. |
-| SIEM integration | Designed, not built. The SIEM reserved message type 0x0D (`MSG_DECEPTION`) for Chimera events ([FluffyHorizon1/SecureSeaHorseSIEM#28](https://github.com/FluffyHorizon1/SecureSeaHorseSIEM/issues/28)). |
+| SIEM integration | `chimera-ship` sends batches over message type 0x0D within the agreed limits (PR #60); the SIEM-side handler is not shipped yet. The SIEM reserved message type 0x0D (`MSG_DECEPTION`) for Chimera events ([FluffyHorizon1/SecureSeaHorseSIEM#28](https://github.com/FluffyHorizon1/SecureSeaHorseSIEM/issues/28)). |
 
 ## 2. Architecture (target)
 
@@ -42,15 +42,14 @@ money. Contributors prepare options and evidence for those items; they do not ca
                     SecureSeaHorse SIEM (client) ◄── model outputs
 ```
 
-Target crate layout (agreed in the M0 crate-layout issue):
+Crate layout (agreed in #7, [ADR 0001](adr/0001-crate-layout.md)):
 
 | Crate | Role |
 | --- | --- |
 | `chimera-event` | Schema types, JSON Schema, validation helpers. No I/O. Shared by every component. |
 | `chimera-sensor` | Binary: config, decoy server, spool, metrics, logging. |
 | decoy modules (`telnet`, `http`, later `ssh`) | Protocol state machines, kept I/O-light so they can be fuzzed directly. Split into their own crate(s) if the layout issue decides so. |
-| `chimera-ship` (later) | Shipper and collector protocol. |
-| `chimera-siem` (later) | Adapter to the SecureSeaHorse ingest path. |
+| `chimera-ship` | Shipper binary: spool reader, durable cursor, batching. The SecureSeaHorse adapter is a transport module inside it, not a separate crate (ADR 0001). |
 
 ## 3. Decoy types
 
