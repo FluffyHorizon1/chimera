@@ -8,6 +8,9 @@ spool/
 *.jsonl
 chimera.toml
 !chimera.example.toml
+chimera-ship.toml
+!chimera-ship.example.toml
+ship-state/
 
 # Editors and OS
 .idea/

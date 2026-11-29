@@ -1,0 +1,348 @@
+//! Test-only helpers: an in-process mock of the SecureSeaHorse agent port and throwaway PKI.
+//!
+//! The mock follows `handle_client_ssl` in the SIEM's `server/src/server.cpp`: mutual TLS with a required client
+//! certificate, a session HMAC key from the TLS exporter (label `SEAHORSE_SIEM_HMAC_V1` plus NUL, no context),
+//! frames read strictly in order, payloads over 1 MiB drop the connection, a payload whose HMAC fails is dropped
+//! and the stream continues, heartbeat pings are answered with the payload echoed in a signed pong. On top of that
+//! it parses `MSG_DECEPTION` batches and checks the SIEM's limits (64 KiB per record, 256 KiB and 32 records per
+//! batch). All certificates and keys are generated at test time and exist only in a temporary directory.
+#![allow(dead_code, clippy::unwrap_used)]
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use chimera_ship::batch;
+use chimera_ship::config::{Config, ShipConfig, SiemConfig};
+use chimera_ship::frame::{
+    self, HEADER_LEN, MSG_DECEPTION, MSG_HEARTBEAT_PING, MSG_HEARTBEAT_PONG, SessionKey,
+};
+use rcgen::{
+    BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa,
+    KeyPair, KeyUsagePurpose,
+};
+use rustls::RootCertStore;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::WebPkiClientVerifier;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
+
+pub const SERVER_NAME: &str = "siem.test";
+pub const DEVICE_ID: i32 = 7001;
+
+/// A throwaway CA with one server and one client certificate, written as PEM files. TEST-ONLY material.
+pub struct Pki {
+    pub dir: tempfile::TempDir,
+    pub ca_file: PathBuf,
+    pub server_cert_pem: String,
+    pub server_key_pem: String,
+    pub client_cert_file: PathBuf,
+    pub client_key_file: PathBuf,
+}
+
+fn ca() -> CertifiedIssuer<'static, KeyPair> {
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "chimera test-only CA");
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap()
+}
+
+fn leaf(
+    ca: &CertifiedIssuer<'static, KeyPair>,
+    names: Vec<String>,
+    cn: &str,
+    eku: ExtendedKeyUsagePurpose,
+) -> (String, String) {
+    let mut params = CertificateParams::new(names).unwrap();
+    params.distinguished_name.push(DnType::CommonName, cn);
+    params.extended_key_usages = vec![eku];
+    let key = KeyPair::generate().unwrap();
+    let cert = params.signed_by(&key, ca).unwrap();
+    (cert.pem(), key.serialize_pem())
+}
+
+impl Pki {
+    pub fn generate() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = ca();
+        let (server_cert_pem, server_key_pem) = leaf(
+            &ca,
+            vec![SERVER_NAME.into()],
+            "test-only SIEM server",
+            ExtendedKeyUsagePurpose::ServerAuth,
+        );
+        let (client_pem, client_key) = leaf(
+            &ca,
+            vec![],
+            "test-only chimera-ship",
+            ExtendedKeyUsagePurpose::ClientAuth,
+        );
+        let ca_file = dir.path().join("test-only-ca.pem");
+        let client_cert_file = dir.path().join("test-only-client.pem");
+        let client_key_file = dir.path().join("test-only-client.key");
+        std::fs::write(&ca_file, ca.pem()).unwrap();
+        std::fs::write(&client_cert_file, client_pem).unwrap();
+        std::fs::write(&client_key_file, client_key).unwrap();
+        Self {
+            dir,
+            ca_file,
+            server_cert_pem,
+            server_key_pem,
+            client_cert_file,
+            client_key_file,
+        }
+    }
+
+    /// A client certificate from an unrelated CA, for refusal tests. Returns (cert file, key file).
+    pub fn foreign_client(&self) -> (PathBuf, PathBuf) {
+        let other = ca();
+        let (pem, key) = leaf(
+            &other,
+            vec![],
+            "test-only stranger",
+            ExtendedKeyUsagePurpose::ClientAuth,
+        );
+        let c = self.dir.path().join("test-only-foreign.pem");
+        let k = self.dir.path().join("test-only-foreign.key");
+        std::fs::write(&c, pem).unwrap();
+        std::fs::write(&k, key).unwrap();
+        (c, k)
+    }
+}
+
+#[derive(Default)]
+pub struct Behaviour {
+    /// Accept TCP and close it at once, this many times.
+    pub reject_connections: usize,
+    /// After reading a batch, close the connection without answering the following ping, this many times.
+    pub drop_after_batch: usize,
+    /// Sign pongs with an all-zero key, as a SIEM with HMAC disabled or failed key derivation does.
+    pub zero_key: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReceivedBatch {
+    pub device_id: i32,
+    pub batch_seq: u64,
+    pub records: Vec<String>,
+    pub payload_len: usize,
+}
+
+#[derive(Default)]
+pub struct MockState {
+    pub behaviour: Mutex<Behaviour>,
+    pub batches: Mutex<Vec<ReceivedBatch>>,
+    pub tcp_accepts: AtomicUsize,
+    pub tls_sessions: AtomicUsize,
+    pub hmac_failures: AtomicUsize,
+    pub limit_violations: AtomicUsize,
+}
+
+impl MockState {
+    pub fn records(&self) -> Vec<String> {
+        self.batches
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|b| b.records.clone())
+            .collect()
+    }
+}
+
+pub struct MockSiem {
+    pub port: u16,
+    pub state: Arc<MockState>,
+}
+
+impl MockSiem {
+    pub async fn start(pki: &Pki) -> Self {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut roots = RootCertStore::empty();
+        for c in CertificateDer::pem_file_iter(&pki.ca_file).unwrap() {
+            roots.add(c.unwrap()).unwrap();
+        }
+        let verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+                .build()
+                .unwrap();
+        let chain = vec![CertificateDer::from_pem_slice(pki.server_cert_pem.as_bytes()).unwrap()];
+        let key = PrivateKeyDer::from_pem_slice(pki.server_key_pem.as_bytes()).unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(chain, key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = Arc::new(MockState::default());
+        let st = state.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                st.tcp_accepts.fetch_add(1, Ordering::SeqCst);
+                {
+                    let mut b = st.behaviour.lock().unwrap();
+                    if b.reject_connections > 0 {
+                        b.reject_connections -= 1;
+                        drop(tcp);
+                        continue;
+                    }
+                }
+                let acceptor = acceptor.clone();
+                let st = st.clone();
+                tokio::spawn(async move {
+                    let _ = serve(acceptor, tcp, st).await;
+                });
+            }
+        });
+        Self { port, state }
+    }
+
+    pub fn config(&self, pki: &Pki, spool_dir: PathBuf, state_dir: PathBuf) -> Config {
+        Config {
+            ship: ShipConfig {
+                enabled: true,
+                spool_dir,
+                state_dir,
+                device_id: DEVICE_ID,
+                poll_interval_ms: 20,
+                connect_timeout_secs: 5,
+                ack_timeout_secs: 5,
+                backoff_initial_ms: 10,
+                backoff_max_ms: 50,
+                ..ShipConfig::default()
+            },
+            siem: Some(SiemConfig {
+                host: "127.0.0.1".into(),
+                port: self.port,
+                server_name: Some(SERVER_NAME.into()),
+                ca_file: pki.ca_file.clone(),
+                client_cert_file: pki.client_cert_file.clone(),
+                client_key_file: pki.client_key_file.clone(),
+                cert_pin_sha256: None,
+            }),
+        }
+    }
+}
+
+async fn serve(
+    acceptor: TlsAcceptor,
+    tcp: tokio::net::TcpStream,
+    st: Arc<MockState>,
+) -> std::io::Result<()> {
+    let mut tls = acceptor.accept(tcp).await?;
+    st.tls_sessions.fetch_add(1, Ordering::SeqCst);
+    let derived = tls
+        .get_ref()
+        .1
+        .export_keying_material([0u8; 32], frame::EKM_LABEL, None)
+        .map_err(std::io::Error::other)?;
+    let verify_key = SessionKey::new(derived);
+    let pong_key = if st.behaviour.lock().unwrap().zero_key {
+        SessionKey::new([0u8; 32])
+    } else {
+        SessionKey::new(derived)
+    };
+    let mut drop_next_ping = false;
+    loop {
+        let mut head = [0u8; HEADER_LEN];
+        tls.read_exact(&mut head).await?;
+        let Ok(header) = frame::decode_header(&head) else {
+            return Ok(()); // bad magic / version / oversize: the SIEM drops the client
+        };
+        let mut payload = vec![0u8; header.payload_len as usize];
+        tls.read_exact(&mut payload).await?;
+        let zero = st.behaviour.lock().unwrap().zero_key;
+        if !payload.is_empty() && !zero && !frame::verify(&verify_key, &header, &payload) {
+            st.hmac_failures.fetch_add(1, Ordering::SeqCst);
+            continue;
+        }
+        match header.msg_type {
+            MSG_DECEPTION => {
+                match batch::decode(&payload) {
+                    Ok(b) => {
+                        if b.records.len() > 32
+                            || payload.len() > 256 * 1024
+                            || b.records.iter().any(|r| r.len() > 64 * 1024)
+                        {
+                            st.limit_violations.fetch_add(1, Ordering::SeqCst);
+                        }
+                        st.batches.lock().unwrap().push(ReceivedBatch {
+                            device_id: b.header.device_id,
+                            batch_seq: b.header.batch_seq,
+                            records: b.records,
+                            payload_len: payload.len(),
+                        });
+                    }
+                    Err(_) => {
+                        st.limit_violations.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                let mut b = st.behaviour.lock().unwrap();
+                if b.drop_after_batch > 0 {
+                    b.drop_after_batch -= 1;
+                    drop_next_ping = true;
+                }
+            }
+            MSG_HEARTBEAT_PING => {
+                if drop_next_ping {
+                    return Ok(()); // connection lost after the batch was read, before the pong
+                }
+                if payload.len() >= frame::HEARTBEAT_LEN {
+                    let pong = frame::encode(&pong_key, MSG_HEARTBEAT_PONG, &payload)
+                        .map_err(std::io::Error::other)?;
+                    tls.write_all(&pong).await?;
+                    tls.flush().await?;
+                }
+            }
+            _ => {} // "Unknown v2 msg_type": skipped, stream stays in sync
+        }
+    }
+}
+
+/// A valid `chimera.event/1` record (from the published example) with a fresh `event_id`, as one compact line.
+pub fn event_line(seq: u32) -> String {
+    let mut v: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../schemas/examples/auth.attempt.json"
+    ))
+    .unwrap();
+    v["event_id"] = uuid::Uuid::now_v7().to_string().into();
+    v["seq"] = seq.into();
+    serde_json::to_string(&v).unwrap()
+}
+
+pub fn append(spool: &std::path::Path, file: &str, lines: &[String]) {
+    use std::io::Write;
+    std::fs::create_dir_all(spool).unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(spool.join(file))
+        .unwrap();
+    for l in lines {
+        f.write_all(l.as_bytes()).unwrap();
+        f.write_all(b"\n").unwrap();
+    }
+}
+
+/// Poll `cond` until it holds or `secs` pass.
+pub async fn wait_until(secs: u64, mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    cond()
+}

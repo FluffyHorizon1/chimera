@@ -63,6 +63,28 @@ pub const MSG_DECEPTION: u8 = 0x0D;
 /// records.
 pub const MAX_EVENT_BYTES: usize = 64 * 1024;
 
+/// Naming of the sensor's local JSON Lines spool files, shared by the spool writer (`chimera-sensor`) and the shipper
+/// (`chimera-ship`) so neither depends on the other. Pure functions, no I/O.
+pub mod spool {
+    use chrono::NaiveDate;
+
+    /// File-name prefix of a daily spool file.
+    pub const FILE_PREFIX: &str = "events-";
+    /// File-name suffix of a daily spool file.
+    pub const FILE_SUFFIX: &str = ".jsonl";
+
+    /// `events-YYYY-MM-DD.jsonl` for the given UTC date. Names sort in date order.
+    pub fn file_name(date: NaiveDate) -> String {
+        format!("{FILE_PREFIX}{}{FILE_SUFFIX}", date.format("%Y-%m-%d"))
+    }
+
+    /// The UTC date of a spool file name, or `None` if the name does not follow the scheme.
+    pub fn parse_file_name(name: &str) -> Option<NaiveDate> {
+        let date = name.strip_prefix(FILE_PREFIX)?.strip_suffix(FILE_SUFFIX)?;
+        NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()
+    }
+}
+
 /// Why a JSON record could not be read as a supported [`Event`].
 #[derive(Debug)]
 pub enum ParseError {
