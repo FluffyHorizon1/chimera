@@ -250,15 +250,13 @@ Issues: #42–#49 (label `M6 Packaging & release-ready`).
 
 | Issue | Decision |
 | --- | --- |
+| #12 Severity escalation | `high` events from several decoys escalate to a `critical` incident through the SIEM's coordinated-attack rule. Sensors never emit `critical` themselves. |
 | #13 Sensor identity | Each sensor generates a random UUID `sensor_id` on first run, persists it, and carries an operator-set display name. The SIEM `device_id` maps to `sensor_id` at enrolment, never derived from hostname or IP. |
 | #24 Credential capture | Default is a keyed hash (HMAC-SHA256 with a per-deployment key, plus length). `none` is supported. `plain` needs explicit opt-in and logs a startup warning. |
 | #39 Data protection | Captured IPs and credentials are personal data. Default spool retention 30 days, with data minimisation. A DPIA is completed before any pilot that touches third-party traffic. The project owner's organisation is controller for its own sensors and processor for customer-hosted ones. |
-| #40 Licence | Keep the existing licence if permissive; otherwise Apache-2.0 (see #40 for the outcome). |
+| #40 Licence | Keep the existing Secured Cyber Solutions proprietary licence (closed). |
 | #48 First release | v0.1.0 as a GitHub pre-release only after M0–M2 close, with binaries, SBOM and checksums. No crates.io or other registries yet. The project owner publishes; automation creates drafts only (#46). |
 | #49 Pilot and exposure | No internet exposure until M2 and M5 close. First pilot on an isolated lab server with outbound egress blocked, a non-root service account and a 2-week review; the project owner signs off before go-live. #49 stays open as the gate. |
-
-Pending: whether `high` events from several decoys should trigger the SIEM's coordinated-attack escalation
-(recommended: yes), tracked in #12.
 
 ## 8. Owner decisions: repository settings
 
