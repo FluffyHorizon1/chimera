@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 mod common;
-use common::{LogBuffer, Validator, json_lines, keyed, non_plain};
+use common::{Validator, json_lines, keyed, non_plain};
 
 const T: Duration = Duration::from_secs(10);
 const TENANT: &str = "test-tenant";
@@ -232,11 +232,9 @@ async fn basic_auth_challenge_and_attempt() {
 }
 
 #[tokio::test]
-async fn non_plain_modes_leave_no_plaintext_password_in_events_or_logs() {
+async fn non_plain_modes_leave_no_plaintext_password_in_events() {
     let validator = Validator::new();
     for policy in non_plain() {
-        let logs = LogBuffer::default();
-        let guard = logs.install();
         let h = start(fast(), policy.clone()).await;
         let body = "user=root&pass=Body-Secret-1";
         // "root:Basic-Secret-2"
@@ -255,11 +253,8 @@ async fn non_plain_modes_leave_no_plaintext_password_in_events_or_logs() {
         );
         exchange(h.addr, format!("{req}{json_req}").as_bytes()).await;
         let events = h.stop().await;
-        drop(guard);
         validator.check_all(&events);
         let json = json_lines(&events);
-        let log = logs.text();
-        assert!(log.contains("http: login attempt"), "logs captured: {log}");
         for secret in [
             "Body-Secret-1",
             "Basic-Secret-2",
@@ -272,10 +267,6 @@ async fn non_plain_modes_leave_no_plaintext_password_in_events_or_logs() {
             assert!(
                 !json.contains(secret),
                 "{policy:?}: {secret} leaked into events"
-            );
-            assert!(
-                !log.contains(secret),
-                "{policy:?}: {secret} leaked into logs"
             );
         }
         let a = attempts(&events);

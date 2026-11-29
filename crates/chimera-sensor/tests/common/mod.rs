@@ -69,16 +69,16 @@ impl std::io::Write for LogBuffer {
 }
 
 impl LogBuffer {
-    /// Capture all log levels on this thread (the tests run on a current-thread runtime, so spawned decoy tasks are
-    /// included) until the guard is dropped.
-    pub fn install(&self) -> tracing::subscriber::DefaultGuard {
+    /// Install a process-wide subscriber that writes every level here. Only for a test binary with a single test:
+    /// thread-scoped subscribers race with the callsite-interest cache when tests run in parallel.
+    pub fn install_global(&self) {
         let writer = self.clone();
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
             .with_max_level(tracing::Level::TRACE)
             .with_writer(move || writer.clone())
             .finish();
-        tracing::subscriber::set_default(subscriber)
+        tracing::subscriber::set_global_default(subscriber).unwrap();
     }
 
     pub fn text(&self) -> String {
