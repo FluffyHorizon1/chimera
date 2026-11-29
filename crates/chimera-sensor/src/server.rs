@@ -1,9 +1,8 @@
 //! The accept loop and connection admission shared by all decoys.
 
-use std::collections::HashMap;
 use std::future::Future;
-use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chimera_event::{EndReason, Endpoint, Event, EventBody, SensorInfo, SessionRejected};
@@ -13,13 +12,10 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::limits::{ConnectionLimiter, lock};
+use crate::admission::{Admission, json_line_len};
+use crate::config::LimitsConfig;
+use crate::limits::ConnectionLimiter;
 use crate::sink::EventSink;
-
-/// While a source keeps being rejected, at most one `session.rejected` event per source is emitted per window.
-pub const REJECT_WINDOW: Duration = Duration::from_secs(60);
-/// Sources tracked for rejection rate limiting; the table is bounded so a wide flood cannot grow memory.
-const REJECT_TRACKED: usize = 4096;
 
 /// State every decoy shares with the accept loop.
 pub struct Common {
@@ -28,10 +24,14 @@ pub struct Common {
     pub sensor: SensorInfo,
     pub sink: EventSink,
     limiter: ConnectionLimiter,
-    rejections: RejectionLog,
+    admission: Arc<Admission>,
+    /// Events this decoy dropped because their source's event budget was exhausted.
+    budget_dropped: AtomicU64,
 }
 
 impl Common {
+    /// Per-decoy limits, with a private sensor-wide [`Admission`] built from the default [`LimitsConfig`]. The sensor
+    /// replaces it with its shared one via [`Common::set_admission`].
     pub fn new(
         tenant: String,
         sensor: SensorInfo,
@@ -44,8 +44,36 @@ impl Common {
             sensor,
             sink,
             limiter: ConnectionLimiter::new(max_sessions, max_sessions_per_source),
-            rejections: RejectionLog::default(),
+            admission: Arc::new(Admission::new(&LimitsConfig::default())),
+            budget_dropped: AtomicU64::new(0),
         }
+    }
+
+    /// Use a (shared) sensor-wide admission controller.
+    pub fn set_admission(&mut self, admission: Arc<Admission>) {
+        self.admission = admission;
+    }
+
+    pub fn admission(&self) -> &Arc<Admission> {
+        &self.admission
+    }
+
+    /// Queue a session event, charging it to its source's event budget; over-budget events are dropped and counted.
+    pub fn emit(&self, event: Event) {
+        let bytes = json_line_len(&event);
+        if self
+            .admission
+            .charge_event(event.src.ip, bytes, Instant::now())
+        {
+            self.sink.emit(event);
+        } else {
+            self.budget_dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Events this decoy dropped because of event budgets.
+    pub fn budget_dropped(&self) -> u64 {
+        self.budget_dropped.load(Ordering::Relaxed)
     }
 }
 
@@ -105,19 +133,38 @@ fn admit<D: Decoy>(
     sessions: &mut JoinSet<()>,
 ) {
     let common = decoy.common();
-    match common.limiter.try_acquire(src.ip) {
-        Ok(guard) => {
+    let now = Instant::now();
+    // Sensor-wide per-source checks first (rate, budget, concurrency), then the decoy's own limits. Both guards are
+    // held for the session; a rejection drops the connection without reading or writing anything.
+    let admitted = common
+        .admission
+        .admit(src.ip, now)
+        .and_then(|sensor_guard| {
+            common
+                .limiter
+                .try_acquire(src.ip)
+                .map(|decoy_guard| (sensor_guard, decoy_guard))
+        });
+    match admitted {
+        Ok(guards) => {
             let decoy = Arc::clone(decoy);
             let shutdown = shutdown.clone();
             sessions.spawn(async move {
-                let _guard = guard;
+                let _guards = guards;
                 decoy.session(stream, src, dst, shutdown).await;
             });
         }
         Err(reason) => {
             drop(stream);
-            if let Some(suppressed) = common.rejections.record(src.ip, Instant::now()) {
-                tracing::debug!(src = %src.ip, ?reason, suppressed, "connection rejected");
+            if let Some(report) = common.admission.record_rejection(src.ip, now) {
+                tracing::debug!(
+                    src = %src.ip,
+                    ?reason,
+                    suppressed = report.suppressed,
+                    events_dropped = report.events_dropped,
+                    "connection rejected"
+                );
+                // Not charged to the source's event budget: these reports are rate-limited separately.
                 common.sink.emit(Event::new(
                     common.tenant.clone(),
                     common.sensor.clone(),
@@ -125,7 +172,11 @@ fn admit<D: Decoy>(
                     0,
                     src,
                     dst,
-                    EventBody::SessionRejected(SessionRejected { reason, suppressed }),
+                    EventBody::SessionRejected(SessionRejected {
+                        reason,
+                        suppressed: report.suppressed,
+                        events_dropped: report.events_dropped,
+                    }),
                 ));
             }
         }
@@ -150,67 +201,4 @@ pub(crate) fn io_end_reason(e: &std::io::Error) -> EndReason {
 pub(crate) async fn stopped(shutdown: &mut watch::Receiver<bool>) {
     // The returned guard is not `Send`; drop it here rather than hold it across an await point.
     let _ = shutdown.wait_for(|stop| *stop).await.map(drop);
-}
-
-/// Rate-limits `session.rejected` events per source address.
-#[derive(Default)]
-pub struct RejectionLog {
-    sources: Mutex<HashMap<IpAddr, (Instant, u64)>>,
-}
-
-impl RejectionLog {
-    /// Record a rejection. Returns `Some(suppressed)` when an event should be emitted now, where `suppressed` counts
-    /// the rejections of this source that were not reported since its previous event.
-    pub fn record(&self, ip: IpAddr, now: Instant) -> Option<u64> {
-        let mut sources = lock(&self.sources);
-        if let Some((last, suppressed)) = sources.get_mut(&ip) {
-            if now.duration_since(*last) < REJECT_WINDOW {
-                *suppressed += 1;
-                return None;
-            }
-            let reported = std::mem::take(suppressed);
-            *last = now;
-            return Some(reported);
-        }
-        if sources.len() >= REJECT_TRACKED {
-            sources.retain(|_, (last, _)| now.duration_since(*last) < REJECT_WINDOW);
-            if sources.len() >= REJECT_TRACKED {
-                sources.clear();
-            }
-        }
-        sources.insert(ip, (now, 0));
-        Some(0)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::net::Ipv4Addr;
-
-    #[test]
-    fn rejections_are_reported_once_per_window_with_suppressed_count() {
-        let log = RejectionLog::default();
-        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
-        let t0 = Instant::now();
-        assert_eq!(log.record(ip, t0), Some(0));
-        assert_eq!(log.record(ip, t0 + Duration::from_secs(1)), None);
-        assert_eq!(log.record(ip, t0 + Duration::from_secs(2)), None);
-        assert_eq!(
-            log.record(ip, t0 + REJECT_WINDOW + Duration::from_secs(1)),
-            Some(2)
-        );
-        let other = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
-        assert_eq!(log.record(other, t0), Some(0));
-    }
-
-    #[test]
-    fn tracking_table_is_bounded() {
-        let log = RejectionLog::default();
-        let t0 = Instant::now();
-        for i in 0..(REJECT_TRACKED as u32 + 10) {
-            log.record(IpAddr::V4(Ipv4Addr::from(0xCB00_7100 + i)), t0);
-        }
-        assert!(lock(&log.sources).len() <= REJECT_TRACKED);
-    }
 }

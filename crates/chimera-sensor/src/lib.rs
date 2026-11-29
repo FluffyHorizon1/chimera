@@ -6,10 +6,12 @@
 //!   forwarded;
 //! - decoys only accept connections; nothing in this crate opens an outbound connection;
 //! - every per-connection resource is bounded, and the event queue drops rather than blocks;
+//! - every source is rate-limited and budgeted sensor-wide, with bounded tracking state ([`admission`]);
 //! - captured data is stored only as inert JSON, base64 and hashes;
 //! - passwords, and the raw input that contains them, are stored in the clear only under the explicit `plain` opt-in
 //!   (default: keyed hash, see [`capture`]).
 
+pub mod admission;
 pub mod bind;
 pub mod capture;
 pub mod config;

@@ -191,6 +191,17 @@ fn built_events() -> Vec<Event> {
         EventBody::SessionRejected(SessionRejected {
             reason: RejectReason::GlobalLimit,
             suppressed: 0,
+            events_dropped: 0,
+        }),
+        EventBody::SessionRejected(SessionRejected {
+            reason: RejectReason::EventBudget,
+            suppressed: 3,
+            events_dropped: 41,
+        }),
+        EventBody::SessionRejected(SessionRejected {
+            reason: RejectReason::RateLimit,
+            suppressed: 7,
+            events_dropped: 0,
         }),
         EventBody::SessionEnd(SessionEnd {
             reason: EndReason::MaxRequests,

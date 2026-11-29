@@ -21,6 +21,9 @@ pub struct Config {
     pub spool: SpoolConfig,
     #[serde(default)]
     pub capture: CaptureConfig,
+    /// Sensor-wide per-source admission limits and event budgets (#16).
+    #[serde(default)]
+    pub limits: LimitsConfig,
     /// The Telnet decoy runs when this table is present.
     pub telnet: Option<TelnetConfig>,
     /// The HTTP admin-panel decoy runs when this table is present.
@@ -149,6 +152,114 @@ impl HttpConfig {
                 "{name} must be 1-64 printable ASCII characters without <>&\"'\\"
             );
         }
+        Ok(())
+    }
+}
+
+/// Sensor-wide, per-source admission limits and event budgets (issue #16), shared by every decoy and applied before
+/// each decoy's own `max_sessions` / `max_sessions_per_source`. See [`crate::admission`] and `chimera.example.toml`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LimitsConfig {
+    /// Concurrent sessions across all decoys.
+    pub max_sessions: usize,
+    /// Concurrent sessions of one source across all decoys.
+    pub max_sessions_per_source: usize,
+    /// New connections one source may open back to back (token-bucket size).
+    pub connect_burst_per_source: u32,
+    /// Sustained new connections per minute per source (token-bucket refill).
+    pub connect_per_minute_per_source: u32,
+    /// Event budget per source: bytes of serialised events it may produce back to back.
+    pub source_burst_bytes: u64,
+    /// Event budget per source: sustained bytes of serialised events per day (refilled continuously). One source can
+    /// add at most `source_burst_bytes + source_bytes_per_day` to any day's spool.
+    pub source_bytes_per_day: u64,
+    /// Hard cap on per-source records held in memory; least recently used idle records are evicted beyond it.
+    pub max_tracked_sources: usize,
+    /// IPv4 sources are aggregated to this prefix length (32: one address per source).
+    pub ipv4_prefix_len: u8,
+    /// IPv6 sources are aggregated to this prefix length (64: one subnet per source).
+    pub ipv6_prefix_len: u8,
+    /// At most one `session.rejected` per source per this many seconds; the rest are counted in `suppressed`.
+    pub reject_report_interval_secs: u64,
+    /// Sensor-wide cap on `session.rejected` events per minute; capped reports are counted into `suppressed`.
+    pub max_reject_reports_per_minute: u32,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_sessions: 512,
+            max_sessions_per_source: 8,
+            connect_burst_per_source: 20,
+            connect_per_minute_per_source: 30,
+            source_burst_bytes: 1024 * 1024,
+            source_bytes_per_day: 8 * 1024 * 1024,
+            max_tracked_sources: 16_384,
+            ipv4_prefix_len: 32,
+            ipv6_prefix_len: 64,
+            reject_report_interval_secs: 60,
+            max_reject_reports_per_minute: 120,
+        }
+    }
+}
+
+impl LimitsConfig {
+    /// Validate, including against the spool's daily cap.
+    pub fn validate(&self, spool: &SpoolConfig) -> Result<()> {
+        ensure!(
+            (1..=131_072).contains(&self.max_sessions),
+            "limits.max_sessions must be 1..=131072"
+        );
+        ensure!(
+            (1..=self.max_sessions).contains(&self.max_sessions_per_source),
+            "limits.max_sessions_per_source must be 1..=limits.max_sessions"
+        );
+        ensure!(
+            (1..=10_000).contains(&self.connect_burst_per_source),
+            "limits.connect_burst_per_source must be 1..=10000"
+        );
+        ensure!(
+            (1..=60_000).contains(&self.connect_per_minute_per_source),
+            "limits.connect_per_minute_per_source must be 1..=60000"
+        );
+        let min_budget = chimera_event::MAX_EVENT_BYTES as u64;
+        ensure!(
+            self.source_burst_bytes >= min_budget,
+            "limits.source_burst_bytes must be at least {min_budget} (one maximum-size event)"
+        );
+        ensure!(
+            self.source_bytes_per_day >= min_budget,
+            "limits.source_bytes_per_day must be at least {min_budget}"
+        );
+        ensure!(
+            self.source_burst_bytes
+                .saturating_add(self.source_bytes_per_day)
+                <= spool.max_daily_bytes / 2,
+            "limits.source_burst_bytes + limits.source_bytes_per_day must be at most half of spool.max_daily_bytes \
+             ({}), so that one source cannot fill a day's spool",
+            spool.max_daily_bytes / 2
+        );
+        ensure!(
+            self.max_tracked_sources > self.max_sessions && self.max_tracked_sources <= 1_048_576,
+            "limits.max_tracked_sources must be greater than limits.max_sessions and at most 1048576"
+        );
+        ensure!(
+            (8..=32).contains(&self.ipv4_prefix_len),
+            "limits.ipv4_prefix_len must be 8..=32"
+        );
+        ensure!(
+            (16..=128).contains(&self.ipv6_prefix_len),
+            "limits.ipv6_prefix_len must be 16..=128"
+        );
+        ensure!(
+            (1..=3600).contains(&self.reject_report_interval_secs),
+            "limits.reject_report_interval_secs must be 1..=3600"
+        );
+        ensure!(
+            (1..=60_000).contains(&self.max_reject_reports_per_minute),
+            "limits.max_reject_reports_per_minute must be 1..=60000"
+        );
         Ok(())
     }
 }
@@ -506,6 +617,7 @@ impl Config {
             self.spool.max_daily_bytes >= 4096,
             "spool.max_daily_bytes must be at least 4096"
         );
+        self.limits.validate(&self.spool)?;
         if self.spool.ship_state_dir.is_some() {
             ensure!(
                 self.spool.unshipped_max_days >= self.spool.retention_days,
@@ -613,6 +725,62 @@ mod tests {
         }
         // Without shipping awareness the ceilings are not used, so they are not checked (existing configs keep working).
         parse(&format!("{base}[spool]\nretention_days = 90\n")).unwrap();
+    }
+
+    #[test]
+    fn limits_have_safe_defaults_and_are_validated() {
+        let base = "[sensor]\nsensor_id = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n[telnet]\n";
+        let c = parse(base).unwrap();
+        let l = &c.limits;
+        assert_eq!(l.max_sessions, 512);
+        assert_eq!(l.max_sessions_per_source, 8);
+        assert_eq!(l.connect_burst_per_source, 20);
+        assert_eq!(l.connect_per_minute_per_source, 30);
+        assert_eq!(l.source_burst_bytes, 1024 * 1024);
+        assert_eq!(l.source_bytes_per_day, 8 * 1024 * 1024);
+        assert_eq!(l.max_tracked_sources, 16_384);
+        assert_eq!((l.ipv4_prefix_len, l.ipv6_prefix_len), (32, 64));
+        assert_eq!(l.reject_report_interval_secs, 60);
+        assert_eq!(l.max_reject_reports_per_minute, 120);
+        // One source can take at most half of a day's spool budget.
+        assert!(l.source_burst_bytes + l.source_bytes_per_day <= c.spool.max_daily_bytes / 2);
+
+        parse(&format!(
+            "{base}[limits]\nipv6_prefix_len = 48\nconnect_burst_per_source = 5\n"
+        ))
+        .unwrap();
+        for bad in [
+            "max_sessions = 0",
+            "max_sessions = 200000",
+            "max_sessions_per_source = 0",
+            "max_sessions = 4\nmax_sessions_per_source = 5",
+            "connect_burst_per_source = 0",
+            "connect_per_minute_per_source = 0",
+            "source_burst_bytes = 1024",
+            "source_bytes_per_day = 1024",
+            "source_bytes_per_day = 134217728",
+            "max_tracked_sources = 512",
+            "max_tracked_sources = 2000000",
+            "ipv4_prefix_len = 7",
+            "ipv4_prefix_len = 33",
+            "ipv6_prefix_len = 15",
+            "ipv6_prefix_len = 129",
+            "reject_report_interval_secs = 0",
+            "max_reject_reports_per_minute = 0",
+            "unknown_limit = 1",
+        ] {
+            assert!(parse(&format!("{base}[limits]\n{bad}\n")).is_err(), "{bad}");
+        }
+        // The per-source budget is checked against the spool's daily cap.
+        let err = format!(
+            "{:#}",
+            parse(&format!("{base}[spool]\nmax_daily_bytes = 4194304\n")).unwrap_err()
+        );
+        assert!(err.contains("half of spool.max_daily_bytes"), "{err}");
+        parse(&format!(
+            "{base}[spool]\nmax_daily_bytes = 4194304\n[limits]\nsource_burst_bytes = 65536\nsource_bytes_per_day = 1048576\n"
+        ))
+        .unwrap();
     }
 
     #[test]

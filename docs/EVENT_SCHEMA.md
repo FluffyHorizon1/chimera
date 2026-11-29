@@ -195,11 +195,23 @@ implementation (a one-off manual check). Sign and verify code in this repository
 The connection was closed immediately, with nothing sent, because a limit was reached. It has its own `session_id`
 and `seq` 0, and no other events.
 
-`data`: `{ "reason": "global_limit" | "per_source_limit", "suppressed"?: integer }`
+`data`: `{ "reason": "global_limit" | "per_source_limit" | "rate_limit" | "event_budget", "suppressed"?: integer,
+"events_dropped"?: integer }`
 
-While a source keeps being rejected, the sensor reports at most one `session.rejected` per source per minute.
-`suppressed` counts the rejections of that source that were not reported individually since its previous event, and
-is omitted when 0.
+| `reason` | Meaning |
+| --- | --- |
+| `global_limit` | The sensor-wide (or decoy-wide) concurrent session limit was reached |
+| `per_source_limit` | The source's concurrent session limit was reached |
+| `rate_limit` | The source opened new connections faster than its connection rate allows (PROVISIONAL, #16) |
+| `event_budget` | The source's event budget (bytes of events per day) is exhausted (PROVISIONAL, #16) |
+
+While a source keeps being rejected, the sensor reports at most one `session.rejected` per source per report interval
+(one minute by default), and at most a configured number per minute sensor-wide (120 by default); a report withheld
+by either rule is counted instead. `suppressed` counts the rejections of that source that were not reported
+individually since its previous event, and is omitted when 0. `events_dropped` (PROVISIONAL, #16) counts that
+source's session events dropped by its event budget since its previous event, and is omitted when 0. A source is the
+peer address aggregated to a configured prefix (IPv4 `/32` and IPv6 `/64` by default); `src` is the address of the
+connection that triggered the report.
 
 ### `auth.attempt`
 
@@ -323,7 +335,7 @@ capture), then the SIEM transport (SecureSeaHorseSIEM#28), then wire compatibili
 | --- | --- | --- |
 | `schema`, `event_id` (UUIDv7), JSON Lines, `snake_case`, unknown keys ignored, breaking change → `/2` | Already the case; kept | Same rules |
 | `ts` RFC 3339 UTC with milliseconds | Adopted: producers write milliseconds with `Z`; readers accept any precision | Compatible with existing records |
-| Max 64 KiB per event | Adopted as a proposed limit (`MAX_EVENT_BYTES`), not yet enforced | Enforcement is sensor work (#16) |
+| Max 64 KiB per event | Adopted as a proposed limit (`MAX_EVENT_BYTES`), not yet enforced by the sensor; the shipper counts and skips larger records | Per-record size enforcement on the sensor is a proposed follow-up (#16 added per-source volume budgets, not a per-record size limit) |
 | `sensor.id` (operator string such as `chm-lab-01`) | `sensor.sensor_id` kept, defined as the persisted random UUID; `sensor.display_name` added | Owner decision #13 overrides the draft |
 | `sensor.deployment` (`lab` / `internet` / `client_internal`) | Not adopted; `sensor.environment` (`lab` / `production`) and `sensor.deployment_id` kept | The SIEM proposal already keys on `environment`; a finer split is an open question (#12, #49) |
 | `tenant_id` | Adopted as the required top-level `tenant` (lowercase slug) | Owner decision (#8) |
@@ -354,7 +366,8 @@ capture), then the SIEM transport (SecureSeaHorseSIEM#28), then wire compatibili
   traffic from production; analyst labels belong downstream of the sensor. Pseudonymising usernames for training is
   part of the data-protection work (#39).
 - **Sensor identity and display name** in sensor output: #13.
-- **Event size limit enforcement** and per-source budgets: #16. **End-to-end validation of the sensor's own output
+- **Event size limit enforcement** on the sensor: proposed follow-up (per-source event budgets are done, #16).
+  **End-to-end validation of the sensor's own output
   against the JSON Schema**: #31.
 - **SIEM sign-off.** The provisional markers stay until the SIEM side records its agreement in #8 (ingest contract:
   #10).

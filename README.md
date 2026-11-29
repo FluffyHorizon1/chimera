@@ -22,8 +22,8 @@ Phase 1 in progress. Two low-interaction decoys exist. Both always refuse the lo
 - **HTTP admin panel:** serves a static login page and a Basic-auth challenge. It records every request (line,
   headers, bounded body) and every credential submitted through a form, a query string or `Authorization: Basic`.
 
-Events are written to a local JSON Lines spool, with a daily size cap and automatic retention pruning. Rejected
-connections are reported at most once per source per minute.
+Events are written to a local JSON Lines spool, with a daily size cap and automatic retention pruning. Per-source
+limits (below) stop one noisy peer from dominating the event queue or the daily spool budget.
 
 - Architecture and phase plan: [`docs/DESIGN.md`](docs/DESIGN.md)
 - Event format: [`docs/EVENT_SCHEMA.md`](docs/EVENT_SCHEMA.md)
@@ -87,6 +87,29 @@ key_id = "lab-2026-11"            # a label for the key, never key material
   refused.
 
 The event fields and known-answer test values are in [`docs/EVENT_SCHEMA.md`](docs/EVENT_SCHEMA.md#authattempt).
+
+### Per-source limits
+
+Every decoy shares one sensor-wide admission check, configured in `[limits]` (see `chimera.example.toml`; all
+values have safe defaults and are validated at startup). A source is a peer address aggregated to a prefix: one IPv4
+address and one IPv6 `/64` by default (`ipv4_prefix_len`, `ipv6_prefix_len`).
+
+| Limit | Default | On reaching it |
+| --- | --- | --- |
+| New connections per source (token bucket) | burst 20, then 30 per minute | refused, reason `rate_limit` |
+| Event budget per source (bytes of events, token bucket) | burst 1 MiB, then 8 MiB per day | events dropped and counted; new connections refused, reason `event_budget` |
+| Concurrent sessions per source, all decoys | 8 | refused, reason `per_source_limit` |
+| Concurrent sessions, all decoys | 512 | refused, reason `global_limit` |
+
+Each decoy's own `max_sessions` and `max_sessions_per_source` still apply on top. A refused connection is closed at
+once with nothing sent. `session.rejected` events are aggregated: at most one per source per minute
+(`reject_report_interval_secs`), carrying the number of rejections suppressed since the previous one and any events
+dropped by the budget, and at most 120 per minute for the whole sensor (`max_reject_reports_per_minute`).
+
+One source can add at most `source_burst_bytes + source_bytes_per_day` to any day's spool, and validation requires
+that to be at most half of `spool.max_daily_bytes`. Memory is bounded too: at most `max_tracked_sources` (16384)
+source records are kept, and the least recently used idle one is forgotten when the table is full. Counters are
+logged when the sensor stops.
 
 ### Exposing a decoy
 

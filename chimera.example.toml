@@ -27,6 +27,29 @@ max_daily_bytes = 268435456   # 256 MiB
 unshipped_max_days = 60          # at least retention_days
 max_total_bytes = 4294967296     # 4 GiB, at least max_daily_bytes; today's file is never deleted
 
+[limits]
+# Sensor-wide per-source limits (issue #16), shared by every decoy and applied before each decoy's own
+# max_sessions / max_sessions_per_source. A "source" is the peer address aggregated to a prefix: one IPv4
+# address (/32) and one IPv6 /64 by default, so a host with a routed IPv6 prefix cannot rotate addresses to
+# escape its limits. Rejected connections are closed at once with nothing sent.
+max_sessions = 512                 # concurrent sessions, all decoys together
+max_sessions_per_source = 8        # concurrent sessions of one source, all decoys together
+connect_burst_per_source = 20      # new connections one source may open back to back ...
+connect_per_minute_per_source = 30 # ... then this many per minute (token bucket)
+# Event budget per source, in bytes of events as written to the spool (token bucket). Events over budget are
+# dropped and counted, and new connections from that source are refused (reason "event_budget") until it
+# refills. One source can add at most burst + per_day to any day's spool; the sum must be at most half of
+# spool.max_daily_bytes, so one source can never use up the day for everyone else.
+source_burst_bytes = 1048576       # 1 MiB, at least 65536
+source_bytes_per_day = 8388608     # 8 MiB
+max_tracked_sources = 16384        # memory bound; least recently used idle sources are forgotten beyond it
+ipv4_prefix_len = 32               # 8..=32
+ipv6_prefix_len = 64               # 16..=128
+# session.rejected reporting: at most one event per source per interval (the rest are counted in its
+# "suppressed" field), and at most this many per minute for the whole sensor.
+reject_report_interval_secs = 60
+max_reject_reports_per_minute = 120
+
 [capture]
 # How captured passwords are recorded (issue #24; docs/EVENT_SCHEMA.md, "Password modes"):
 #   "hmac_sha256" (default): HMAC-SHA256 of the password under a per-deployment secret key, plus its length in
