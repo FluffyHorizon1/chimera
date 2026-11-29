@@ -31,6 +31,7 @@ struct Harness {
 fn sensor() -> SensorInfo {
     SensorInfo {
         sensor_id: "test-sensor".into(),
+        display_name: None,
         deployment_id: "test".into(),
         environment: Environment::Lab,
         decoy: String::new(),
@@ -220,7 +221,7 @@ async fn basic_auth_challenge_and_attempt() {
 
 #[tokio::test]
 async fn non_plain_modes_leave_no_plaintext_password() {
-    for mode in [PasswordMode::Sha256, PasswordMode::Omit] {
+    for mode in [PasswordMode::Sha256, PasswordMode::LengthOnly] {
         let h = start(fast(), mode).await;
         let body = "user=root&pass=Body-Secret-1";
         // "root:Basic-Secret-2"

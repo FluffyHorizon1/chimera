@@ -1,0 +1,804 @@
+{
+  "$defs": {
+    "AuthAttempt": {
+      "description": "PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "properties": {
+        "attempt": {
+          "description": "1-based attempt number within the session.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "method": {
+          "description": "Authentication mechanism: `telnet_login`, `http_form` or `http_basic`. New values are additive.",
+          "type": "string"
+        },
+        "password": {
+          "$ref": "#/$defs/PasswordCapture"
+        },
+        "success": {
+          "const": false,
+          "description": "Always `false`: decoys never grant access. Kept explicit so consumers do not have to assume it.",
+          "type": "boolean"
+        },
+        "username": {
+          "$ref": "#/$defs/CapturedText"
+        }
+      },
+      "required": [
+        "attempt",
+        "method",
+        "username",
+        "password",
+        "success"
+      ],
+      "type": "object"
+    },
+    "CapturedText": {
+      "description": "Attacker-supplied text, stored as data.\n\n`text` is the input decoded as UTF-8 with invalid sequences replaced (U+FFFD). When the input was not valid UTF-8,\n`raw_b64` holds the exact bytes, base64-encoded (standard alphabet, padded). `truncated` is set when the input\nexceeded the decoy's limit and only a prefix was kept.\n\nPROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "properties": {
+        "raw_b64": {
+          "pattern": "^[A-Za-z0-9+/]*={0,2}$",
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "EndReason": {
+      "description": "PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "oneOf": [
+        {
+          "enum": [
+            "client_closed",
+            "idle_timeout",
+            "session_timeout",
+            "max_attempts",
+            "byte_limit",
+            "sensor_shutdown",
+            "io_error"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "protocol_error",
+          "description": "The peer sent something the decoy could not parse as its protocol (HTTP).",
+          "type": "string"
+        },
+        {
+          "const": "max_requests",
+          "description": "The per-connection request limit was reached (HTTP keep-alive).",
+          "type": "string"
+        }
+      ]
+    },
+    "Endpoint": {
+      "description": "One end of a connection.\n\nPROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "properties": {
+        "ip": {
+          "anyOf": [
+            {
+              "format": "ipv4"
+            },
+            {
+              "format": "ipv6"
+            }
+          ],
+          "description": "IPv4 or IPv6 address (IPv4-mapped IPv6 is reported as IPv4).",
+          "type": "string"
+        },
+        "port": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ip",
+        "port"
+      ],
+      "type": "object"
+    },
+    "Environment": {
+      "description": "Where an event was produced. Only `production` events are eligible as training data; `lab` covers development,\ntests, CI and demonstrations, so that synthetic traffic can never be mistaken for real attacker behaviour. The SIEM\nmust not raise production alerts for `lab` events.\n\nPROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side. A finer split of `production`\n(internet-facing versus inside a client network) is an open question (#12, #49).",
+      "enum": [
+        "lab",
+        "production"
+      ],
+      "type": "string"
+    },
+    "HttpBody": {
+      "description": "A bounded prefix of a request body.\nPROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "properties": {
+        "b64": {
+          "description": "Base64 (standard alphabet, padded) of the bytes captured.",
+          "pattern": "^[A-Za-z0-9+/]*={0,2}$",
+          "type": "string"
+        },
+        "captured_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "declared_length": {
+          "description": "The `Content-Length` the client declared.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "redacted": {
+          "description": "The body was withheld because it carried a password that is not stored in the clear. `b64` is then empty.",
+          "type": "boolean"
+        },
+        "sha256": {
+          "description": "Lowercase hex SHA-256 of the captured bytes; empty when `redacted`.",
+          "pattern": "^([0-9a-f]{64})?$",
+          "type": "string"
+        },
+        "truncated": {
+          "description": "The body was longer than the decoy captures.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "b64",
+        "captured_bytes",
+        "sha256"
+      ],
+      "type": "object"
+    },
+    "HttpHeader": {
+      "description": "One request header, as received (name case preserved).\nPROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/CapturedText"
+        },
+        "redacted": {
+          "description": "Set when the value was withheld because it carries credentials (the `Authorization` header when passwords\nare not stored in the clear). `value.text` is then empty.",
+          "type": "boolean"
+        },
+        "value": {
+          "$ref": "#/$defs/CapturedText"
+        }
+      },
+      "required": [
+        "name",
+        "value"
+      ],
+      "type": "object"
+    },
+    "HttpRequest": {
+      "description": "One HTTP request received by an HTTP decoy (`http.request`).\nPROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "properties": {
+        "body": {
+          "$ref": "#/$defs/HttpBody"
+        },
+        "headers": {
+          "items": {
+            "$ref": "#/$defs/HttpHeader"
+          },
+          "type": "array"
+        },
+        "headers_truncated": {
+          "description": "Set when the client sent more headers than the decoy records.",
+          "type": "boolean"
+        },
+        "method": {
+          "$ref": "#/$defs/CapturedText"
+        },
+        "request": {
+          "description": "1-based request number within the session.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "status": {
+          "description": "HTTP status the decoy answered with.",
+          "format": "uint16",
+          "maximum": 599,
+          "minimum": 100,
+          "type": "integer"
+        },
+        "target": {
+          "$ref": "#/$defs/CapturedText",
+          "description": "Request target as sent (path and query), not decoded."
+        },
+        "version": {
+          "$ref": "#/$defs/CapturedText"
+        }
+      },
+      "required": [
+        "request",
+        "method",
+        "target",
+        "version",
+        "headers",
+        "status"
+      ],
+      "type": "object"
+    },
+    "HttpSummary": {
+      "description": "HTTP part of a session summary.\nPROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "properties": {
+        "requests": {
+          "description": "Complete requests answered in the session.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "requests"
+      ],
+      "type": "object"
+    },
+    "PasswordCapture": {
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "mode": {
+                "const": "hmac_sha256"
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "value"
+                  ]
+                },
+                {
+                  "required": [
+                    "sha256"
+                  ]
+                }
+              ]
+            },
+            "required": [
+              "hmac_sha256",
+              "key_id"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "mode": {
+                "const": "none"
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "value"
+                  ]
+                },
+                {
+                  "required": [
+                    "sha256"
+                  ]
+                },
+                {
+                  "required": [
+                    "hmac_sha256"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "mode": {
+                "const": "plain"
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "sha256"
+                  ]
+                },
+                {
+                  "required": [
+                    "hmac_sha256"
+                  ]
+                }
+              ]
+            },
+            "required": [
+              "value"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "mode": {
+                "const": "sha256"
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "value"
+                  ]
+                },
+                {
+                  "required": [
+                    "hmac_sha256"
+                  ]
+                }
+              ]
+            },
+            "required": [
+              "sha256"
+            ]
+          }
+        }
+      ],
+      "description": "PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "properties": {
+        "hmac_sha256": {
+          "description": "Lowercase hex HMAC-SHA256 of the bytes kept, keyed with the per-deployment key; present only when `mode` is\n`hmac_sha256`. Equal values mean the same password only when `key_id` is also equal.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "key_id": {
+          "description": "Identifier of the per-deployment HMAC key (an operator-chosen label, never key material); present only when\n`mode` is `hmac_sha256`. Changes when the key is rotated.",
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9._:-]+$",
+          "type": "string"
+        },
+        "length": {
+          "description": "Length in bytes of the password as received (before any truncation).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mode": {
+          "$ref": "#/$defs/PasswordMode"
+        },
+        "sha256": {
+          "description": "Deprecated. Lowercase hex unkeyed SHA-256 of the bytes kept; present only when `mode` is `sha256`.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "value": {
+          "$ref": "#/$defs/CapturedText",
+          "description": "Present only when `mode` is `plain`."
+        }
+      },
+      "required": [
+        "mode",
+        "length"
+      ],
+      "type": "object"
+    },
+    "PasswordMode": {
+      "description": "How a password was recorded, chosen by sensor configuration.\n\nApproved model (#24): `hmac_sha256` is the default, `none` is supported and `plain` needs an explicit operator\nopt-in. The sensor-side capture (key management, defaults, opt-in) is implemented in #24; until then the sensor\ncannot produce `hmac_sha256`. `sha256` (unkeyed) is deprecated and kept only so existing records stay readable.\n\nPROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "oneOf": [
+        {
+          "const": "hmac_sha256",
+          "description": "Only HMAC-SHA256 of the bytes kept, under a per-deployment key, plus the length (approved default, #24).",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "description": "Nothing but the length. Earlier builds wrote this as `omit`, which is still accepted when reading.",
+          "type": "string"
+        },
+        {
+          "const": "plain",
+          "description": "The password is stored as [`CapturedText`]. Explicit operator opt-in only (#24).",
+          "type": "string"
+        },
+        {
+          "const": "sha256",
+          "description": "Deprecated: only the unkeyed SHA-256 of the bytes kept. Readable for existing records; do not produce it.",
+          "type": "string"
+        }
+      ]
+    },
+    "RawCapture": {
+      "description": "A bounded prefix of the raw bytes the peer sent, protocol framing included.\n\nPROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "properties": {
+        "b64": {
+          "description": "Base64 (standard alphabet, padded) of the first `captured_bytes` bytes received. Empty unless the password\nmode is `plain`, because raw input contains the passwords.",
+          "pattern": "^[A-Za-z0-9+/]*={0,2}$",
+          "type": "string"
+        },
+        "captured_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sha256": {
+          "description": "Lowercase hex SHA-256 over all `total_bytes` bytes, so identical payloads can be grouped even when truncated.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "total_bytes": {
+          "description": "Total bytes received in the session.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "b64",
+        "captured_bytes",
+        "total_bytes",
+        "sha256"
+      ],
+      "type": "object"
+    },
+    "RejectReason": {
+      "description": "PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "oneOf": [
+        {
+          "const": "global_limit",
+          "description": "The sensor-wide concurrent session limit was reached.",
+          "type": "string"
+        },
+        {
+          "const": "per_source_limit",
+          "description": "The per-source-address concurrent session limit was reached.",
+          "type": "string"
+        }
+      ]
+    },
+    "SensorInfo": {
+      "description": "Provenance: which sensor, deployment, decoy and software version produced the event.\n\nPROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "properties": {
+        "decoy": {
+          "description": "Decoy type, for example `telnet` or `http`. New values are additive.",
+          "type": "string"
+        },
+        "deployment_id": {
+          "description": "Client or deployment the sensor belongs to (operator-assigned).",
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9._:-]+$",
+          "type": "string"
+        },
+        "display_name": {
+          "description": "Operator-set, human-readable name of the sensor (#13). Display only: never use it as a key.",
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "environment": {
+          "$ref": "#/$defs/Environment"
+        },
+        "profile": {
+          "description": "Persona the decoy presents, for example `generic-router`.",
+          "type": "string"
+        },
+        "sensor_id": {
+          "description": "Stable identifier of the sensor. Approved model (#13): a random UUID generated on first run and persisted, to\nwhich the SIEM maps its `device_id` at enrolment (never derived from hostname or IP address). Until #13 lands,\nsensors send an operator-assigned identifier, so any value matching the pattern is accepted.",
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9._:-]+$",
+          "type": "string"
+        },
+        "software": {
+          "description": "Software name and version, for example `chimera-sensor 0.1.0`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sensor_id",
+        "deployment_id",
+        "environment",
+        "decoy",
+        "profile",
+        "software"
+      ],
+      "type": "object"
+    },
+    "SessionEnd": {
+      "description": "PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "properties": {
+        "auth_attempts": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bytes_in": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bytes_out": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "duration_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "http": {
+          "$ref": "#/$defs/HttpSummary",
+          "description": "Present for HTTP sessions."
+        },
+        "raw_input": {
+          "$ref": "#/$defs/RawCapture"
+        },
+        "reason": {
+          "$ref": "#/$defs/EndReason"
+        },
+        "telnet": {
+          "$ref": "#/$defs/TelnetFingerprint",
+          "description": "Present for Telnet sessions."
+        }
+      },
+      "required": [
+        "reason",
+        "duration_ms",
+        "bytes_in",
+        "bytes_out",
+        "auth_attempts",
+        "raw_input"
+      ],
+      "type": "object"
+    },
+    "SessionRejected": {
+      "description": "PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "properties": {
+        "reason": {
+          "$ref": "#/$defs/RejectReason"
+        },
+        "suppressed": {
+          "description": "Rejections of the same source that were not reported individually since its previous `session.rejected`\nevent (the sensor reports at most one per source per minute). Omitted when 0.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "type": "object"
+    },
+    "SessionStart": {
+      "description": "PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "properties": {
+        "transport": {
+          "$ref": "#/$defs/Transport"
+        }
+      },
+      "required": [
+        "transport"
+      ],
+      "type": "object"
+    },
+    "TelnetCommand": {
+      "description": "PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "enum": [
+        "will",
+        "wont",
+        "do",
+        "dont",
+        "sb"
+      ],
+      "type": "string"
+    },
+    "TelnetFingerprint": {
+      "description": "Protocol fingerprint of a Telnet client: the negotiations it sent, in order.\n\nPROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "properties": {
+        "options": {
+          "description": "At most 64 entries.",
+          "items": {
+            "$ref": "#/$defs/TelnetOption"
+          },
+          "maxItems": 64,
+          "type": "array"
+        },
+        "options_truncated": {
+          "description": "Set when the client sent more negotiations than the decoy records.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "options"
+      ],
+      "type": "object"
+    },
+    "TelnetOption": {
+      "description": "A Telnet option negotiation the peer sent (RFC 854/855).\n\nPROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "properties": {
+        "command": {
+          "$ref": "#/$defs/TelnetCommand",
+          "description": "`will`, `wont`, `do`, `dont` or `sb` (subnegotiation)."
+        },
+        "option": {
+          "description": "Option code (for example 24 = terminal type, 31 = window size).",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "command",
+        "option"
+      ],
+      "type": "object"
+    },
+    "Transport": {
+      "description": "PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "enum": [
+        "tcp"
+      ],
+      "type": "string"
+    }
+  },
+  "$id": "https://github.com/FluffyHorizon1/chimera/blob/main/schemas/chimera.event.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "One Chimera decoy event (PROVISIONAL).",
+  "oneOf": [
+    {
+      "description": "A connection was accepted and a session started.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/SessionStart"
+        },
+        "kind": {
+          "const": "session.start",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A connection was refused because a limit was reached. No data was exchanged.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/SessionRejected"
+        },
+        "kind": {
+          "const": "session.rejected",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The peer submitted credentials. Decoys never let authentication succeed.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/AuthAttempt"
+        },
+        "kind": {
+          "const": "auth.attempt",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A session ended. Carries the session summary.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/SessionEnd"
+        },
+        "kind": {
+          "const": "session.end",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "One HTTP request received by an HTTP decoy, and the status it was answered with.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/HttpRequest"
+        },
+        "kind": {
+          "const": "http.request",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "data"
+      ],
+      "type": "object"
+    }
+  ],
+  "properties": {
+    "dst": {
+      "$ref": "#/$defs/Endpoint",
+      "description": "The decoy's local address."
+    },
+    "event_id": {
+      "description": "Unique, time-ordered (UUIDv7) identifier of this event. Consumers deduplicate on it.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "schema": {
+      "const": "chimera.event/1",
+      "description": "Always [`SCHEMA_VERSION`] for events produced by this version.",
+      "type": "string"
+    },
+    "sensor": {
+      "$ref": "#/$defs/SensorInfo"
+    },
+    "seq": {
+      "description": "Position of this event within its session, starting at 0.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "session_id": {
+      "description": "Groups all events of one connection (UUIDv7).",
+      "format": "uuid",
+      "type": "string"
+    },
+    "src": {
+      "$ref": "#/$defs/Endpoint",
+      "description": "The remote peer (the attacker, as seen by the sensor). Personal data."
+    },
+    "ts": {
+      "description": "When the sensor observed the event: RFC 3339, UTC (`Z`). Producers write millisecond precision; readers\naccept any fractional precision.",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?Z$",
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema",
+    "event_id",
+    "ts",
+    "sensor",
+    "session_id",
+    "seq",
+    "src",
+    "dst"
+  ],
+  "title": "chimera.event/1",
+  "type": "object"
+}

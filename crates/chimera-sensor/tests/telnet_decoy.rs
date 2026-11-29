@@ -33,6 +33,7 @@ struct Harness {
 fn sensor() -> SensorInfo {
     SensorInfo {
         sensor_id: "test-sensor".into(),
+        display_name: None,
         deployment_id: "test".into(),
         environment: Environment::Lab,
         decoy: String::new(),
@@ -236,7 +237,7 @@ async fn handles_pipelined_credentials_and_negotiation() {
 async fn non_plain_modes_store_no_plaintext_password_anywhere() {
     for (mode, tag) in [
         (PasswordMode::Sha256, "\"mode\":\"sha256\""),
-        (PasswordMode::Omit, "\"mode\":\"omit\""),
+        (PasswordMode::LengthOnly, "\"mode\":\"none\""),
     ] {
         let mut h = start(fast_config(), mode).await;
         let mut s = TcpStream::connect(h.addr).await.unwrap();

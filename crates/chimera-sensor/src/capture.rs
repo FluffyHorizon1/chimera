@@ -30,18 +30,26 @@ pub fn password(bytes: &[u8], length: u64, truncated: bool, mode: PasswordMode) 
             mode,
             length,
             value: Some(text(bytes, truncated)),
+            hmac_sha256: None,
+            key_id: None,
             sha256: None,
         },
         PasswordMode::Sha256 => PasswordCapture {
             mode,
             length,
             value: None,
+            hmac_sha256: None,
+            key_id: None,
             sha256: Some(sha256_hex(bytes)),
         },
-        PasswordMode::Omit => PasswordCapture {
-            mode,
+        // Keyed hashing (`hmac_sha256`) is not implemented yet (#24) and config validation rejects it. Never claim a
+        // hash that was not computed: record the length only.
+        PasswordMode::LengthOnly | PasswordMode::HmacSha256 => PasswordCapture {
+            mode: PasswordMode::LengthOnly,
             length,
             value: None,
+            hmac_sha256: None,
+            key_id: None,
             sha256: None,
         },
     }
@@ -120,7 +128,7 @@ mod tests {
             p.sha256.as_deref(),
             Some("f52fbd32b2b3b86ff88ef6c490628285f482af15ddcb29541f94bcf526a3f6c7")
         );
-        let p = password(b"hunter2", 7, false, PasswordMode::Omit);
+        let p = password(b"hunter2", 7, false, PasswordMode::LengthOnly);
         assert!(p.value.is_none() && p.sha256.is_none());
         assert_eq!(p.length, 7);
         let p = password(b"hunter2", 7, false, PasswordMode::Plain);
