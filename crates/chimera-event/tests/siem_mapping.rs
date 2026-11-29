@@ -255,7 +255,7 @@ fn repeat_rules_are_in_the_table() {
         c["critical"]["min_distinct_devices"],
         CRITICAL_MIN_DISTINCT_DEVICES
     );
-    assert!(CRITICAL_MIN_DISTINCT_DEVICES >= 2);
+    const { assert!(CRITICAL_MIN_DISTINCT_DEVICES >= 2) };
 }
 
 #[test]
