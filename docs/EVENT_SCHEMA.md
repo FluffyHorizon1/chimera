@@ -105,7 +105,7 @@ Neither the sensor nor the shipper assigns or implies a severity. When the SIEM 
 event is at most `high` (credential submission and command execution are `high`), never `critical`: `critical` is
 reserved for the SIEM's own escalation of activity across several decoys or devices.
 
-The proposed field-by-field mapping to the SIEM's `CorrEvent`, with categories, severities per kind, deduplication
+The agreed field-by-field mapping to the SIEM's `CorrEvent`, with categories, severities per kind, deduplication
 keys and the fields the SIEM may index or must drop, is in [SIEM_MAPPING.md](SIEM_MAPPING.md) (#12).
 
 ### Golden files (#11)

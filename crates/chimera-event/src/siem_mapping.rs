@@ -6,6 +6,8 @@
 //! examples. [`Severity`] is the SIEM's fixed scale; [`suggested_severity`] is at most [`Severity::Medium`] for any
 //! single event. `high` comes only from the SIEM's repeat rules ([`REPEAT_RULES`]), which see across sensors and
 //! sessions, and `critical` only from its cross-decoy escalation. Sensors stay stateless about severity.
+//!
+//! **Status: agreed** in the SIEM review of #12 (a SIEM v5.2 commitment). Every count and match is per `tenant`.
 
 use std::net::IpAddr;
 
@@ -50,17 +52,26 @@ pub const MAX_EVENT_SEVERITY: Severity = Severity::Medium;
 /// escalation of repeat-rule hits on at least [`CRITICAL_MIN_DISTINCT_DEVICES`] distinct decoys.
 pub const MAX_REPEAT_SEVERITY: Severity = Severity::High;
 
-/// Distinct decoys (`device_id`s) whose `high` hits the SIEM needs before it may escalate to `critical`.
+/// Distinct enrolled sensors (`sensor_id`s, equivalently bound `device_id`s) of one tenant, each contributing a
+/// verified `high`, that the SIEM needs before it escalates to `critical`.
 pub const CRITICAL_MIN_DISTINCT_DEVICES: u32 = 2;
+
+/// Sliding window of the `critical` escalation, in seconds (the SIEM's existing campaign window).
+pub const CRITICAL_WINDOW_SECS: u64 = 300;
+
+/// Agreement status of the correlation section (SIEM review of #12).
+pub const CORRELATION_STATUS: &str = "agreed in the SIEM review of #12; SIEM v5.2 commitment";
 
 /// IPv4 and IPv6 prefix lengths at which the repeat rules aggregate `indicator`: the sensor's default per-source
 /// aggregation (#16), so one host with a routed IPv6 prefix counts once.
 pub const INDICATOR_PREFIX_LEN: (u8, u8) = (32, 64);
 
-/// A SIEM correlation rule that raises repeated activity to `high` (proposed; to confirm with the SIEM PM).
+/// A SIEM correlation rule that raises repeated activity to `high` (agreed in the SIEM review of #12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RepeatRule {
-    /// Suggested rule name.
+    /// The review's label (`HIGH 1`, `HIGH 2`).
+    pub id: &'static str,
+    /// Rule name.
     pub name: &'static str,
     /// Category counted (individual events, deduplicated by `event_id` only).
     pub category: &'static str,
@@ -74,27 +85,37 @@ pub struct RepeatRule {
     pub window_secs: u64,
     /// Severity of the resulting alert.
     pub severity: Severity,
+    /// Category of the `high` `CorrEvent` the SIEM feeds back into correlation, so the escalation sees it.
+    pub result_category: &'static str,
+    /// Alert deduplication / cooldown.
+    pub alert_once_per: &'static str,
 }
 
 /// The SIEM decides "repeated": these rules, not the sensor.
 pub const REPEAT_RULES: [RepeatRule; 2] = [
     RepeatRule {
-        name: "deception_credential_repeat_source",
+        id: "HIGH 1",
+        name: "deception_credential_spray",
         category: CATEGORY_CREDENTIAL,
-        group_by: "indicator aggregated to the prefix lengths in indicator_prefix_len",
-        count: "events",
+        group_by: "(tenant, source): indicator aggregated to the prefix lengths in indicator_prefix_len",
+        count: "distinct event_ids, on any of the tenant's sensors, before the per-session collapse",
         threshold: 3,
         window_secs: 600,
         severity: Severity::High,
+        result_category: "deception.auth.repeated",
+        alert_once_per: "(tenant, source) cooldown",
     },
     RepeatRule {
+        id: "HIGH 2",
         name: "deception_credential_reuse",
         category: CATEGORY_CREDENTIAL,
-        group_by: "credential fingerprint (password.key_id, password.hmac_sha256); never the value",
-        count: "distinct session_ids, or distinct decoys (device_id, sensor.decoy)",
+        group_by: "(tenant, password.key_id, password.hmac_sha256); never the value",
+        count: "distinct enrolled sensor_ids",
         threshold: 2,
         window_secs: 86_400,
         severity: Severity::High,
+        result_category: "deception.credential.reuse",
+        alert_once_per: "(tenant, password.key_id, password.hmac_sha256) per 24 h",
     },
 ];
 
@@ -113,23 +134,65 @@ pub struct SuggestedRule {
     pub severity: Severity,
 }
 
-/// Suggested rules beyond [`REPEAT_RULES`]. A probe followed by a credential is one actor's ordinary sequence on
-/// one decoy, so it stays `medium` (SIEM review of #12); only spraying across decoys is `high`.
-pub const SUGGESTED_RULES: [SuggestedRule; 2] = [
-    SuggestedRule {
-        name: "deception_probe_then_credential",
-        matches: "deception.session.start followed by deception.auth.credential from the same indicator",
-        window_secs: 600,
-        cross_device: false,
-        severity: Severity::Medium,
-    },
-    SuggestedRule {
-        name: "deception_credential_spray",
-        matches: "deception.auth.credential from the same indicator on two or more decoys",
-        window_secs: 600,
-        cross_device: true,
-        severity: Severity::High,
-    },
+/// Rules beyond [`REPEAT_RULES`]. A probe followed by a credential is one actor's ordinary sequence on one decoy,
+/// so it stays `medium` (SIEM review of #12). The former `deception_credential_spray` suggestion is now `HIGH 1`.
+pub const SUGGESTED_RULES: [SuggestedRule; 1] = [SuggestedRule {
+    name: "deception_probe_then_credential",
+    matches: "deception.session.start followed by deception.auth.credential from the same indicator",
+    window_secs: 600,
+    cross_device: false,
+    severity: Severity::Medium,
+}];
+
+/// Deduplication keys (purpose, key). `tenant` is in every key: nothing is ever counted or matched across tenants.
+pub const DEDUP_KEYS: [(&str, &str); 5] = [
+    ("record_storage", "(tenant, event_id)"),
+    (
+        "correlation_feed",
+        "(tenant, sensor.sensor_id, session_id, category)",
+    ),
+    (
+        "alerts",
+        "(tenant, sensor.sensor_id, indicator, category) per hour",
+    ),
+    (
+        "password_grouping",
+        "(tenant, password.key_id, password.hmac_sha256)",
+    ),
+    (
+        "payload_grouping",
+        "(tenant, raw_input.key_id, raw_input.hmac_sha256)",
+    ),
+];
+
+/// What the SIEM drops at the ingest boundary, after verifying the signature and before anything is stored,
+/// indexed, logged, correlated or placed in `detail` (field, rule).
+pub const DROP_AT_INGEST: [(&str, &str); 7] = [
+    (
+        "data.password.value",
+        "always (plain mode); the attempt still alerts",
+    ),
+    ("data.password.sha256", "always (deprecated unkeyed hash)"),
+    (
+        "data.raw_input.b64, data.raw_input.sha256",
+        "always (non-empty only in plain mode)",
+    ),
+    (
+        "http.request data.target",
+        "re-apply the sensor's query-string redaction (secret and password parameter values) for plain-mode sensors",
+    ),
+    (
+        "http.request data.body.b64, data.body.sha256",
+        "always; keep only body.declared_length",
+    ),
+    (
+        "http.request header values of Authorization, Proxy-Authorization and Cookie",
+        "always; header names stay indexable",
+    ),
+    (
+        "raw_b64 members (for example username.raw_b64)",
+        "may be stored, never indexed",
+    ),
 ];
 
 /// `CorrEvent.source` for every Chimera event.
@@ -340,7 +403,7 @@ pub fn to_corr_event(event: &Event, device_id: i32) -> CorrEvent {
 /// The machine-readable mapping table (`schemas/siem-mapping.v1.json` holds exactly this).
 pub fn mapping_table() -> Value {
     json!({
-        "description": "chimera.event/1 to SecureSeaHorse SIEM CorrEvent mapping (#12). Proposed by Chimera; see docs/SIEM_MAPPING.md. Severity is assigned by the SIEM, never sent by sensors. A single event is at most medium; high comes only from the SIEM's repeat rules, and critical only from escalating high hits on several decoys.",
+        "description": "chimera.event/1 to SecureSeaHorse SIEM CorrEvent mapping (#12). Agreed in the SIEM review of #12; see docs/SIEM_MAPPING.md. Severity is assigned by the SIEM, never sent by sensors. A single event is at most medium; high comes only from the SIEM's repeat rules, and critical only from escalating high hits on several decoys.",
         "schema": crate::SCHEMA_VERSION,
         "source": SOURCE,
         "severity_scale": ["low", "medium", "high", "critical"],
@@ -348,11 +411,15 @@ pub fn mapping_table() -> Value {
         "correlation": {
             "environments": ["production"],
             "requires_verified_signature": true,
-            "status": "proposed; to confirm with the SIEM PM",
+            "status": CORRELATION_STATUS,
             "repeated_decided_by": "siem",
+            "scope": "per tenant; nothing is ever counted or matched across tenants",
+            "inputs": "production events verified against an enrolled key, deduplicated on event_id; lab, unsigned, unknown_key, retired_key and failed events never count",
+            "windows": "sliding, evaluated on each event; event time is ts clamped to SIEM receipt time; an event arriving later than a rule's window is stored but does not count",
             "indicator_prefix_len": {"ipv4": INDICATOR_PREFIX_LEN.0, "ipv6": INDICATOR_PREFIX_LEN.1},
             "max_repeat_severity": MAX_REPEAT_SEVERITY.as_str(),
             "repeat_rules": REPEAT_RULES.iter().map(|r| json!({
+                "id": r.id,
                 "name": r.name,
                 "category": r.category,
                 "group_by": r.group_by,
@@ -360,6 +427,8 @@ pub fn mapping_table() -> Value {
                 "threshold": r.threshold,
                 "window_secs": r.window_secs,
                 "severity": r.severity.as_str(),
+                "result_category": r.result_category,
+                "alert_once_per": r.alert_once_per,
             })).collect::<Vec<_>>(),
             "suggested_rules": SUGGESTED_RULES.iter().map(|r| json!({
                 "name": r.name,
@@ -370,10 +439,14 @@ pub fn mapping_table() -> Value {
             })).collect::<Vec<_>>(),
             "critical": {
                 "rule": "multi_device_campaign",
-                "requires": "high repeat-rule hits on at least min_distinct_devices distinct device_ids",
+                "requires": "at least min_distinct_devices distinct enrolled sensor_ids (bound device_ids) of the same tenant, each contributing a verified high, within window_secs",
                 "min_distinct_devices": CRITICAL_MIN_DISTINCT_DEVICES,
+                "window_secs": CRITICAL_WINDOW_SECS,
+                "scope": "per tenant, including the cooldown",
             },
+            "dedup_keys": DEDUP_KEYS.iter().map(|(k, v)| (k.to_string(), Value::from(*v))).collect::<Map<_, _>>(),
         },
+        "drop_at_ingest": DROP_AT_INGEST.iter().map(|(f, r)| json!({"field": f, "rule": r})).collect::<Vec<_>>(),
         "fields": {
             "device_id": "device_id of the 0x0D batch (bound to the connection)",
             "timestamp_ms": "ts, as milliseconds since the Unix epoch (UTC)",

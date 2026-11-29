@@ -2,8 +2,17 @@
   "correlation": {
     "critical": {
       "min_distinct_devices": 2,
-      "requires": "high repeat-rule hits on at least min_distinct_devices distinct device_ids",
-      "rule": "multi_device_campaign"
+      "requires": "at least min_distinct_devices distinct enrolled sensor_ids (bound device_ids) of the same tenant, each contributing a verified high, within window_secs",
+      "rule": "multi_device_campaign",
+      "scope": "per tenant, including the cooldown",
+      "window_secs": 300
+    },
+    "dedup_keys": {
+      "alerts": "(tenant, sensor.sensor_id, indicator, category) per hour",
+      "correlation_feed": "(tenant, sensor.sensor_id, session_id, category)",
+      "password_grouping": "(tenant, password.key_id, password.hmac_sha256)",
+      "payload_grouping": "(tenant, raw_input.key_id, raw_input.hmac_sha256)",
+      "record_storage": "(tenant, event_id)"
     },
     "environments": [
       "production"
@@ -12,22 +21,29 @@
       "ipv4": 32,
       "ipv6": 64
     },
+    "inputs": "production events verified against an enrolled key, deduplicated on event_id; lab, unsigned, unknown_key, retired_key and failed events never count",
     "max_repeat_severity": "high",
     "repeat_rules": [
       {
+        "alert_once_per": "(tenant, source) cooldown",
         "category": "deception.auth.credential",
-        "count": "events",
-        "group_by": "indicator aggregated to the prefix lengths in indicator_prefix_len",
-        "name": "deception_credential_repeat_source",
+        "count": "distinct event_ids, on any of the tenant's sensors, before the per-session collapse",
+        "group_by": "(tenant, source): indicator aggregated to the prefix lengths in indicator_prefix_len",
+        "id": "HIGH 1",
+        "name": "deception_credential_spray",
+        "result_category": "deception.auth.repeated",
         "severity": "high",
         "threshold": 3,
         "window_secs": 600
       },
       {
+        "alert_once_per": "(tenant, password.key_id, password.hmac_sha256) per 24 h",
         "category": "deception.auth.credential",
-        "count": "distinct session_ids, or distinct decoys (device_id, sensor.decoy)",
-        "group_by": "credential fingerprint (password.key_id, password.hmac_sha256); never the value",
+        "count": "distinct enrolled sensor_ids",
+        "group_by": "(tenant, password.key_id, password.hmac_sha256); never the value",
+        "id": "HIGH 2",
         "name": "deception_credential_reuse",
+        "result_category": "deception.credential.reuse",
         "severity": "high",
         "threshold": 2,
         "window_secs": 86400
@@ -35,7 +51,8 @@
     ],
     "repeated_decided_by": "siem",
     "requires_verified_signature": true,
-    "status": "proposed; to confirm with the SIEM PM",
+    "scope": "per tenant; nothing is ever counted or matched across tenants",
+    "status": "agreed in the SIEM review of #12; SIEM v5.2 commitment",
     "suggested_rules": [
       {
         "cross_device": false,
@@ -43,17 +60,41 @@
         "name": "deception_probe_then_credential",
         "severity": "medium",
         "window_secs": 600
-      },
-      {
-        "cross_device": true,
-        "matches": "deception.auth.credential from the same indicator on two or more decoys",
-        "name": "deception_credential_spray",
-        "severity": "high",
-        "window_secs": 600
       }
-    ]
+    ],
+    "windows": "sliding, evaluated on each event; event time is ts clamped to SIEM receipt time; an event arriving later than a rule's window is stored but does not count"
   },
-  "description": "chimera.event/1 to SecureSeaHorse SIEM CorrEvent mapping (#12). Proposed by Chimera; see docs/SIEM_MAPPING.md. Severity is assigned by the SIEM, never sent by sensors. A single event is at most medium; high comes only from the SIEM's repeat rules, and critical only from escalating high hits on several decoys.",
+  "description": "chimera.event/1 to SecureSeaHorse SIEM CorrEvent mapping (#12). Agreed in the SIEM review of #12; see docs/SIEM_MAPPING.md. Severity is assigned by the SIEM, never sent by sensors. A single event is at most medium; high comes only from the SIEM's repeat rules, and critical only from escalating high hits on several decoys.",
+  "drop_at_ingest": [
+    {
+      "field": "data.password.value",
+      "rule": "always (plain mode); the attempt still alerts"
+    },
+    {
+      "field": "data.password.sha256",
+      "rule": "always (deprecated unkeyed hash)"
+    },
+    {
+      "field": "data.raw_input.b64, data.raw_input.sha256",
+      "rule": "always (non-empty only in plain mode)"
+    },
+    {
+      "field": "http.request data.target",
+      "rule": "re-apply the sensor's query-string redaction (secret and password parameter values) for plain-mode sensors"
+    },
+    {
+      "field": "http.request data.body.b64, data.body.sha256",
+      "rule": "always; keep only body.declared_length"
+    },
+    {
+      "field": "http.request header values of Authorization, Proxy-Authorization and Cookie",
+      "rule": "always; header names stay indexable"
+    },
+    {
+      "field": "raw_b64 members (for example username.raw_b64)",
+      "rule": "may be stored, never indexed"
+    }
+  ],
   "examples": [
     {
       "corr_event": {

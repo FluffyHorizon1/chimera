@@ -1,6 +1,8 @@
 # Mapping `chimera.event/1` to the SIEM's `CorrEvent` (#12)
 
-Status: **proposed by Chimera, for the SIEM side to confirm** (SecureSeaHorseSIEM#28). The machine-readable form is
+Status: **agreed** in the [SIEM review of #12](https://github.com/FluffyHorizon1/chimera/issues/12#issuecomment-7263210154)
+(SecureSeaHorseSIEM#28). Everything the SIEM does here is a SIEM v5.2 commitment, after the device/tenant binding
+and signature verification of #75. The machine-readable form is
 [`schemas/siem-mapping.v1.json`](../schemas/siem-mapping.v1.json), and the reference implementation is
 `chimera_event::siem_mapping` (`to_corr_event`). Tests in `crates/chimera-event/tests/siem_mapping.rs` check that
 the table, the examples and the code agree, that every kind has a mapping, that no single event maps above
@@ -14,8 +16,9 @@ the table, the examples and the code agree, that every kind has a mapping, that 
   password is `medium`.
 - **`high` is only for repeated or spray activity, and the SIEM decides what is repeated.** Only the SIEM sees
   across sensors and sessions; sensors stay stateless about severity. See [Repeat rules](#repeat-rules-high).
-- **`critical` is only the SIEM's escalation** of `high` repeat-rule hits on **at least two distinct decoys**
-  (`device_id`s), through the coordinated-attack correlation (approved on #12). Nothing a sensor sends maps to it.
+- **`critical` is only the SIEM's escalation**: 2 or more distinct enrolled sensors of the same tenant, each with a
+  verified `high`, within 300 s ([Escalation](#escalation-to-critical)). Nothing a sensor sends maps to it.
+- **Everything is per `tenant`.** Nothing is ever counted, grouped, deduplicated or matched across tenants.
 - **`lab` events never raise production alerts.** They are stored and shown, but never fed to correlation or
   alerting.
 - **Plaintext passwords are stripped at ingest, and the SIEM still alerts** on the attempt (see
@@ -29,12 +32,15 @@ The SIEM's severity scale is fixed: exactly the lowercase strings `low`, `medium
 For each record of a `0x0D` batch, the SIEM:
 
 1. parses it strictly and drops unsupported versions and unknown kinds (counted), as in EVENT_SCHEMA.md;
-2. checks the enrolment binding and the signature (see [SIGNING.md](SIGNING.md) and #75); a record that fails is
-   rejected, not mapped;
+2. verifies the signature and the enrolment binding **on the received bytes** (see [SIGNING.md](SIGNING.md) and
+   #75); a record that fails is rejected, not mapped. Verification comes before stripping because the signature
+   covers the unstripped record; for a stripped record the SIEM stores the verification result;
 3. strips what must not be stored (see [Fields the SIEM must drop](#fields-the-siem-must-drop));
-4. stores the record and builds its `CorrEvent` as below;
-5. feeds the `CorrEvent` to correlation and alerting **only if** `sensor.environment` is `production` and the
-   signature verified (`siem_mapping::feeds_correlation` covers the environment part).
+4. stores the record;
+5. builds its `CorrEvent` as below;
+6. deduplicates ([Deduplication keys](#deduplication-keys));
+7. feeds the `CorrEvent` to correlation and alerting **only if** `sensor.environment` is `production` and the
+   signature verified against an enrolled key (`siem_mapping::feeds_correlation` covers the environment part).
 
 ## `CorrEvent` fields
 
@@ -83,59 +89,77 @@ For each record of a `0x0D` batch, the SIEM:
 
 ## Correlation and rules
 
+### What every rule counts
+
+- **Inputs:** only `production` events that verified against an enrolled key, after deduplication on `event_id`, so
+  resends never inflate a count. Lab, unsigned, `unknown_key`, `retired_key` and failed events never feed any rule,
+  alert, response action or fingerprint store.
+- **Scope:** per `tenant`, always.
+- **Windows:** sliding, evaluated on each event. Event time is `ts` clamped to the SIEM's receipt time. An event that
+  arrives later than a rule's window (for example a spool backlog after an outage) is stored and searchable but does
+  not count, so a backlog replay cannot look like a burst.
+- **Source:** the attacker address (`indicator`) aggregated to IPv4 `/32` or IPv6 `/64`, the sensor's own
+  per-source aggregation (#16), so one IPv6 host does not look like many.
+- Per-event fields such as `attempt` and `suppressed` are informational: the SIEM may show them but never uses them
+  to raise severity.
+
 ### Repeat rules (`high`)
 
-Status: **proposed, to confirm with the SIEM PM.** The thresholds and windows are also in
-`schemas/siem-mapping.v1.json` (`correlation.repeat_rules`) and in `chimera_event::siem_mapping::REPEAT_RULES`.
-Both rules count individual `deception.auth.credential` events from `production` sensors with verified signatures,
-deduplicated by `event_id` only (not by session), and raise one `high` alert per group and window.
+The SIEM decides "repeated"; sensors stay stateless about severity. The values are also in
+`schemas/siem-mapping.v1.json` (`correlation.repeat_rules`) and `chimera_event::siem_mapping::REPEAT_RULES`.
 
-| Rule (suggested name) | Groups by | Fires when | Window | Severity |
+| Rule | Groups by | Fires on | Window | Severity |
 | --- | --- | --- | --- | --- |
-| 1. `deception_credential_repeat_source` | `indicator`, aggregated to the sensor's per-source prefix (IPv4 `/32`, IPv6 `/64`, as #16) | 3 or more password-bearing `auth.attempt` events | 10 minutes (sliding) | `high` |
-| 2. `deception_credential_reuse` | Credential fingerprint: `password.key_id` plus `password.hmac_sha256`, **never the value** | The same fingerprint in 2 or more distinct sessions (`session_id`), or on 2 or more distinct decoys (`device_id`, `sensor.decoy`) | 24 hours (sliding) | `high` |
+| HIGH 1: `deception_credential_spray` | (`tenant`, source), source aggregated to IPv4 `/32` or IPv6 `/64` | 3 or more distinct `event_id`s of `deception.auth.credential`, on any of the tenant's sensors | 600 s (sliding) | `high` |
+| HIGH 2: `deception_credential_reuse` | (`tenant`, `password.key_id`, `password.hmac_sha256`), never the value | the same fingerprint on 2 or more distinct enrolled sensors (`sensor_id`s) | 86400 s (24 h) (sliding) | `high` |
 
-- Rule 1 aggregates IPv6 indicators to `/64` so that one host with a routed prefix counts once.
-- Rule 2 only applies in the default `hmac_sha256` password mode: `length_only` and `none` carry no fingerprint, and
-  a `plain` value is stripped at ingest. Fingerprints only compare within one `key_id`, so a key rotation starts
-  afresh.
-- **Recommendation: one capture HMAC key per tenant.** Cross-decoy credential matching (rule 2 and the spray rule)
-  only works between sensors that share a capture key and `key_id`. Give every sensor of a tenant the same key file
-  and `key_id`, and give each tenant its own key, so hashes never compare across tenants. Rotate per tenant.
+- HIGH 1 counts attempts **before** the per-session collapse used for the escalation feed, so one session making 3
+  attempts is "repeated". Its cooldown is per (`tenant`, source), not global. Its result is fed back into
+  correlation as a `high` `deception.auth.repeated` `CorrEvent` carrying the originating sensor's `device_id`.
+- HIGH 2 raises one alert per fingerprint per 24 h, fed back as `deception.credential.reuse`. Repeats on one sensor
+  are covered by HIGH 1. It only applies in the default `hmac_sha256` password mode (`length_only` and `none` carry
+  no fingerprint, and a `plain` value is stripped at ingest), and fingerprints compare only within one `key_id`, so
+  a key rotation starts afresh. The SIEM keeps a 24 h fingerprint store and never holds the capture key.
+- **Recommendation: one capture HMAC key per tenant.** HIGH 2 matches across decoys only within one capture key:
+  two deployments of a tenant with different keys produce different HMACs for the same password and never match.
+  Give every sensor of a tenant the same key file and `key_id`, and give each tenant its own key, never shared
+  across tenants. The SIEM records the `key_id`s seen per tenant and flags a `key_id` that appears under two tenants.
 - Neither rule ever gives `critical`.
 
 ### Escalation to `critical`
 
-- **Coordinated attack (existing `multi_device_campaign`, `critical`).** Only `high` repeat-rule hits take part,
-  and per the owner decision the escalation needs hits on **at least two distinct decoys**: the rule must count
-  distinct `device_id`s (at least two) rather than events. The SIEM side to confirm.
+- **Coordinated attack (`multi_device_campaign`, `critical`):** 2 or more distinct enrolled sensors (`sensor_id`s, equivalently bound `device_id`s) of the same tenant, each contributing a verified `high`, within 300 s
+  (the SIEM's campaign window). The rule and its cooldown are per tenant; the correlation-feed deduplication
+  applies, so one session counts once. A decoy plus a real host of the same tenant counts as two devices.
 - Single events (at most `medium`) never feed the escalation directly.
 
 ### Other rules
 
 - **Existing agent rules.** `source` is `chimera`, so decoy events do not match rules written for agent telemetry
-  (`session`/`login_failed`, `traffic`/`brute_force` and so on). That is intended: a decoy touch is already a
-  low-false-positive signal and should not be counted as a failed logon on a real host.
-- **Suggested further rules** (names for the SIEM to adopt or change):
-  - `deception_credential_spray` (`high`, cross-device): `deception.auth.credential` from the same `indicator` on
-    two or more decoys within 10 minutes. This needs grouping by `indicator`, which the SIEM's rules do not offer
-    today. Rule 1 above covers the single-decoy case.
-  - `deception_probe_then_credential` (`medium`, single device, as agreed in the SIEM review of #12):
-    `deception.session.start` followed by `deception.auth.credential` from the same `indicator` within 10 minutes.
-  - Both suggested rules are also in `schemas/siem-mapping.v1.json` (`correlation.suggested_rules`) and in
-    `chimera_event::siem_mapping::SUGGESTED_RULES`.
-  - Per-event alerting: any `medium` production decoy event raises an alert at its own severity, subject to the
-    alert deduplication below.
+  (`session`/`login_failed`, `traffic`/`brute_force` and so on), nor the alert-engine thresholds on agent
+  `SecurityEvent` categories. That is intended: a decoy touch is already a low-false-positive signal and should not
+  be counted as a failed logon on a real host. The campaign rule matches any source at `high`, as intended.
+- **Sigma** runs on agent telemetry only until it filters on `logsource`; any Sigma hit on a Chimera event is capped
+  at `high`.
+- **Response actions.** Incidents raised from decoy events do not trigger automated response actions (quarantine or
+  IP blocking) unless the operator opts in.
+- `deception_probe_then_credential` (`medium`, single device, as agreed in the SIEM review of #12):
+  `deception.session.start` followed by `deception.auth.credential` from the same source within 600 s. It is in
+  `schemas/siem-mapping.v1.json` (`correlation.suggested_rules`) and `chimera_event::siem_mapping::SUGGESTED_RULES`.
+- Per-event alerting: one alert per (`tenant`, `sensor.sensor_id`, source, `category`) per hour, with a count, at the
+  event's own severity (at most `medium`).
 
 ## Deduplication keys
 
+`tenant` is in every key (`correlation.dedup_keys` in the table, `siem_mapping::DEDUP_KEYS` in code).
+
 | Purpose | Key | Notes |
 | --- | --- | --- |
-| Record storage | `event_id` | Agreed on #8; resends after a reconnect are expected |
-| Correlation feed | (`sensor.sensor_id`, `session_id`, `category`) | For rules other than the repeat rules: at most one `CorrEvent` per session and category reaches them, so one brute-force session counts once. The repeat rules count events (deduplicated by `event_id` only), and `critical` needs at least two distinct decoys whatever the count |
+| Record storage | (`tenant`, `event_id`) | Agreed on #8; resends after a reconnect are expected. `event_id` is globally unique; the tenant keeps stores apart |
+| Correlation feed | (`tenant`, `sensor.sensor_id`, `session_id`, `category`) | For the escalation and rules other than the repeat rules: one `CorrEvent` per session and category, so one brute-force session counts once. HIGH 1 counts `event_id`s before this collapse |
 | Alerts | (`tenant`, `sensor.sensor_id`, `indicator`, `category`) per hour | One alert with a count instead of one per attempt |
-| Password grouping | (`password.key_id`, `password.hmac_sha256`) | Equal hashes mean equal passwords only under the same `key_id`; never compare across key ids |
-| Payload grouping | (`raw_input.key_id`, `raw_input.hmac_sha256`) | The same rule |
+| Password grouping | (`tenant`, `password.key_id`, `password.hmac_sha256`) | Equal hashes mean equal passwords only under the same `key_id` and tenant; never compare across key ids or tenants |
+| Payload grouping | (`tenant`, `raw_input.key_id`, `raw_input.hmac_sha256`) | The same rule |
 
 ## Fields the SIEM may index
 
@@ -151,18 +175,24 @@ the counters (`suppressed`, `events_dropped`, `duration_ms`, `bytes_in`, `bytes_
   correlation or authorisation (#75).
 - Every captured field (`CapturedText`, header names, `target`) is untrusted attacker input: escape it on display
   and never evaluate or interpolate it (EVENT_SCHEMA.md).
-- Source addresses and usernames are personal data: index them under the SIEM's retention policy.
+- Source addresses and usernames are personal data: index them under the SIEM's retention policy. Users sometimes
+  type a password at the username prompt, so `username.text` is shown escaped and never used in a fingerprint.
 
 ## Fields the SIEM must drop
 
-At the ingest boundary, before anything is stored or indexed:
+At the parse boundary, after the signature is verified and before anything is stored, indexed, logged, correlated or
+placed in `detail` (`drop_at_ingest` in the table, `siem_mapping::DROP_AT_INGEST` in code). SIEM log lines for
+Chimera events carry only identifiers and counters, never captured fields.
 
 - `password.value` (`plain` mode). Owner decision: stripped, and the attempt still alerts.
 - `password.sha256` (deprecated unkeyed hash; reversible for common passwords).
 - `raw_input.b64` and `raw_input.sha256` (non-empty only in `plain` mode, and they contain the passwords).
-- In `http.request`: the values of `Authorization` and `Proxy-Authorization` headers, and the body (`body.b64`,
-  `body.sha256`) when the body carries, or may carry, a password. That is the sensor's own redaction rule for
-  non-`plain` modes, applied again at ingest so that `plain`-mode sensors get the same treatment.
+- `http.request` `target`: the SIEM re-applies the sensor's query-string redaction (secret and password parameter
+  values) for `plain`-mode sensors, because `target` reaches `detail` and the index.
+- `http.request` `body.b64` and `body.sha256`, always: only `body.declared_length` is kept. (Sensors no longer store
+  bodies.)
+- `http.request` header values of `Authorization`, `Proxy-Authorization` and `Cookie`, always. Header names stay
+  indexable.
 - `username.raw_b64` and other `raw_b64` members may be stored but not indexed.
 
 `sig.value` may be stored for re-verification; it is not useful as an index.
@@ -200,17 +230,19 @@ OCSF is on the SIEM's roadmap and is a natural export target. Likely classes: Au
 `auth.attempt`, Network Activity (4001) for `session.start`, `session.rejected` and `session.end`, and HTTP Activity
 (4002) for `http.request`, with `src` and `dst` as endpoints. Not specified here.
 
-## For the SIEM side to confirm or implement
+## Agreed in the SIEM review (#12)
 
-1. The category names, the severities per kind (a single event at most `medium`) and the `CorrEvent` field mapping
-   above.
-2. `multi_device_campaign` counts distinct `device_id`s (at least two) for the decoy escalation.
-3. Lab and unverified events are kept out of correlation and alerting.
-4. The correlation-feed and alert deduplication keys.
-5. The ingest stripping rules, including the HTTP header and body rule for `plain`-mode sensors.
-6. The clamp for future `timestamp_ms`.
-7. Whether to adopt the suggested rules, and grouping by `indicator` for the credential-spray rule.
-8. The two repeat rules (`high`) as specified: the thresholds and windows, `indicator` aggregation to `/32` and
-   `/64`, grouping by the credential fingerprint (`key_id` plus `hmac_sha256`, never the value), and counting
-   events rather than sessions for them.
-9. That `critical` comes only from escalating `high` repeat-rule hits on at least two distinct `device_id`s.
+The [SIEM review](https://github.com/FluffyHorizon1/chimera/issues/12#issuecomment-7263210154) accepted the
+categories, the `CorrEvent` field mapping, `source = "chimera"`, the deduplication keys (with `tenant` added) and the
+drop list (with the additions above), and confirmed:
+
+1. A single credential submission is `medium`; a bare attempt is `medium`; everything else is `low`.
+2. HIGH 1, HIGH 2 and the `critical` escalation as defined above, decided by the SIEM.
+3. Every count and key is per tenant; only `production`, verified, enrolled events count.
+4. The ingest order: verify before stripping.
+5. The clamp for future `timestamp_ms` (the original `ts` is kept in the stored record).
+6. OCSF as a later export target.
+
+All of it is SIEM v5.2 work, after the device/tenant binding and signature verification from #75. An optional
+idea from the review, not adopted yet: a `chimera-sensor` command that computes the HMACs of a common-password list
+with the deployment key, for the SIEM to use as a suppression list.
