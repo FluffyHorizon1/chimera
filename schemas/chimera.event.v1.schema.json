@@ -399,7 +399,7 @@
       "type": "object"
     },
     "PasswordMode": {
-      "description": "How a password was recorded, chosen by sensor configuration.\n\nApproved model (#24): `hmac_sha256` is the default, `none` is supported and `plain` needs an explicit operator\nopt-in. The sensor-side capture (key management, defaults, opt-in) is implemented in #24; until then the sensor\ncannot produce `hmac_sha256`. `sha256` (unkeyed) is deprecated and kept only so existing records stay readable.\n\nPROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "description": "How a password was recorded, chosen by sensor configuration.\n\nApproved model (#24): `hmac_sha256` is the sensor default, `none` is supported and `plain` needs an explicit\noperator opt-in. `sha256` (unkeyed) is deprecated: current sensors never write it, and it is kept only so existing\nrecords stay readable.\n\nPROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
       "oneOf": [
         {
           "const": "hmac_sha256",
@@ -424,7 +424,15 @@
       ]
     },
     "RawCapture": {
-      "description": "A bounded prefix of the raw bytes the peer sent, protocol framing included.\n\nPROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "dependentRequired": {
+        "hmac_sha256": [
+          "key_id"
+        ],
+        "key_id": [
+          "hmac_sha256"
+        ]
+      },
+      "description": "A bounded prefix of the raw bytes the peer sent, protocol framing included.\n\nRaw input contains every password the peer sent, so it follows the sensor's password mode (#24):\n\n- `plain`: the bytes (`b64`) and the unkeyed `sha256` of all of them;\n- `hmac_sha256`: no bytes, no unkeyed hash; `hmac_sha256` and `key_id` instead, under the same per-deployment key\n  as the passwords;\n- `none`: no bytes and no hash, only the counts.\n\nPROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
       "properties": {
         "b64": {
           "description": "Base64 (standard alphabet, padded) of the first `captured_bytes` bytes received. Empty unless the password\nmode is `plain`, because raw input contains the passwords.",
@@ -436,9 +444,21 @@
           "minimum": 0,
           "type": "integer"
         },
-        "sha256": {
-          "description": "Lowercase hex SHA-256 over all `total_bytes` bytes, so identical payloads can be grouped even when truncated.",
+        "hmac_sha256": {
+          "description": "Lowercase hex HMAC-SHA256 over all `total_bytes` bytes under the per-deployment key; present only when the\npassword mode is `hmac_sha256`. Groups identical payloads within one `key_id`.",
           "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "key_id": {
+          "description": "Identifier of the key behind `hmac_sha256` (an operator label, never key material); present exactly when\n`hmac_sha256` is.",
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9._:-]+$",
+          "type": "string"
+        },
+        "sha256": {
+          "description": "Lowercase hex SHA-256 over all `total_bytes` bytes, so identical payloads can be grouped even when truncated.\nEmpty unless the password mode is `plain`: an unkeyed hash of a short session that contains a password can be\nreversed by guessing.",
+          "pattern": "^([0-9a-f]{64})?$",
           "type": "string"
         },
         "total_bytes": {

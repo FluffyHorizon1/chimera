@@ -209,26 +209,49 @@ is omitted when 0.
 | `method` | string | `"telnet_login"`, `"http_form"` (form or query fields) or `"http_basic"` (`Authorization: Basic`) |
 | `username` | CapturedText | As typed |
 | `password.mode` | `"hmac_sha256"` \| `"none"` \| `"plain"` \| `"sha256"` | Set by sensor configuration; see below |
-| `password.length` | integer | Bytes received, before truncation |
-| `password.hmac_sha256` | lowercase hex (64) | Only when `mode` is `hmac_sha256`: HMAC-SHA256 of the bytes kept, keyed with the per-deployment key |
+| `password.length` | integer | Length in **bytes** (not characters) as received, before truncation. Present in every mode. |
+| `password.hmac_sha256` | lowercase hex (64) | Only when `mode` is `hmac_sha256`: HMAC-SHA256 of the bytes kept, keyed with the per-deployment key (see below) |
 | `password.key_id` | string, 1–128 of `[A-Za-z0-9._:-]` | Only when `mode` is `hmac_sha256`: identifies the key (an operator label, never key material). Changes on rotation; equal hashes mean equal passwords only under the same `key_id`. |
 | `password.value` | CapturedText | Only when `mode` is `plain` |
 | `password.sha256` | lowercase hex (64) | Only when `mode` is `sha256` (deprecated): unkeyed hash of the bytes kept |
 | `success` | bool | Always `false`. Decoys never grant access. |
 
-**Password modes.** The approved model (#24) is:
+**Password modes** (owner decision, implemented in #24; set by `[capture] password` in the sensor configuration):
 
-- `hmac_sha256` (approved default): keyed hash plus length, so repeated passwords can be grouped without storing
-  them. The sensor cannot produce it yet; key management and the capture itself are implemented in #24, and until
-  then the sensor's configuration rejects it.
+- `hmac_sha256` (**default**): keyed hash plus length, so repeated passwords can be grouped without storing them.
+  The sensor refuses to start in this mode without a usable key; it never falls back to another mode.
 - `none`: length only. Earlier builds wrote `omit`; the typed reader still accepts `omit` and re-serialises it as
-  `none`.
-- `plain`: the password as CapturedText. Explicit operator opt-in only, with a startup warning (#24). Today it is
-  still the sensor's default.
-- `sha256` (deprecated): unkeyed SHA-256. Kept so existing records remain readable; new deployments should not
-  produce it.
+  `none`. Current sensors write `none`.
+- `plain`: the password as CapturedText. Needs `password = "plain"` **and** `allow_plain = true`, and logs a
+  warning naming the risk at every start.
+- `sha256` (deprecated): unkeyed SHA-256. Current sensors refuse to write it (unkeyed hashes of common passwords are
+  reversed by lookup); it stays in the schema so existing records remain readable.
 
 The JSON Schema enforces which of `value`, `hmac_sha256`, `key_id` and `sha256` may appear for each mode.
+
+**What is hashed and counted.** `length` counts bytes, never characters: attacker input is often not valid UTF-8, so
+bytes are the only length every input has (`pässwörd` is 8 characters and 10 bytes). The HMAC covers the bytes kept
+(at most the decoy's line or field limit, see `truncated` on the other fields) exactly as the protocol delivered
+them: the Telnet line after option negotiation is removed, form and query values after `%XX` and `+` decoding, and
+`Authorization: Basic` credentials after base64 decoding. There is no Unicode normalisation.
+
+**The key.** `hmac_sha256` is HMAC-SHA256 (RFC 2104) with the per-deployment secret key as the HMAC key; the key is
+the salt, so there is no separate salt value. Hashes are comparable only under the same `key_id`. The key is at
+least 32 random bytes, created with `chimera-sensor gen-key`, stored in a file only its owner can read, never logged
+and never sent to the SIEM (the SIEM groups by hash value and does not need it). Whoever holds both the key and the
+events can test password guesses against the hashes, so keep the key apart from the event store. Rotation: create a
+new key file and a new `key_id`, then restart; earlier events keep their old `key_id`. Key handling is described in
+the README ("Credential capture").
+
+Known-answer values, for checking another implementation. The key is **TEST-ONLY** (the bytes `0x00` to `0x1f`)
+and must never be used in a deployment:
+
+| Key (hex) | Password bytes | `length` | `hmac_sha256` |
+| --- | --- | --- | --- |
+| `000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f` | `hunter2` | 7 | `8629d712da366318588317f3f98c728c71d4819f843d95db8803c019c561c1e7` |
+| same | `pässwörd` (UTF-8) | 10 | `c2d786a6125fad443fe25e59a477ece9ba1ba167b354453317f7ebf36c216f7a` |
+| same | `xc3511` | 6 | `57db291199c4e313bca414cdfbb22811c73a327564693b183431bfd40897af63` |
+| same | (empty) | 0 | `d38b42096d80f45f826b44a9d5607de72496a415d3f4a1a8c88e3bb9da8dc1cb` |
 **Plaintext at the SIEM (owner decision):** the SIEM strips plaintext password fields at the ingest boundary and still
 raises the alert for the attempt (SecureSeaHorseSIEM#28).
 
@@ -250,7 +273,9 @@ raises the alert for the attempt (SecureSeaHorseSIEM#28).
 | `raw_input.b64` | string | Base64 of the first `captured_bytes` bytes received, Telnet framing included. Empty (`captured_bytes` 0) when the password mode is not `plain`, because raw input contains the passwords. |
 | `raw_input.captured_bytes` | integer | Bytes captured |
 | `raw_input.total_bytes` | integer | Bytes received in total |
-| `raw_input.sha256` | hex string | SHA-256 over all `total_bytes` bytes, for grouping identical payloads |
+| `raw_input.sha256` | hex string or `""` | `plain` only: unkeyed SHA-256 over all `total_bytes` bytes, for grouping identical payloads. Empty in the other modes, because an unkeyed hash of a short session that contains a password can be reversed by guessing. |
+| `raw_input.hmac_sha256` | lowercase hex (64), optional | `hmac_sha256` mode only: HMAC-SHA256 over all `total_bytes` bytes under the same per-deployment key as the passwords, for grouping identical payloads within one `key_id` |
+| `raw_input.key_id` | string, optional | Present exactly when `raw_input.hmac_sha256` is; the same label as `password.key_id` |
 | `telnet.options` | array of `{command, option}` | Negotiations the client sent, in order. `command` is one of `will`, `wont`, `do`, `dont` or `sb`; `option` is the code (0–255). At most 64 entries. |
 | `telnet.options_truncated` | `true`, optional | The client sent more than 64 negotiations |
 | `http.requests` | integer | HTTP sessions only: complete requests answered |
@@ -275,10 +300,13 @@ One request received by the HTTP decoy, emitted before any `auth.attempt` it car
 **Redaction when the password mode is not `plain`:**
 
 - `Authorization` and `Proxy-Authorization` header values are withheld: `value.text` is empty and `redacted` is `true`.
-- A body that carried a password field is withheld: `b64` and `sha256` are empty, `captured_bytes` is 0, and
-  `redacted` is `true`.
-- Password values in the query string are replaced with `REDACTED` in `target`.
-- `session.end` keeps no raw input bytes.
+- A body that carried, or may carry, a password is withheld: `b64` and `sha256` are empty, `captured_bytes` is 0,
+  and `redacted` is `true`. That is any body with a form password field, and any body (JSON, XML, multipart, ...)
+  that contains `pass`, `pwd` or `psw` anywhere, case-insensitively. The rule is deliberately broad: a false positive
+  only withholds a body.
+- Values of password-like query parameters (the names above, or any name containing `pass`, `pwd` or `psw`) are
+  replaced with `REDACTED` in `target`.
+- `session.end` keeps no raw input bytes and no unkeyed hash of them (see `raw_input`).
 
 **Handling captured HTTP data:** captured requests routinely contain exploit payloads aimed at web applications and
 log pipelines, such as script tags, template expressions, JNDI lookups and SQL. Any tool that displays or processes
@@ -306,8 +334,8 @@ capture), then the SIEM transport (SecureSeaHorseSIEM#28), then wire compatibili
 | `asn`, `as_org`, `country` | Not part of the sensor schema | Enrichment happens at ingest, not on the sensor (#12) |
 | `phase` / `action` / `outcome` | Not adopted; `kind` kept (`outcome` is carried by `auth.attempt.success` and `http.request.status`) | The SIEM mapping already uses `deception.<kind>` (SecureSeaHorseSIEM#28) |
 | `data` keyed by decoy type | Not adopted; `data` stays keyed by `kind` | Existing producers; one body type per kind is easier to validate |
-| Password as salted HMAC-SHA256 plus length and a salt id | Adopted as `mode: "hmac_sha256"` with `hmac_sha256`, `length` and `key_id`; `none` and opt-in `plain` kept | Owner decision #24; capture implementation is #24 |
-| `password_class` | Not adopted yet | Would need to be computed on the sensor before hashing; decide in #24 |
+| Password as salted HMAC-SHA256 plus length and a salt id | Adopted as `mode: "hmac_sha256"` with `hmac_sha256`, `length` and `key_id` (the per-deployment key is the salt); `none` and opt-in `plain` kept. Implemented in the sensor, and the default (#24). | Owner decision #24 |
+| `password_class` | Not adopted | Not in the approved design for #24; it would be computed on the sensor before hashing and needs its own decision |
 | `redaction` object | Not adopted; per-field `truncated` / `redacted` flags and the password mode are kept | Existing producers; the key id now travels with the hash |
 | Spool file `chimera-YYYYMMDD-HH.jsonl` and syslog/CEF transport | Not adopted | Spool layout is the sensor's; transport is `0x0D` over the agent protocol (SecureSeaHorseSIEM#28, #14) |
 | `sig` (signed events, Ed25519 over RFC 8785 canonical JSON) | Adopted: `sig` `{alg, key_id, value}`, required for `production` | Owner decision (#8, #57); signing is implemented in #57 |
@@ -325,7 +353,7 @@ capture), then the SIEM transport (SecureSeaHorseSIEM#28), then wire compatibili
 - **Training labels** (`malicious`, `synthetic`, scanner allowlists, reviewer). `environment` already separates lab
   traffic from production; analyst labels belong downstream of the sensor. Pseudonymising usernames for training is
   part of the data-protection work (#39).
-- **Sensor identity and display name** in sensor output: #13. **Keyed credential capture**: #24.
+- **Sensor identity and display name** in sensor output: #13.
 - **Event size limit enforcement** and per-source budgets: #16. **End-to-end validation of the sensor's own output
   against the JSON Schema**: #31.
 - **SIEM sign-off.** The provisional markers stay until the SIEM side records its agreement in #8 (ingest contract:
@@ -333,9 +361,9 @@ capture), then the SIEM transport (SecureSeaHorseSIEM#28), then wire compatibili
 
 ## Example
 
-An `auth.attempt` line, with synthetic values and the RFC 5737 documentation address range. It uses the `plain`
-mode (opt-in only); `schemas/examples/auth.attempt.json` shows the approved `hmac_sha256` mode.
+An `auth.attempt` line, with synthetic values and the RFC 5737 documentation address range. It uses the default
+`hmac_sha256` mode, hashed under the TEST-ONLY key above.
 
 ```json
-{"schema":"chimera.event/1","event_id":"01a22379-f97e-70d0-aba1-66dd2431755d","ts":"2026-11-28T18:45:26.014Z","tenant":"scs","sensor":{"sensor_id":"lab-sensor-01","deployment_id":"scs-lab","environment":"lab","decoy":"telnet","profile":"generic-router","software":"chimera-sensor 0.1.0"},"session_id":"01a22379-f95c-710a-8918-45bbf10579c0","seq":1,"src":{"ip":"203.0.113.7","port":51234},"dst":{"ip":"198.51.100.2","port":2323},"kind":"auth.attempt","data":{"attempt":1,"method":"telnet_login","username":{"text":"root"},"password":{"mode":"plain","length":6,"value":{"text":"xc3511"}},"success":false}}
+{"schema":"chimera.event/1","event_id":"01a22379-f97e-70d0-aba1-66dd2431755d","ts":"2026-11-28T18:45:26.014Z","tenant":"scs","sensor":{"sensor_id":"lab-sensor-01","deployment_id":"scs-lab","environment":"lab","decoy":"telnet","profile":"generic-router","software":"chimera-sensor 0.1.0"},"session_id":"01a22379-f95c-710a-8918-45bbf10579c0","seq":1,"src":{"ip":"203.0.113.7","port":51234},"dst":{"ip":"198.51.100.2","port":2323},"kind":"auth.attempt","data":{"attempt":1,"method":"telnet_login","username":{"text":"root"},"password":{"mode":"hmac_sha256","length":6,"hmac_sha256":"57db291199c4e313bca414cdfbb22811c73a327564693b183431bfd40897af63","key_id":"test-only-k1"},"success":false}}
 ```

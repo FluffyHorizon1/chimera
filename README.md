@@ -17,7 +17,8 @@ make no outbound connections and bound every resource. See [`docs/DESIGN.md`](do
 
 Phase 1 in progress. Two low-interaction decoys exist. Both always refuse the login and bound every resource.
 
-- **Telnet:** records login attempts, client option negotiation and bounded raw input.
+- **Telnet:** records login attempts, client option negotiation and bounded raw input (raw bytes only under the
+  `plain` opt-in).
 - **HTTP admin panel:** serves a static login page and a Basic-auth challenge. It records every request (line,
   headers, bounded body) and every credential submitted through a form, a query string or `Authorization: Basic`.
 
@@ -41,12 +42,51 @@ cargo test --workspace
 
 ```bash
 cp chimera.example.toml chimera.toml     # git-ignored; edit sensor_id / deployment_id / tenant
+cargo run -p chimera-sensor -- gen-key --out chimera-capture.key   # once per deployment, see below
 cargo run -p chimera-sensor -- check-config --config chimera.toml
 cargo run -p chimera-sensor -- run --config chimera.toml
 ```
 
 Each decoy runs when its table (`[telnet]`, `[http]`) is present in the configuration. Both listen on loopback by
 default (`127.0.0.1:2323` and `127.0.0.1:8080`), and events are written under `spool/`.
+
+### Credential capture
+
+Captured passwords may be real credentials of third parties, so by default the sensor never stores them
+(issue #24). Each password is recorded as an HMAC-SHA256 under a secret per-deployment key, plus its length in bytes
+and the key's label (`key_id`). Repeated passwords can still be grouped, and the SIEM still alerts on every attempt.
+Raw session input follows the same rule: under the default, no raw bytes and no unkeyed hash of them are kept.
+
+```toml
+[capture]
+password = "hmac_sha256"          # the default; may be omitted
+key_file = "chimera-capture.key"  # written by `chimera-sensor gen-key --out chimera-capture.key`
+key_id = "lab-2026-11"            # a label for the key, never key material
+```
+
+- **Key file.** `gen-key` writes 32 random bytes as hex to a new file. On Unix the file is created with mode `0600`.
+  `gen-key` never overwrites an existing file and never prints the key. You can also supply your own key: at least
+  32 bytes, as hex. On Unix the sensor refuses to start if group or other users can read or write the key file
+  (fix it with `chmod 600`). On Windows, restrict the file's ACL to the service account. The key is read once at
+  startup into memory that is zeroized when released, and is never logged or written to events. It is never needed by the shipper or
+  the SIEM, so keep it apart from the spool. The key cannot be supplied in an environment variable, because child
+  processes and process listings can read those; mount it as a file instead.
+- **Several sensors.** Copy the same key file and `key_id` to every sensor of one deployment, so their hashes are
+  comparable.
+- **Rotation.** Generate a new key file, set a new `key_id`, and restart. Hashes are comparable only under the same
+  `key_id`. Delete the old key once nothing needs to match against it.
+- **No key, no start.** In `hmac_sha256` mode the sensor refuses to start when the key is missing, too short, or
+  readable by others. It never falls back to another mode. `check-config` loads and checks the key too.
+- **Other modes.** `password = "none"` records the length only and needs no key. `password = "plain"` stores
+  passwords and raw input in clear text. It needs the explicit opt-in `allow_plain = true` and logs a warning at
+  every start; use it only for an approved, time-limited lab exercise. The unkeyed `"sha256"` mode is deprecated and
+  refused.
+- **Upgrading.** Earlier builds stored passwords in plain text by default. A configuration with no `[capture]`
+  password setting now selects `hmac_sha256` and fails validation until `key_file` and `key_id` are set. The error
+  message explains the fix. `password = "plain"` without `allow_plain = true`, and `password = "sha256"`, are
+  refused.
+
+The event fields and known-answer test values are in [`docs/EVENT_SCHEMA.md`](docs/EVENT_SCHEMA.md#authattempt).
 
 ### Exposing a decoy
 

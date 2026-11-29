@@ -12,6 +12,9 @@ chimera-ship.toml
 !chimera-ship.example.toml
 ship-state/
 
+# Credential-capture keys (chimera-sensor gen-key): secret, never commit.
+*.key
+
 # Editors and OS
 .idea/
 .vscode/

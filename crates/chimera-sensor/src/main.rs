@@ -4,8 +4,10 @@ use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result};
 use chimera_event::{Environment, SensorInfo};
+use chimera_sensor::capture::{PLAIN_WARNING, PasswordPolicy};
 use chimera_sensor::config::Config;
 use chimera_sensor::http::HttpDecoy;
+use chimera_sensor::key::{GENERATED_KEY_BYTES, generate_key_file};
 use chimera_sensor::sink::EventSink;
 use chimera_sensor::spool::{SpoolStats, run_writer};
 use chimera_sensor::telnet::TelnetDecoy;
@@ -38,10 +40,17 @@ enum Command {
         #[arg(short, long, default_value = "chimera.toml")]
         config: PathBuf,
     },
-    /// Validate a configuration file and print the effective settings.
+    /// Validate a configuration file (and load its capture key) and print the effective settings.
     CheckConfig {
         #[arg(short, long, default_value = "chimera.toml")]
         config: PathBuf,
+    },
+    /// Write a new random per-deployment credential-capture key (32 bytes, hex) to a new file, owner-only (0600) on
+    /// Unix. Never overwrites an existing file and never prints the key.
+    GenKey {
+        /// Path of the key file to create; set it as `capture.key_file`.
+        #[arg(short, long)]
+        out: PathBuf,
     },
 }
 
@@ -50,11 +59,33 @@ fn main() -> Result<()> {
     match cli.command {
         Command::CheckConfig { config } => {
             let config = Config::load(&config)?;
+            // Loads and checks the key file too (the key itself is never printed).
+            let policy = config.capture.password_policy()?;
             println!("{config:#?}");
             for exposed in config.exposed_listeners() {
                 eprintln!("WARNING: {}", exposed.warning());
             }
+            match &policy {
+                PasswordPolicy::Plain => eprintln!("WARNING: {PLAIN_WARNING}"),
+                PasswordPolicy::HmacSha256(key) => println!(
+                    "credential capture: hmac_sha256, key_id {:?}, key file OK",
+                    key.key_id()
+                ),
+                PasswordPolicy::LengthOnly => println!("credential capture: none (length only)"),
+            }
             println!("configuration OK");
+            Ok(())
+        }
+        Command::GenKey { out } => {
+            generate_key_file(&out)?;
+            eprintln!(
+                "wrote a new {GENERATED_KEY_BYTES}-byte credential-capture key to {} (owner-only; the key is not \
+                 shown).\nSet [capture] key_file = {:?} and a new key_id label (for example \"lab-2026-11\") in \
+                 chimera.toml. Keep the file secret and out of version control; copy it to every sensor of the same \
+                 deployment.",
+                out.display(),
+                out.display().to_string()
+            );
             Ok(())
         }
         Command::Run { config } => {
@@ -64,16 +95,18 @@ fn main() -> Result<()> {
                 )
                 .init();
             let config = Config::load(&config)?;
+            // Refuse to start without a usable key in `hmac_sha256` mode; never fall back to another mode.
+            let policy = config.capture.password_policy()?;
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .context("starting runtime")?
-                .block_on(run(config))
+                .block_on(run(config, policy))
         }
     }
 }
 
-async fn run(config: Config) -> Result<()> {
+async fn run(config: Config, policy: PasswordPolicy) -> Result<()> {
     let sensor = SensorInfo {
         sensor_id: config.sensor.sensor_id.clone(),
         display_name: None,
@@ -88,6 +121,8 @@ async fn run(config: Config) -> Result<()> {
     }
     // Validation already refused any non-loopback listener without `expose = true`; name every exposed one loudly.
     config.log_exposure_warnings();
+    // `plain` is a warning naming the risk, on every start.
+    policy.log_startup();
 
     match &config.spool.ship_state_dir {
         Some(dir) => tracing::info!(
@@ -114,7 +149,7 @@ async fn run(config: Config) -> Result<()> {
             telnet,
             config.sensor.tenant.clone(),
             sensor.clone(),
-            config.capture.password,
+            policy.clone(),
             config.capture.raw_input_max_bytes,
             sink.clone(),
         ));
@@ -126,7 +161,7 @@ async fn run(config: Config) -> Result<()> {
             http,
             config.sensor.tenant.clone(),
             sensor.clone(),
-            config.capture.password,
+            policy.clone(),
             config.capture.raw_input_max_bytes,
             sink.clone(),
         ));

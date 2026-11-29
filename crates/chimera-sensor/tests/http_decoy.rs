@@ -10,6 +10,7 @@ use chimera_event::{
     AuthAttempt, EndReason, Environment, Event, EventBody, HttpRequest, PasswordMode, RejectReason,
     SensorInfo, SessionEnd,
 };
+use chimera_sensor::capture::PasswordPolicy;
 use chimera_sensor::config::HttpConfig;
 use chimera_sensor::http::HttpDecoy;
 use chimera_sensor::sink::EventSink;
@@ -18,6 +19,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
+
+mod common;
+use common::{Validator, json_lines, keyed, non_plain};
 
 const T: Duration = Duration::from_secs(10);
 const TENANT: &str = "test-tenant";
@@ -48,7 +52,7 @@ fn fast() -> HttpConfig {
     }
 }
 
-async fn start(config: HttpConfig, mode: PasswordMode) -> Harness {
+async fn start(config: HttpConfig, policy: PasswordPolicy) -> Harness {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (sink, events) = EventSink::channel(1024);
@@ -56,7 +60,7 @@ async fn start(config: HttpConfig, mode: PasswordMode) -> Harness {
         config,
         TENANT.into(),
         sensor(),
-        mode,
+        policy,
         4096,
         sink,
     ));
@@ -139,7 +143,7 @@ fn end(events: &[Event]) -> &SessionEnd {
 
 #[tokio::test]
 async fn serves_login_page_and_keeps_alive() {
-    let h = start(fast(), PasswordMode::Plain).await;
+    let h = start(fast(), PasswordPolicy::Plain).await;
     let reply = exchange(
         h.addr,
         b"GET / HTTP/1.1\r\nHost: 198.51.100.2\r\nUser-Agent: scan/1.0\r\n\r\n\
@@ -171,7 +175,7 @@ async fn serves_login_page_and_keeps_alive() {
 
 #[tokio::test]
 async fn records_form_login_attempts() {
-    let h = start(fast(), PasswordMode::Plain).await;
+    let h = start(fast(), PasswordPolicy::Plain).await;
     let body = "username=admin&password=p%40ssw0rd";
     let req = format!(
         "POST /login HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\n\
@@ -208,7 +212,7 @@ async fn records_form_login_attempts() {
 
 #[tokio::test]
 async fn basic_auth_challenge_and_attempt() {
-    let h = start(fast(), PasswordMode::Plain).await;
+    let h = start(fast(), PasswordPolicy::Plain).await;
     let reply = exchange(h.addr, b"GET /admin HTTP/1.0\r\n\r\n").await;
     assert!(reply.starts_with("HTTP/1.1 401 Unauthorized"));
     assert!(reply.contains("WWW-Authenticate: Basic realm=\"Router Login\""));
@@ -228,43 +232,122 @@ async fn basic_auth_challenge_and_attempt() {
 }
 
 #[tokio::test]
-async fn non_plain_modes_leave_no_plaintext_password() {
-    for mode in [PasswordMode::Sha256, PasswordMode::LengthOnly] {
-        let h = start(fast(), mode).await;
+async fn non_plain_modes_leave_no_plaintext_password_in_events() {
+    let validator = Validator::new();
+    for policy in non_plain() {
+        let h = start(fast(), policy.clone()).await;
         let body = "user=root&pass=Body-Secret-1";
         // "root:Basic-Secret-2"
         let req = format!(
-            "POST /login?user=root&pwd=Query-Secret-3 HTTP/1.1\r\nHost: x\r\n\
-             Authorization: Basic cm9vdDpCYXNpYy1TZWNyZXQtMg==\r\nContent-Length: {}\r\n\
-             Connection: close\r\n\r\n{body}",
+            "POST /login?user=root&pwd=Query-Secret-3&PassPhrase=Query-Secret-4 HTTP/1.1\r\nHost: x\r\n\
+             Authorization: Basic cm9vdDpCYXNpYy1TZWNyZXQtMg==\r\nProxy-Authorization: Basic Proxy-Secret-5\r\n\
+             Content-Length: {}\r\n\r\n{body}",
             body.len()
         );
-        exchange(h.addr, req.as_bytes()).await;
+        // A JSON login on the same connection: not a form, but it carries a password, so its body is withheld too.
+        let json_body = r#"{"username":"root","password":"Json-Secret-6"}"#;
+        let json_req = format!(
+            "POST /api/login HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
+            json_body.len()
+        );
+        exchange(h.addr, format!("{req}{json_req}").as_bytes()).await;
         let events = h.stop().await;
-        let json: String = events
-            .iter()
-            .map(|e| serde_json::to_string(e).unwrap())
-            .collect();
+        validator.check_all(&events);
+        let json = json_lines(&events);
         for secret in [
             "Body-Secret-1",
             "Basic-Secret-2",
             "Query-Secret-3",
+            "Query-Secret-4",
+            "Proxy-Secret-5",
+            "Json-Secret-6",
             "cm9vdDpCYXNpYy1TZWNyZXQtMg",
         ] {
-            assert!(!json.contains(secret), "{mode:?}: {secret} leaked");
+            assert!(
+                !json.contains(secret),
+                "{policy:?}: {secret} leaked into events"
+            );
         }
-        assert_eq!(attempts(&events).len(), 3, "basic, query and form");
-        let r = requests(&events)[0];
-        assert!(r.headers.iter().any(|h| h.redacted));
-        assert!(r.body.as_ref().unwrap().redacted);
-        assert_eq!(r.target.text, "/login?user=root&pwd=REDACTED");
-        assert_eq!(end(&events).raw_input.captured_bytes, 0);
+        let a = attempts(&events);
+        assert_eq!(a.len(), 3, "basic, query and form");
+        for attempt in &a {
+            let p = &attempt.password;
+            assert_eq!(p.mode, policy.mode());
+            assert!(p.value.is_none() && p.sha256.is_none());
+            assert_eq!(
+                p.hmac_sha256.is_some(),
+                policy.mode() == PasswordMode::HmacSha256
+            );
+        }
+        // Lengths are bytes as received: "Basic-Secret-2", "Query-Secret-3", "Body-Secret-1".
+        let lengths: Vec<u64> = a.iter().map(|x| x.password.length).collect();
+        assert_eq!(lengths, [14, 14, 13]);
+        let r = requests(&events);
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0].headers.iter().filter(|h| h.redacted).count(), 2);
+        assert!(r[0].body.as_ref().unwrap().redacted);
+        assert_eq!(
+            r[0].target.text,
+            "/login?user=root&pwd=REDACTED&PassPhrase=REDACTED"
+        );
+        let json_req_body = r[1].body.as_ref().unwrap();
+        assert!(json_req_body.redacted && json_req_body.b64.is_empty());
+        let raw = &end(&events).raw_input;
+        assert_eq!(raw.captured_bytes, 0);
+        assert_eq!(raw.sha256, "", "no unkeyed hash of raw input outside plain");
+        assert_eq!(
+            raw.hmac_sha256.is_some(),
+            policy.mode() == PasswordMode::HmacSha256
+        );
     }
 }
 
 #[tokio::test]
+async fn default_keyed_mode_records_known_hmacs_and_bodies_without_passwords() {
+    let h = start(fast(), keyed()).await;
+    // "admin:hunter2"
+    let req = "GET /admin HTTP/1.1\r\nHost: x\r\nAuthorization: Basic YWRtaW46aHVudGVyMg==\r\n\r\n\
+               POST /search HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nConnection: close\r\n\r\nq=abc";
+    exchange(h.addr, req.as_bytes()).await;
+    let events = h.stop().await;
+    Validator::new().check_all(&events);
+    let a = attempts(&events);
+    assert_eq!(a.len(), 1);
+    let p = &a[0].password;
+    assert_eq!(p.mode, PasswordMode::HmacSha256);
+    assert_eq!(p.length, 7);
+    assert_eq!(p.key_id.as_deref(), Some(common::TEST_ONLY_KEY_ID));
+    // Known answer under the test-only key (docs/EVENT_SCHEMA.md).
+    assert_eq!(
+        p.hmac_sha256.as_deref(),
+        Some("8629d712da366318588317f3f98c728c71d4819f843d95db8803c019c561c1e7")
+    );
+    // A body without any password-like name is still captured.
+    let r = requests(&events);
+    let body = r[1].body.as_ref().unwrap();
+    assert!(!body.redacted);
+    assert_eq!(body.captured_bytes, 5);
+}
+
+#[tokio::test]
+async fn plain_mode_events_validate() {
+    let h = start(fast(), PasswordPolicy::Plain).await;
+    let body = "username=admin&password=p%40ssw0rd";
+    let req = format!(
+        "POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    exchange(h.addr, req.as_bytes()).await;
+    let events = h.stop().await;
+    Validator::new().check_all(&events);
+    let raw = &end(&events).raw_input;
+    assert!(raw.captured_bytes > 0 && raw.sha256.len() == 64 && raw.hmac_sha256.is_none());
+}
+
+#[tokio::test]
 async fn never_reflects_request_content() {
-    let h = start(fast(), PasswordMode::Plain).await;
+    let h = start(fast(), PasswordPolicy::Plain).await;
     let marker = "zq7f3a";
     let req = format!(
         "GET /{marker}<script>?q={marker} HTTP/1.1\r\nHost: {marker}\r\nX-Probe: {marker}\r\n\
@@ -278,7 +361,7 @@ async fn never_reflects_request_content() {
 
 #[tokio::test]
 async fn binary_probes_are_answered_400_immediately() {
-    let h = start(fast(), PasswordMode::Plain).await;
+    let h = start(fast(), PasswordPolicy::Plain).await;
     let started = std::time::Instant::now();
     let reply = exchange(h.addr, b"\x16\x03\x01\x00\xa5\x01\x00\x00\xa1\x03\x03").await;
     assert!(reply.starts_with("HTTP/1.1 400 Bad Request"));
@@ -292,7 +375,7 @@ async fn binary_probes_are_answered_400_immediately() {
 
 #[tokio::test]
 async fn proxy_and_connect_requests_are_not_proxied() {
-    let h = start(fast(), PasswordMode::Plain).await;
+    let h = start(fast(), PasswordPolicy::Plain).await;
     let reply = exchange(
         h.addr,
         b"CONNECT 192.0.2.1:443 HTTP/1.1\r\nHost: 192.0.2.1:443\r\nConnection: close\r\n\r\n",
@@ -317,7 +400,7 @@ async fn oversized_head_gets_431() {
         max_head_bytes: 256,
         ..fast()
     };
-    let h = start(config, PasswordMode::Plain).await;
+    let h = start(config, PasswordPolicy::Plain).await;
     let mut req = b"GET / HTTP/1.1\r\nX-Pad: ".to_vec();
     req.extend(std::iter::repeat_n(b'a', 600));
     let reply = exchange(h.addr, &req).await;
@@ -332,7 +415,7 @@ async fn long_bodies_are_truncated_and_close_the_connection() {
         max_body_bytes: 16,
         ..fast()
     };
-    let h = start(config, PasswordMode::Plain).await;
+    let h = start(config, PasswordPolicy::Plain).await;
     let mut req = b"POST /upload HTTP/1.1\r\nContent-Length: 1000\r\n\r\n".to_vec();
     req.extend(std::iter::repeat_n(b'b', 1000));
     let reply = exchange(h.addr, &req).await;
@@ -351,7 +434,7 @@ async fn request_limit_per_connection() {
         max_requests: 2,
         ..fast()
     };
-    let h = start(config, PasswordMode::Plain).await;
+    let h = start(config, PasswordPolicy::Plain).await;
     let reply = exchange(h.addr, &b"GET / HTTP/1.1\r\n\r\n".repeat(5)).await;
     assert_eq!(reply.matches("HTTP/1.1 200").count(), 2);
     let events = h.stop().await;
@@ -365,7 +448,7 @@ async fn rejected_connections_are_rate_limited_per_source() {
         max_sessions_per_source: 1,
         ..fast()
     };
-    let mut h = start(config, PasswordMode::Plain).await;
+    let mut h = start(config, PasswordPolicy::Plain).await;
     let held = TcpStream::connect(h.addr).await.unwrap();
     assert_eq!(h.next().await.kind(), "session.start");
     for _ in 0..5 {

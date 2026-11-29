@@ -203,6 +203,8 @@ fn built_events() -> Vec<Event> {
                 captured_bytes: 5,
                 total_bytes: 5,
                 sha256: "0f".repeat(32),
+                hmac_sha256: None,
+                key_id: None,
             },
             telnet: Some(TelnetFingerprint {
                 options: vec![TelnetOption {
@@ -235,6 +237,29 @@ fn built_events() -> Vec<Event> {
             status: 404,
         }),
     ];
+    // Raw input under the non-plain modes (#24): keyed hash only, or counts only.
+    for (hmac_sha256, key_id) in [
+        (Some("1e".repeat(32)), Some("scs-lab-2026-11".to_owned())),
+        (None, None),
+    ] {
+        bodies.push(EventBody::SessionEnd(SessionEnd {
+            reason: EndReason::ClientClosed,
+            duration_ms: 10,
+            bytes_in: 5,
+            bytes_out: 7,
+            auth_attempts: 1,
+            raw_input: RawCapture {
+                b64: String::new(),
+                captured_bytes: 0,
+                total_bytes: 5,
+                sha256: String::new(),
+                hmac_sha256,
+                key_id,
+            },
+            telnet: None,
+            http: None,
+        }));
+    }
     for mode in [
         PasswordMode::HmacSha256,
         PasswordMode::LengthOnly,
@@ -426,6 +451,84 @@ fn schema_rejects_what_the_encoding_forbids() {
     ];
     for (name, mutate) in cases {
         let mut v = auth_example();
+        mutate(&mut v);
+        assert!(validator.check(&v).is_err(), "schema should reject: {name}");
+    }
+}
+
+fn session_end_example() -> Value {
+    examples()
+        .into_iter()
+        .find(|(k, _)| k == "session.end")
+        .expect("session.end example")
+        .1
+}
+
+#[test]
+fn raw_input_hashes_follow_the_password_mode() {
+    let validator = Validator::new();
+    let example = session_end_example();
+    let raw = &example["data"]["raw_input"];
+    // The example is a `hmac_sha256` sensor: no bytes, no unkeyed hash, a keyed hash with its key id.
+    assert_eq!(raw["b64"], "");
+    assert_eq!(raw["sha256"], "");
+    assert!(raw["hmac_sha256"].is_string() && raw["key_id"].is_string());
+    let accepted: Vec<(&str, Mutation)> = vec![
+        (
+            "none: counts only",
+            Box::new(|v| {
+                let raw = v["data"]["raw_input"].as_object_mut().unwrap();
+                raw.remove("hmac_sha256");
+                raw.remove("key_id");
+            }),
+        ),
+        (
+            "plain: unkeyed hash",
+            Box::new(|v| {
+                let raw = v["data"]["raw_input"].as_object_mut().unwrap();
+                raw.remove("hmac_sha256");
+                raw.remove("key_id");
+                raw.insert("sha256".into(), "0f".repeat(32).into());
+            }),
+        ),
+    ];
+    for (name, mutate) in accepted {
+        let mut v = example.clone();
+        mutate(&mut v);
+        validator
+            .check(&v)
+            .unwrap_or_else(|e| panic!("schema should accept {name}: {e}"));
+    }
+    let rejected: Vec<(&str, Mutation)> = vec![
+        (
+            "raw hmac without key_id",
+            Box::new(|v| {
+                v["data"]["raw_input"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("key_id");
+            }),
+        ),
+        (
+            "raw key_id without hmac",
+            Box::new(|v| {
+                v["data"]["raw_input"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("hmac_sha256");
+            }),
+        ),
+        (
+            "uppercase raw hmac",
+            Box::new(|v| v["data"]["raw_input"]["hmac_sha256"] = "AB".repeat(32).into()),
+        ),
+        (
+            "short raw sha256",
+            Box::new(|v| v["data"]["raw_input"]["sha256"] = "ab".into()),
+        ),
+    ];
+    for (name, mutate) in rejected {
+        let mut v = example.clone();
         mutate(&mut v);
         assert!(validator.check(&v).is_err(), "schema should reject: {name}");
     }
