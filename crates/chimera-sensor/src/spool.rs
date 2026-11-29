@@ -278,18 +278,36 @@ pub fn modes(share_with_group: bool) -> (u32, u32) {
     }
 }
 
+/// Create the spool directory and give it, and every spool file already in it, the configured permissions (#21):
+/// on Unix the directory and file modes of [`modes`]; on Windows, without `share_with_group`, an owner-only access
+/// control list that every file inherits (with it, the operator's ACL is kept; docs/DEPLOYMENT.md).
 fn create_dir(dir: &Path, share_with_group: bool) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            dir,
-            std::fs::Permissions::from_mode(modes(share_with_group).0),
-        )?;
+        let (dir_mode, file_mode) = modes(share_with_group);
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(dir_mode))?;
+        // Files written before a restart, or before the setting changed, get the configured mode too.
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let is_spool_file = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| parse_file_date(n).is_some());
+            if is_spool_file && entry.file_type()?.is_file() {
+                let path = entry.path();
+                let mode = std::fs::metadata(&path)?.permissions().mode() & 0o777;
+                if mode != file_mode {
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(file_mode))?;
+                }
+            }
+        }
     }
     #[cfg(not(unix))]
-    let _ = share_with_group;
+    if !share_with_group {
+        chimera_event::fs_perm::restrict_dir(dir)?;
+    }
     Ok(())
 }
 
@@ -520,6 +538,77 @@ pub async fn run_writer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #21: the spool directory and the spool files already in it get the configured modes at start-up.
+    #[cfg(unix)]
+    #[test]
+    fn spool_directory_and_existing_files_get_the_configured_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("spool");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let old = dir.join("events-2026-11-27.jsonl");
+        let other = dir.join("notes.txt");
+        for p in [&old, &other] {
+            std::fs::write(p, b"{}\n").unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        create_dir(&dir, false).unwrap();
+        assert_eq!((mode(&dir), mode(&old)), (0o700, 0o600));
+        // Only spool files are touched.
+        assert_eq!(mode(&other), 0o644);
+        create_dir(&dir, true).unwrap();
+        assert_eq!((mode(&dir), mode(&old)), (0o750, 0o640));
+        create_dir(&dir, false).unwrap();
+        assert_eq!((mode(&dir), mode(&old)), (0o700, 0o600));
+        // A new directory is created owner-only.
+        let fresh = root.path().join("fresh");
+        create_dir(&fresh, false).unwrap();
+        assert_eq!(mode(&fresh), 0o700);
+    }
+
+    /// #21 on Windows: without share_with_group the spool directory gets a protected owner-only ACL, and spool
+    /// files (existing and new) grant access to nobody else, even when the directory used to allow Everyone.
+    #[cfg(windows)]
+    #[test]
+    fn spool_directory_gets_an_owner_only_acl_on_windows() {
+        use chimera_event::fs_perm::{self, windows};
+        let sid = windows::current_user_sid().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("spool");
+        std::fs::create_dir(&dir).unwrap();
+        let old = dir.join("events-2026-11-27.jsonl");
+        std::fs::write(&old, b"{}\n").unwrap();
+        // Open it up first, as an inherited or hand-made ACL might.
+        let status = std::process::Command::new("icacls")
+            .arg(&dir)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)R", "/T", "/Q"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(!fs_perm::sddl_grants_only_owner(
+            &windows::sddl(&old).unwrap(),
+            &sid
+        ));
+
+        create_dir(&dir, false).unwrap();
+        let dir_sddl = windows::sddl(&dir).unwrap();
+        assert!(fs_perm::sddl_is_owner_only(&dir_sddl, &sid), "{dir_sddl}");
+        let old_sddl = windows::sddl(&old).unwrap();
+        assert!(
+            fs_perm::sddl_grants_only_owner(&old_sddl, &sid),
+            "{old_sddl}"
+        );
+        let new = dir.join("events-2026-11-28.jsonl");
+        std::fs::write(&new, b"{}\n").unwrap();
+        let new_sddl = windows::sddl(&new).unwrap();
+        assert!(
+            fs_perm::sddl_grants_only_owner(&new_sddl, &sid),
+            "{new_sddl}"
+        );
+    }
 
     fn date(s: &str) -> Date {
         chimera_event::timestamp::parse_date(s).unwrap()

@@ -54,7 +54,8 @@ default (`127.0.0.1:2323` and `127.0.0.1:8080`), and events are written under `s
 ### Sensor identity
 
 On first run the sensor generates a random UUID `sensor_id` and stores it in `state/sensor-id` (`[sensor] state_dir`,
-owner-only permissions); every later run reuses it (issue #13). Nothing is derived from the hostname or an IP
+owner-only permissions on every platform, re-applied at each start; see
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#storage-permissions-on-every-platform-80-21)); every later run reuses it (issue #13). Nothing is derived from the hostname or an IP
 address. `chimera-sensor sensor-id` prints it (creating it if needed) so it can be enrolled in the SIEM, together with the
 SIEM `device_id` derived from it, which `chimera-ship` sends (it reads the `sensor_id` and never sets one by hand;
 see [docs/SHIPPING.md](docs/SHIPPING.md#device-identity)). The operator-set `[sensor] name` travels in every event as `sensor.display_name`, for

@@ -227,8 +227,8 @@ cursor, read-only, and:
   longer than `retention_days` and uses more disk. Any deletion of unshipped data is logged at error level and
   counted; alert on `pruned_unshipped_files` increasing. The counters are reported in the sensor's `stopped` log
   line until the metrics endpoint (#25) exposes them.
-- **Access.** The sensor's account needs read access to the cursor file. The shipper creates its state directory
-  owner-only on Unix, as the sensor does for the spool, so run both under the same service account, or set
+- **Access.** The sensor's account needs read access to the cursor file. The shipper keeps its state directory
+  owner-only (Unix modes; an owner-only ACL on Windows), as the sensor does for the spool, so run both under the same service account, or set
   `[ship] share_with_group = true` (directory `0750`, cursor `0640`) and put the sensor's account in the shipper's
   group, as `packaging/systemd` does ([DEPLOYMENT.md](DEPLOYMENT.md)). Without access, retention fails safe as above.
 - **Races.** The cursor is replaced atomically (temporary file and rename) and only moves forward, so a cursor read

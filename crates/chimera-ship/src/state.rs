@@ -80,7 +80,30 @@ fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// At start-up (#21): give an existing state directory its configured permissions again. Unix modes are also set on
+/// every commit; on Windows an existing directory gets the owner-only access control list unless shared.
+pub fn secure_existing(state_dir: &Path, share_with_group: bool) -> io::Result<()> {
+    if !state_dir.is_dir() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if share_with_group { 0o750 } else { 0o700 };
+        std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    if !share_with_group {
+        chimera_event::fs_perm::restrict_dir(state_dir)?;
+    }
+    Ok(())
+}
+
+/// Create the state directory with the configured mode on Unix. On Windows a directory created here gets an
+/// owner-only access control list (unless shared with the group, mode `0750`), which the cursor inherits (#21).
 fn create_dir(dir: &Path, mode: u32) -> io::Result<()> {
+    #[cfg(not(unix))]
+    let existed = dir.exists();
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
@@ -88,13 +111,47 @@ fn create_dir(dir: &Path, mode: u32) -> io::Result<()> {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode))?;
     }
     #[cfg(not(unix))]
-    let _ = mode;
+    if !existed && mode == 0o700 {
+        chimera_event::fs_perm::restrict_dir(dir)?;
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #21 on Windows: a state directory created by the shipper, or an existing one at start-up, gets a protected
+    /// owner-only ACL that the cursor inherits.
+    #[cfg(windows)]
+    #[test]
+    fn state_directory_gets_an_owner_only_acl_on_windows() {
+        use chimera_event::fs_perm::{self, windows};
+        let sid = windows::current_user_sid().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("ship");
+        store(&dir, &ShipState::default(), false).unwrap();
+        let dir_sddl = windows::sddl(&dir).unwrap();
+        assert!(fs_perm::sddl_is_owner_only(&dir_sddl, &sid), "{dir_sddl}");
+        let file_sddl = windows::sddl(&path(&dir)).unwrap();
+        assert!(
+            fs_perm::sddl_grants_only_owner(&file_sddl, &sid),
+            "{file_sddl}"
+        );
+
+        let status = std::process::Command::new("icacls")
+            .arg(&dir)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)R", "/T", "/Q"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        secure_existing(&dir, false).unwrap();
+        let file_sddl = windows::sddl(&path(&dir)).unwrap();
+        assert!(
+            fs_perm::sddl_grants_only_owner(&file_sddl, &sid),
+            "{file_sddl}"
+        );
+    }
     use crate::spool::Position;
 
     #[test]
