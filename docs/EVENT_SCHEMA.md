@@ -52,8 +52,8 @@ Agreed with the SIEM side (#8) and enforced by the sensor since #71:
   invalidate its signature. The session's `session.end` reports the drops in the event stream as
   `events_dropped_oversized` (**agreed for 0.1.0, field rev 1**; #86, PR #121). Sessions that never emit
   `session.end` do not report their drops there; those, and other unreportable drops, are counted locally
-  as `oversized_unreported`. The sensor-wide `sensor.health` event (**PROVISIONAL**, #123, PR #128) reports
-  those as `events_dropped_oversized_unreported`; it stays off by default until a field-rev marker is added.
+  as `oversized_unreported`. The sensor-wide `sensor.health` event (**agreed, counter set field rev 1**; #123) reports
+  those as `events_dropped_oversized_unreported`; it is on by default every 300 s.
 - **Bounded at capture, so drops should not happen.** Each decoy bounds what it puts in an event so that even
   hostile input stays within the limit, using the existing `truncated` flags:
   - `auth.attempt`: credentials are cut at the Telnet line limit (`telnet.max_line_bytes`, at most 4096) or 256
@@ -530,8 +530,6 @@ capture), then the SIEM transport (SecureSeaHorseSIEM#28), then wire compatibili
 - **Training labels** (`malicious`, `synthetic`, scanner allowlists, reviewer). `environment` already separates lab
   traffic from production; analyst labels belong downstream of the sensor. Pseudonymising usernames for training is
   part of the data-protection work (#39).
-- **Default-on for `sensor.health`** once a field-rev marker lands and the provisional marker comes off: owner
-  decision. The SIEM recommends `event_interval_secs = 300`.
 - **End-to-end validation of the sensor's own output against the JSON Schema**: #31.
 
 ## Example

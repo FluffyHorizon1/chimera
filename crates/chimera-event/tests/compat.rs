@@ -216,7 +216,7 @@ fn cases() -> Vec<(&'static str, Event)> {
         events_dropped_oversized: std::num::NonZeroU32::new(2),
         ..session_end(EndReason::ClientClosed, false)
     }));
-    // #123 (PROVISIONAL, additive kind): sensor-wide health reports, every counter, then a single one.
+    // #123 (agreed, field rev 1; additive kind): sensor-wide health reports, every counter, then a single one.
     bodies.push(EventBody::SensorHealth(SensorHealth {
         events_dropped_queue_full: std::num::NonZeroU32::new(3),
         events_dropped_daily_cap: std::num::NonZeroU32::new(1),

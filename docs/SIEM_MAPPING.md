@@ -100,12 +100,13 @@ For each record of a `0x0D` batch, the SIEM:
 - New kinds are additive (EVENT_SCHEMA.md). Until a mapping is agreed for one, the SIEM stores it and maps it as
   `deception.<kind>` at `low`.
 
-### `sensor.health` (PROVISIONAL)
+### `sensor.health`
 
-The SIEM has agreed this kind (#123, PR #128). It stays provisional, and off by default on the sensor, until a
-follow-up adds a field-rev marker so the SIEM can whitelist the counter set by revision. The SIEM recommends
-turning it on by default with `event_interval_secs = 300` once the provisional marker comes off; that default is
-an owner decision.
+The SIEM has agreed this kind (#123, PR #128). The counter set is **field rev 1** (`SENSOR_HEALTH_FIELD_REV` in
+`chimera-event`, `field_rev` in `schemas/siem-mapping.v1.json`), so the SIEM can whitelist it by revision. The
+sensor sends it **on by default** every 300 s (`[health] event_interval_secs`, at least 60; 0 turns it off), and
+only when something was lost. `chimera-event` enforces the envelope, the counter bounds and the non-empty `data`
+below when it builds and when it parses an event, and the JSON Schema expresses the same rules.
 
 SIEM v5.2 strict parse:
 
