@@ -143,6 +143,9 @@ pub struct Behaviour {
     pub drop_after_batch: usize,
     /// Sign pongs with an all-zero key, as a SIEM with HMAC disabled or failed key derivation does.
     pub zero_key: bool,
+    /// After reading a batch, keep the connection open but never answer the following ping (a SIEM that read the
+    /// batch and then stalled), this many times.
+    pub silent_after_batch: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -273,6 +276,7 @@ async fn serve(
         SessionKey::new(derived)
     };
     let mut drop_next_ping = false;
+    let mut silent_next_ping = false;
     loop {
         let mut head = [0u8; HEADER_LEN];
         tls.read_exact(&mut head).await?;
@@ -311,11 +315,18 @@ async fn serve(
                 if b.drop_after_batch > 0 {
                     b.drop_after_batch -= 1;
                     drop_next_ping = true;
+                } else if b.silent_after_batch > 0 {
+                    b.silent_after_batch -= 1;
+                    silent_next_ping = true;
                 }
             }
             MSG_HEARTBEAT_PING => {
                 if drop_next_ping {
                     return Ok(()); // connection lost after the batch was read, before the pong
+                }
+                if silent_next_ping {
+                    silent_next_ping = false;
+                    continue; // read, but never confirmed: the shipper's ack timeout must fire
                 }
                 if payload.len() >= frame::HEARTBEAT_LEN {
                     let pong = frame::encode(&pong_key, MSG_HEARTBEAT_PONG, &payload)
