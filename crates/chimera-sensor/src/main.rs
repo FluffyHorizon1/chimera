@@ -83,7 +83,7 @@ enum Command {
 
 #[derive(Subcommand)]
 enum SigningKeyAction {
-    /// Print the enrolment record (JSON: sensor_id, tenant, alg, key_id, public_key, status) of the active key, and of
+    /// Print the enrolment record (JSON: sensor_id, device_id, tenant, alg, key_id, public_key, status) of the active key, and of
     /// the pending key if a rotation is in progress. Generates the identity and the key on first run; never replaces
     /// an existing one. Never prints private key material.
     Show {
@@ -229,6 +229,10 @@ fn main() -> Result<()> {
             match identity::load(dir)? {
                 Some(id) => {
                     println!("sensor_id: {id} ({})", path.display());
+                    println!(
+                        "SIEM device_id: {} (derived from sensor_id; chimera-ship sends it)",
+                        chimera_event::identity::siem_device_id(&id)
+                    );
                     match signing::load(dir, id)? {
                         Some(key) => println!(
                             "signing key: {} ({})",
@@ -265,6 +269,11 @@ fn main() -> Result<()> {
                 );
             }
             println!("{}", identity.sensor_id);
+            // stdout stays the bare sensor_id for scripts; the derived SIEM device_id goes to stderr.
+            eprintln!(
+                "SIEM device_id: {} (derived from sensor_id; enrol the sensor under it)",
+                chimera_event::identity::siem_device_id(&identity.sensor_id)
+            );
             Ok(())
         }
         Command::SigningKey { action } => signing_key(action),

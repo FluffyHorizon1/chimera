@@ -141,9 +141,10 @@ generated on first run and persisted, plus an operator-set display name.
   rejected with a migration hint. Cloning a state directory to another host clones the identity: give each sensor
   its own state directory.
 - **Enrolment.** The operator prints the identity with `chimera-sensor sensor-id` and enrols it in the SIEM, which
-  creates or chooses the device record and maps its integer `device_id` to the `sensor_id`. Until the shipper
-  derives it automatically, the same `device_id` is set in `chimera-ship.toml` (`[ship] device_id`, see
-  [SHIPPING.md](SHIPPING.md)). The SIEM should reject `0x0D` records whose `sensor.sensor_id` is not the one enrolled
+  creates the device record and maps its integer `device_id` to the `sensor_id`. The `device_id` is derived from the
+  `sensor_id` (#74): `chimera-sensor sensor-id`, `chimera-sensor signing-key show` and `chimera-ship check-config`
+  print it, and `chimera-ship` reads the sensor's `sensor-id` and sends it; it is no longer set by hand (see
+  [SHIPPING.md](SHIPPING.md#device-identity)). The SIEM should reject `0x0D` records whose `sensor.sensor_id` is not the one enrolled
   for the sending device, and should key per-sensor state on `sensor_id`, never on `display_name`.
 - **Display name.** `[sensor] name` is required in the configuration and is written into every event as
   `sensor.display_name`. It can be changed at any time without affecting identity.

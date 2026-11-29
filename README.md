@@ -55,8 +55,9 @@ default (`127.0.0.1:2323` and `127.0.0.1:8080`), and events are written under `s
 
 On first run the sensor generates a random UUID `sensor_id` and stores it in `state/sensor-id` (`[sensor] state_dir`,
 owner-only permissions); every later run reuses it (issue #13). Nothing is derived from the hostname or an IP
-address. `chimera-sensor sensor-id` prints it (creating it if needed) so it can be enrolled in the SIEM, which maps its
-`device_id` to the `sensor_id`. The operator-set `[sensor] name` travels in every event as `sensor.display_name`, for
+address. `chimera-sensor sensor-id` prints it (creating it if needed) so it can be enrolled in the SIEM, together with the
+SIEM `device_id` derived from it, which `chimera-ship` sends (it reads the `sensor_id` and never sets one by hand;
+see [docs/SHIPPING.md](docs/SHIPPING.md#device-identity)). The operator-set `[sensor] name` travels in every event as `sensor.display_name`, for
 display only. Keep and back up the state directory: without the file the sensor gets a new identity, which must be
 enrolled again. A corrupt identity file stops the sensor; it is never silently replaced.
 

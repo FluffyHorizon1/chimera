@@ -12,6 +12,10 @@
 //! any change would invalidate its signature (#57): a signed record with `omit` cannot be repaired, so it is skipped
 //! and counted as invalid. Signing sensors never write `omit`.
 //!
+//! The shipper forwards only this sensor's records: a record whose `sensor.sensor_id` is not the identity the
+//! shipper reports to the SIEM (see [`crate::identity`]), or has none, is skipped and counted (#74). Sending it under
+//! this sensor's `device_id` would attribute another sensor's events to this one.
+//!
 //! Lines are consumed only when complete (newline-terminated), so a line the sensor is still writing is left for the
 //! next read. A partial last line in an *older* file (a crash mid-write) is skipped once a newer file exists.
 
@@ -33,6 +37,9 @@ pub struct Limits {
     pub max_record_bytes: usize,
     /// Sum of record lengths plus one newline each must not exceed this.
     pub record_budget: usize,
+    /// When set, only records whose `sensor.sensor_id` is this identity are shipped; the others (including records
+    /// without a `sensor_id`) are skipped and counted in [`Skipped::foreign_sensor`]. The shipper always sets it.
+    pub sensor_id: Option<uuid::Uuid>,
 }
 
 /// Lines consumed without producing a record.
@@ -44,6 +51,8 @@ pub struct Skipped {
     pub oversized: u64,
     /// A partial last line in a file the sensor has finished with.
     pub truncated: u64,
+    /// A record of another sensor: `sensor.sensor_id` missing or not [`Limits::sensor_id`].
+    pub foreign_sensor: u64,
     /// The file at the saved position disappeared (retention) before it was fully shipped.
     pub missing_files: u64,
 }
@@ -141,11 +150,12 @@ enum Prepared {
     Blank,
     Invalid,
     Oversized,
+    Foreign,
     Record { bytes: Vec<u8>, normalised: bool },
 }
 
 /// Check a spool line and apply the `omit` -> `none` normalisation. Everything else passes through unchanged.
-fn prepare(mut line: Vec<u8>, max: usize) -> Prepared {
+fn prepare(mut line: Vec<u8>, max: usize, sensor_id: Option<&str>) -> Prepared {
     if line.last() == Some(&b'\r') {
         line.pop();
     }
@@ -157,6 +167,15 @@ fn prepare(mut line: Vec<u8>, max: usize) -> Prepared {
     };
     if value.get("schema").and_then(|s| s.as_str()) != Some(SCHEMA_VERSION) {
         return Prepared::Invalid;
+    }
+    if let Some(expected) = sensor_id
+        && value
+            .get("sensor")
+            .and_then(|s| s.get("sensor_id"))
+            .and_then(|s| s.as_str())
+            != Some(expected)
+    {
+        return Prepared::Foreign;
     }
     let signed = value.get("sig").is_some();
     let mode = value
@@ -215,6 +234,7 @@ pub fn read_chunk(dir: &Path, start: Option<&Position>, limits: Limits) -> io::R
         },
     };
     let mut used = 0usize;
+    let expected = limits.sensor_id.map(|id| id.hyphenated().to_string());
 
     'files: loop {
         let name = files[idx].clone();
@@ -249,7 +269,7 @@ pub fn read_chunk(dir: &Path, start: Option<&Position>, limits: Limits) -> io::R
             }
             match next_line(&mut reader, limits.max_record_bytes)? {
                 Line::Complete { bytes, consumed } => {
-                    match prepare(bytes, limits.max_record_bytes) {
+                    match prepare(bytes, limits.max_record_bytes, expected.as_deref()) {
                         Prepared::Blank => {}
                         Prepared::Invalid => {
                             tracing::warn!(file = %name, offset, "skipping spool line that is not a chimera.event/1 record");
@@ -258,6 +278,10 @@ pub fn read_chunk(dir: &Path, start: Option<&Position>, limits: Limits) -> io::R
                         Prepared::Oversized => {
                             tracing::warn!(file = %name, offset, "skipping spool record over the 64 KiB event limit");
                             chunk.skipped.oversized += 1;
+                        }
+                        Prepared::Foreign => {
+                            tracing::warn!(file = %name, offset, "skipping spool record whose sensor.sensor_id is not this sensor's identity");
+                            chunk.skipped.foreign_sensor += 1;
                         }
                         Prepared::Record { bytes, normalised } => {
                             if used + bytes.len() + 1 > limits.record_budget {
@@ -307,6 +331,7 @@ pub fn limits(max_records: usize, max_batch_bytes: usize) -> Limits {
         max_records: max_records.min(crate::batch::MAX_BATCH_RECORDS),
         max_record_bytes: MAX_EVENT_BYTES,
         record_budget: crate::batch::record_budget(max_batch_bytes),
+        sensor_id: None,
     }
 }
 
@@ -563,5 +588,39 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let c = read_chunk(&d.path().join("nope"), None, lim()).unwrap();
         assert!(c.records.is_empty() && c.end.is_none());
+    }
+
+    #[test]
+    fn skips_and_counts_records_of_other_sensors() {
+        let d = tempfile::tempdir().unwrap();
+        let own = "3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93";
+        let other = "0b0e5c43-6a8d-4f1e-8a3b-5c7d9e1f2a4b";
+        let with = |id: &str, n: usize| {
+            format!(
+                r#"{{"schema":"chimera.event/1","kind":"session.start","n":{n},"sensor":{{"sensor_id":"{id}"}}}}"#
+            )
+        };
+        let body = [
+            with(own, 0),
+            with(other, 1),
+            rec(2),                       // no sensor at all
+            with(&own.to_uppercase(), 3), // not the canonical form
+            r#"{"schema":"chimera.event/1","sensor":{"sensor_id":7}}"#.to_owned(),
+            with(own, 5),
+        ]
+        .join("\n")
+            + "\n";
+        write(d.path(), "events-2026-11-28.jsonl", &body);
+        let l = Limits {
+            sensor_id: Some(own.parse().unwrap()),
+            ..lim()
+        };
+        let c = read_chunk(d.path(), None, l).unwrap();
+        assert_eq!(strs(&c), [with(own, 0), with(own, 5)]);
+        assert_eq!(c.skipped.foreign_sensor, 4);
+        assert_eq!(c.skipped.invalid, 0);
+        assert_eq!(c.end.unwrap().offset, body.len() as u64);
+        // Without an expected identity (unit tests only) nothing is filtered.
+        assert_eq!(read_chunk(d.path(), None, lim()).unwrap().records.len(), 6);
     }
 }

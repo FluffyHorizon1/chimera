@@ -130,6 +130,7 @@ impl EventSigner {
     pub fn enrolment(&self, tenant: &str, status: &str) -> Value {
         json!({
             "sensor_id": self.sensor_id.hyphenated().to_string(),
+            "device_id": chimera_event::identity::siem_device_id(&self.sensor_id),
             "tenant": tenant,
             "alg": chimera_event::SIG_ALG_ED25519,
             "key_id": self.key_id,

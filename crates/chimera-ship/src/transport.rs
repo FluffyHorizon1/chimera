@@ -59,7 +59,8 @@ pub struct SiemConnector {
 }
 
 impl SiemConnector {
-    pub fn new(config: &Config) -> Result<Self> {
+    /// A connector that reports `identity`'s `device_id` (see [`crate::identity::resolve`]).
+    pub fn new(config: &Config, identity: &crate::identity::DeviceIdentity) -> Result<Self> {
         let siem = config.siem.as_ref().context("[siem] is not configured")?;
         let server_name = ServerName::try_from(siem.server_name().to_owned())
             .context("siem.server_name is not a valid DNS name or IP address")?;
@@ -74,7 +75,7 @@ impl SiemConnector {
             server_name,
             tls: TlsConnector::from(crate::tls::client_config(siem)?),
             pin,
-            device_id: config.ship.device_id,
+            device_id: identity.device_id,
             connect_timeout: config.ship.connect_timeout(),
             ack_timeout: config.ship.ack_timeout(),
         })

@@ -38,10 +38,11 @@ against a key enrolled for that event's `sensor.sensor_id` and `tenant`.
    prints one JSON object per line (creating the identity and key on first use):
 
    ```json
-   {"alg":"ed25519","key_id":"ed25519:<32 hex>","public_key":"<43 characters of base64url>","sensor_id":"<uuid>","status":"active","tenant":"<tenant>"}
+   {"alg":"ed25519","device_id":<integer>,"key_id":"ed25519:<32 hex>","public_key":"<43 characters of base64url>","sensor_id":"<uuid>","status":"active","tenant":"<tenant>"}
    ```
 
-   `public_key` is the raw 32-byte Ed25519 public key in unpadded base64url. During a rotation a second line with
+   `public_key` is the raw 32-byte Ed25519 public key in unpadded base64url. `device_id` is the SIEM device ID
+   derived from `sensor_id` that `chimera-ship` sends (see [SHIPPING.md](SHIPPING.md#device-identity)). During a rotation a second line with
    `"status":"pending"` follows.
 
 2. Hand the record to the SIEM operator over an authenticated channel. The SIEM:

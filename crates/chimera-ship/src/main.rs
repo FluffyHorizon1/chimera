@@ -26,7 +26,8 @@ enum Command {
         #[arg(short, long, default_value = "chimera-ship.toml")]
         config: PathBuf,
     },
-    /// Validate a configuration file (and load the TLS material if shipping is enabled).
+    /// Validate a configuration file and print the sensor_id and the SIEM device_id derived from it (and load the
+    /// TLS material if shipping is enabled). Never creates the sensor identity.
     CheckConfig {
         #[arg(short, long, default_value = "chimera-ship.toml")]
         config: PathBuf,
@@ -38,10 +39,21 @@ fn main() -> Result<()> {
     match cli.command {
         Command::CheckConfig { config } => {
             let config = Config::load(&config)?;
+            // Read-only: the identity is never created here.
+            let identity = chimera_ship::identity::resolve(&config.ship);
             if config.ship.enabled {
-                chimera_ship::transport::SiemConnector::new(&config)?;
+                let identity = identity.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
+                chimera_ship::transport::SiemConnector::new(&config, identity)?;
             }
             println!("{:#?}", config.ship);
+            match &identity {
+                Ok(id) => {
+                    println!("sensor_id: {}", id.sensor_id);
+                    println!("SIEM device_id: {} (derived from sensor_id)", id.device_id);
+                }
+                // Shipping disabled: report, but the configuration itself is fine.
+                Err(e) => println!("sensor identity: not available ({e:#})"),
+            }
             println!(
                 "configuration OK (shipping {})",
                 if config.ship.enabled {

@@ -77,14 +77,26 @@ fn sensor_id_is_generated_once_and_stable_across_restarts() {
     for _ in 0..2 {
         let again = sensor(&["sensor-id"], &config);
         assert_eq!(stdout(&again).trim(), id);
-        assert!(
-            again.stderr.is_empty(),
-            "{}",
-            String::from_utf8_lossy(&again.stderr)
+        let stderr = String::from_utf8_lossy(&again.stderr);
+        assert!(!stderr.contains("generated"), "{stderr}");
+        // The SIEM device_id derived from it (#74), on stderr so stdout stays the bare sensor_id.
+        assert_eq!(
+            stderr.lines().next().unwrap_or_default(),
+            format!(
+                "SIEM device_id: {} (derived from sensor_id; enrol the sensor under it)",
+                chimera_event::identity::siem_device_id(&uuid)
+            )
         );
     }
     let checked = stdout(&sensor(&["check-config"], &config));
     assert!(checked.contains(&format!("sensor_id: {id}")), "{checked}");
+    assert!(
+        checked.contains(&format!(
+            "SIEM device_id: {}",
+            chimera_event::identity::siem_device_id(&uuid)
+        )),
+        "{checked}"
+    );
     assert_eq!(identity::load(&state).unwrap(), Some(uuid));
 }
 

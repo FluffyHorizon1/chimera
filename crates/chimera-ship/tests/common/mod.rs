@@ -31,7 +31,21 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
 pub const SERVER_NAME: &str = "siem.test";
-pub const DEVICE_ID: i32 = 7001;
+/// The `sensor_id` of the published examples and test vectors; the mock sensor's identity.
+pub const TEST_SENSOR_ID: &str = "3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93";
+/// Another sensor's identity, for records that must not be shipped.
+pub const OTHER_SENSOR_ID: &str = "0b0e5c43-6a8d-4f1e-8a3b-5c7d9e1f2a4b";
+
+/// The SIEM device_id derived from [`TEST_SENSOR_ID`].
+pub fn device_id() -> i32 {
+    chimera_event::identity::siem_device_id(&TEST_SENSOR_ID.parse().unwrap())
+}
+
+/// Write `content` as the sensor identity file in `dir` (what `chimera-sensor` persists).
+pub fn write_sensor_id(dir: &std::path::Path, content: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(chimera_event::identity::sensor_id_path(dir), content).unwrap();
+}
 
 /// A throwaway CA with one server and one client certificate, written as PEM files. TEST-ONLY material.
 pub struct Pki {
@@ -41,6 +55,8 @@ pub struct Pki {
     pub server_key_pem: String,
     pub client_cert_file: PathBuf,
     pub client_key_file: PathBuf,
+    /// A sensor state directory holding [`TEST_SENSOR_ID`].
+    pub sensor_state_dir: PathBuf,
 }
 
 fn ca() -> CertifiedIssuer<'static, KeyPair> {
@@ -89,6 +105,8 @@ impl Pki {
         std::fs::write(&ca_file, ca.pem()).unwrap();
         std::fs::write(&client_cert_file, client_pem).unwrap();
         std::fs::write(&client_key_file, client_key).unwrap();
+        let sensor_state_dir = dir.path().join("sensor-state");
+        write_sensor_id(&sensor_state_dir, &format!("{TEST_SENSOR_ID}\n"));
         Self {
             dir,
             ca_file,
@@ -96,6 +114,7 @@ impl Pki {
             server_key_pem,
             client_cert_file,
             client_key_file,
+            sensor_state_dir,
         }
     }
 
@@ -214,7 +233,7 @@ impl MockSiem {
                 enabled: true,
                 spool_dir,
                 state_dir,
-                device_id: DEVICE_ID,
+                sensor_state_dir: pki.sensor_state_dir.clone(),
                 poll_interval_ms: 20,
                 connect_timeout_secs: 5,
                 ack_timeout_secs: 5,
@@ -320,6 +339,13 @@ pub fn event_line(seq: u32) -> String {
     // The example is signed; changing event_id would leave a stale signature, so send it unsigned.
     v.as_object_mut().unwrap().remove("sig");
     v["seq"] = seq.into();
+    serde_json::to_string(&v).unwrap()
+}
+
+/// [`event_line`] as written by another sensor.
+pub fn foreign_event_line(seq: u32) -> String {
+    let mut v: serde_json::Value = serde_json::from_str(&event_line(seq)).unwrap();
+    v["sensor"]["sensor_id"] = OTHER_SENSOR_ID.into();
     serde_json::to_string(&v).unwrap()
 }
 

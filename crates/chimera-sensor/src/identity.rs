@@ -20,18 +20,14 @@
 //! refuses to start rather than generate a new identity, which would silently split the sensor's history in the SIEM.
 //! To give a sensor a new identity on purpose, delete the file (and re-enrol the sensor in the SIEM).
 
-use std::fs::File;
-use std::io::{ErrorKind, Read, Write};
-use std::path::{Path, PathBuf};
+use std::io::{ErrorKind, Write};
+use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
-use uuid::{Builder, Uuid, Variant};
+use uuid::{Builder, Uuid};
 
-/// File name of the persisted identity inside the state directory.
-pub const SENSOR_ID_FILE: &str = "sensor-id";
-
-/// Largest identity file read: a UUID (36 bytes) plus room for a line ending.
-const MAX_FILE_BYTES: u64 = 64;
+use chimera_event::identity::{IdentityError, check_not_writable_by_others as check_unsafe};
+pub use chimera_event::identity::{SENSOR_ID_FILE, sensor_id_path};
 
 /// The persisted identity of this sensor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,50 +38,18 @@ pub struct SensorIdentity {
     pub created: bool,
 }
 
-/// Path of the identity file in `state_dir`.
-pub fn sensor_id_path(state_dir: &Path) -> PathBuf {
-    state_dir.join(SENSOR_ID_FILE)
-}
-
 /// Read the stored identity without creating anything. `Ok(None)` if none has been generated yet; an error if the
-/// file exists but is unreadable, unsafe or corrupt.
+/// file exists but is unreadable, unsafe or corrupt. The rules are shared with the shipper
+/// ([`chimera_event::identity::load`]).
 pub fn load(state_dir: &Path) -> Result<Option<Uuid>> {
-    let path = sensor_id_path(state_dir);
-    // Checked before opening too, because Windows refuses to open a directory as a file ("access denied").
-    if std::fs::metadata(&path).is_ok_and(|m| !m.is_file()) {
-        bail!(
-            "sensor identity file {} is not a regular file",
-            path.display()
-        );
-    }
-    let mut file = match File::open(&path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(e)
-                .with_context(|| format!("opening sensor identity file {}", path.display()));
-        }
-    };
-    let shown = path.display();
-    let meta = file
-        .metadata()
-        .with_context(|| format!("reading metadata of sensor identity file {shown}"))?;
-    ensure!(
-        meta.is_file(),
-        "sensor identity file {shown} is not a regular file"
-    );
-    check_not_writable_by_others(&path, &meta)?;
-    let mut text = Vec::new();
-    Read::by_ref(&mut file)
-        .take(MAX_FILE_BYTES + 1)
-        .read_to_end(&mut text)
-        .with_context(|| format!("reading sensor identity file {shown}"))?;
-    parse(&text).map(Some).with_context(|| {
-        format!(
-            "sensor identity file {shown} is corrupt; the sensor will not replace it with a new identity. Restore \
+    chimera_event::identity::load(state_dir).map_err(|e| match e {
+        IdentityError::Corrupt(..) => anyhow::Error::new(e).context(format!(
+            "sensor identity file {} is corrupt; the sensor will not replace it with a new identity. Restore \
              it from a backup, or, to give this sensor a new identity on purpose, delete it and re-enrol the \
-             sensor in the SIEM"
-        )
+             sensor in the SIEM",
+            sensor_id_path(state_dir).display()
+        )),
+        other => anyhow::Error::new(other),
     })
 }
 
@@ -128,29 +92,6 @@ fn generate() -> Result<Uuid> {
     Ok(Builder::from_random_bytes(bytes).into_uuid())
 }
 
-/// Parse the file content: one canonical lowercase hyphenated version 4 UUID, optionally followed by a line ending.
-fn parse(text: &[u8]) -> Result<Uuid> {
-    let line = text
-        .strip_suffix(b"\n")
-        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
-        .unwrap_or(text);
-    ensure!(!line.is_empty(), "the file is empty");
-    ensure!(
-        line.len() == 36
-            && line.iter().enumerate().all(|(i, b)| match i {
-                8 | 13 | 18 | 23 => *b == b'-',
-                _ => b.is_ascii_digit() || (b'a'..=b'f').contains(b),
-            }),
-        "the file must contain only a UUID in lowercase hyphenated form (36 characters)"
-    );
-    let id = Uuid::try_parse_ascii(line).context("the file does not contain a valid UUID")?;
-    ensure!(
-        id.get_version_num() == 4 && id.get_variant() == Variant::RFC4122,
-        "the UUID is not a random (version 4) UUID"
-    );
-    Ok(id)
-}
-
 /// Create `dir` if needed (mode `0700` on Unix) and check it is a directory other users cannot write.
 pub(crate) fn prepare_dir(dir: &Path) -> Result<()> {
     let shown = dir.display();
@@ -167,7 +108,7 @@ pub(crate) fn prepare_dir(dir: &Path) -> Result<()> {
     let meta =
         std::fs::metadata(dir).with_context(|| format!("reading sensor.state_dir {shown}"))?;
     ensure!(meta.is_dir(), "sensor.state_dir {shown} is not a directory");
-    check_not_writable_by_others(dir, &meta)
+    check_unsafe(dir, &meta).map_err(anyhow::Error::new)
 }
 
 /// Write `id` to a temporary file, flush it, and link it into place as `sensor-id`. `Ok(false)` if the file already
@@ -221,7 +162,7 @@ fn write_tmp(tmp: &Path, id: Uuid) -> Result<()> {
 
 #[cfg(unix)]
 pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
-    File::open(dir)
+    std::fs::File::open(dir)
         .and_then(|d| d.sync_all())
         .with_context(|| format!("flushing sensor.state_dir {}", dir.display()))
 }
@@ -229,26 +170,6 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
 #[cfg(not(unix))]
 pub(crate) fn sync_dir(_dir: &Path) -> Result<()> {
     // Windows cannot open a directory as a file to flush it; NTFS journals the link itself.
-    Ok(())
-}
-
-#[cfg(unix)]
-fn check_not_writable_by_others(path: &Path, meta: &std::fs::Metadata) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = meta.permissions().mode() & 0o777;
-    ensure!(
-        mode & 0o022 == 0,
-        "{} has permissions {mode:04o}, so other users can change the sensor identity; it must be writable by its \
-         owner only: run `chmod go-w {}`",
-        path.display(),
-        path.display()
-    );
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn check_not_writable_by_others(_path: &Path, _meta: &std::fs::Metadata) -> Result<()> {
-    // No POSIX mode bits; restrict the state directory's ACL to the service account instead.
     Ok(())
 }
 
@@ -314,7 +235,12 @@ mod tests {
     fn accepts_crlf_and_missing_newline() {
         let id = "3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93";
         for text in [format!("{id}\n"), format!("{id}\r\n"), id.to_owned()] {
-            assert_eq!(parse(text.as_bytes()).unwrap().to_string(), id);
+            assert_eq!(
+                chimera_event::identity::parse(text.as_bytes())
+                    .unwrap()
+                    .to_string(),
+                id
+            );
         }
     }
 

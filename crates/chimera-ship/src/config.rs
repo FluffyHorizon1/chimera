@@ -33,8 +33,12 @@ pub struct ShipConfig {
     pub spool_dir: PathBuf,
     /// Where the shipper keeps its cursor.
     pub state_dir: PathBuf,
-    /// The SIEM `device_id` this sensor was enrolled as (positive integer, as for SIEM agents).
-    pub device_id: i32,
+    /// The sensor's state directory (`[sensor] state_dir` in the sensor configuration), where the sensor keeps its
+    /// `sensor-id`. Read-only for the shipper: the SIEM `device_id` is derived from that identity (#74).
+    pub sensor_state_dir: PathBuf,
+    /// Deprecated (#74): the SIEM `device_id` is derived from the sensor's `sensor_id`. If set, it must equal the
+    /// derived value (`chimera-ship check-config` prints it), otherwise the shipper refuses to start.
+    pub device_id: Option<i32>,
     /// How often to look for new spool records when idle.
     pub poll_interval_ms: u64,
     /// Records per batch, at most 32 (the SIEM's limit).
@@ -56,7 +60,8 @@ impl Default for ShipConfig {
             enabled: false,
             spool_dir: PathBuf::from("spool"),
             state_dir: PathBuf::from("ship-state"),
-            device_id: 0,
+            sensor_state_dir: PathBuf::from("state"),
+            device_id: None,
             poll_interval_ms: 1000,
             max_batch_records: MAX_BATCH_RECORDS,
             max_batch_bytes: MAX_BATCH_BYTES,
@@ -145,11 +150,14 @@ impl Config {
         if s.backoff_initial_ms > s.backoff_max_ms {
             bail!("ship.backoff_initial_ms must not exceed ship.backoff_max_ms");
         }
+        if s.device_id.is_some_and(|d| d <= 0) {
+            bail!(
+                "ship.device_id is deprecated and must be removed: the SIEM device_id is now derived from the \
+                 sensor's sensor_id (see docs/SHIPPING.md, \"Device identity\")"
+            );
+        }
         if !s.enabled {
             return Ok(());
-        }
-        if s.device_id <= 0 {
-            bail!("ship.device_id must be a positive integer when shipping is enabled");
         }
         let Some(siem) = &self.siem else {
             bail!("[siem] is required when shipping is enabled");
@@ -182,16 +190,32 @@ mod tests {
     fn example_config_parses() {
         let c = Config::parse(include_str!("../../../chimera-ship.example.toml")).unwrap();
         assert!(!c.ship.enabled);
+        assert_eq!(c.ship.device_id, None);
+        assert_eq!(c.ship.sensor_state_dir, PathBuf::from("state"));
         assert_eq!(c.siem.unwrap().port, DEFAULT_SIEM_PORT);
     }
 
     #[test]
-    fn enabled_requires_siem_and_device_id() {
-        assert!(Config::parse("[ship]\nenabled = true\ndevice_id = 5\n").is_err());
+    fn enabled_requires_siem() {
+        assert!(Config::parse("[ship]\nenabled = true\n").is_err());
         let siem = "[siem]\nhost = \"siem.example\"\nca_file = \"ca.pem\"\nclient_cert_file = \"c.pem\"\nclient_key_file = \"k.pem\"\n";
-        assert!(Config::parse(&format!("[ship]\nenabled = true\n{siem}")).is_err());
-        let c = Config::parse(&format!("[ship]\nenabled = true\ndevice_id = 5\n{siem}")).unwrap();
+        let c = Config::parse(&format!("[ship]\nenabled = true\n{siem}")).unwrap();
         assert_eq!(c.siem.unwrap().server_name(), "siem.example");
+        assert_eq!(c.ship.sensor_state_dir, PathBuf::from("state"));
+        assert_eq!(c.ship.device_id, None);
+    }
+
+    #[test]
+    fn deprecated_device_id_parses_but_must_be_positive() {
+        let c = Config::parse("[ship]\ndevice_id = 1234567890\n").unwrap();
+        assert_eq!(c.ship.device_id, Some(1_234_567_890));
+        for bad in ["0", "-5"] {
+            let err = format!(
+                "{:#}",
+                Config::parse(&format!("[ship]\ndevice_id = {bad}\n")).unwrap_err()
+            );
+            assert!(err.contains("deprecated"), "{err}");
+        }
     }
 
     #[test]
