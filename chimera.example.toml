@@ -28,11 +28,23 @@ unshipped_max_days = 60          # at least retention_days
 max_total_bytes = 4294967296     # 4 GiB, at least max_daily_bytes; today's file is never deleted
 
 [capture]
-# "plain", "sha256" or "none" ("omit" is still accepted). See docs/DESIGN.md (data protection, open question 5).
-# With "sha256" or "none", no raw input bytes are kept either (raw input contains the passwords).
-# The keyed-hash mode "hmac_sha256" is defined in docs/EVENT_SCHEMA.md but not implemented yet (issue #24).
-password = "plain"
-raw_input_max_bytes = 4096
+# How captured passwords are recorded (issue #24; docs/EVENT_SCHEMA.md, "Password modes"):
+#   "hmac_sha256" (default): HMAC-SHA256 of the password under a per-deployment secret key, plus its length in
+#                 bytes. Needs key_file and key_id. The sensor refuses to start without a usable key.
+#   "none":       the length only (remove key_file and key_id).
+#   "plain":      the password in clear text. Needs allow_plain = true and logs a warning at every start.
+#   ("sha256", unkeyed, is deprecated and refused.)
+# Raw session input contains the passwords, so it follows the same mode: raw bytes are kept only under "plain".
+password = "hmac_sha256"
+# Create the key once per deployment (32 random bytes as hex, owner-only permissions, never overwritten):
+#   chimera-sensor gen-key --out chimera-capture.key
+# On Unix the sensor refuses a key file other users can read (chmod 600). Copy the same file to every sensor of
+# the deployment, keep it out of version control, and never send it to the SIEM.
+key_file = "chimera-capture.key"
+# Label recorded with every hash (never key material). Use a new key file AND a new key_id to rotate.
+key_id = "lab-2026-11"
+# allow_plain = false
+raw_input_max_bytes = 4096   # used only with "plain"
 
 [telnet]
 # Loopback only by default. "listen" must be an IP address with a port; hostnames are rejected.

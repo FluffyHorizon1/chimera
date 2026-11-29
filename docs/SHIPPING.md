@@ -61,6 +61,13 @@ Records are forwarded as JSON values, not rebuilt field by field: anything the s
 added to the schema later) reaches the SIEM unchanged. The single exception is the legacy password mode `omit`,
 which the SIEM rejects: the shipper rewrites it to `none` before sending. Current sensors never write `omit`.
 
+Credentials arrive as the sensor recorded them (#24): by default a keyed hash (`password.hmac_sha256`, with
+`password.length` and `password.key_id`), and the same for raw session input (`raw_input.hmac_sha256`). The
+shipper never sees or needs the sensor's credential-capture key, and neither does the SIEM; keep the key file out
+of the shipper's configuration and state directory. Plaintext passwords reach the SIEM only from a sensor whose
+operator opted in to `plain`, and the SIEM strips them at ingest (owner decision, see
+[EVENT_SCHEMA.md](EVENT_SCHEMA.md#authattempt)).
+
 ## Delivery: at-least-once
 
 The SIEM sends no application-level acknowledgement for `0x0D` (as for `0x0C`), so delivery rests on the transport:

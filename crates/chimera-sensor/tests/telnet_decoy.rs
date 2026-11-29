@@ -9,6 +9,7 @@ use std::time::Duration;
 use chimera_event::{
     EndReason, Environment, Event, EventBody, PasswordMode, RejectReason, SensorInfo, TelnetCommand,
 };
+use chimera_sensor::capture::PasswordPolicy;
 use chimera_sensor::config::{SpoolConfig, TelnetConfig};
 use chimera_sensor::sink::EventSink;
 use chimera_sensor::spool::{SpoolStats, run_writer};
@@ -18,6 +19,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
+
+mod common;
+use common::{LogBuffer, Validator, json_lines, keyed};
 
 const IAC: u8 = 255;
 const WILL: u8 = 251;
@@ -50,7 +54,7 @@ fn fast_config() -> TelnetConfig {
     }
 }
 
-async fn start(config: TelnetConfig, mode: PasswordMode) -> Harness {
+async fn start(config: TelnetConfig, policy: PasswordPolicy) -> Harness {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (sink, events) = EventSink::channel(1024);
@@ -58,7 +62,7 @@ async fn start(config: TelnetConfig, mode: PasswordMode) -> Harness {
         config,
         TENANT.into(),
         sensor(),
-        mode,
+        policy,
         4096,
         sink,
     ));
@@ -139,7 +143,7 @@ fn session_end(events: &[Event]) -> &chimera_event::SessionEnd {
 
 #[tokio::test]
 async fn records_three_attempts_then_disconnects() {
-    let h = start(fast_config(), PasswordMode::Plain).await;
+    let h = start(fast_config(), PasswordPolicy::Plain).await;
     let mut s = TcpStream::connect(h.addr).await.unwrap();
     let mut seen = Vec::new();
     for (user, pass) in [("root", "admin"), ("admin", "1234"), ("support", "support")] {
@@ -191,7 +195,7 @@ async fn records_three_attempts_then_disconnects() {
 
 #[tokio::test]
 async fn never_echoes_attacker_input() {
-    let h = start(fast_config(), PasswordMode::Plain).await;
+    let h = start(fast_config(), PasswordPolicy::Plain).await;
     let mut s = TcpStream::connect(h.addr).await.unwrap();
     let marker = "zq-marker-7f3a";
     s.write_all(format!("{marker}\r\n{marker}\r\n").as_bytes())
@@ -209,7 +213,7 @@ async fn never_echoes_attacker_input() {
 
 #[tokio::test]
 async fn handles_pipelined_credentials_and_negotiation() {
-    let h = start(fast_config(), PasswordMode::Plain).await;
+    let h = start(fast_config(), PasswordPolicy::Plain).await;
     let mut s = TcpStream::connect(h.addr).await.unwrap();
     let mut input = vec![IAC, WILL, 31, IAC, WILL, 24];
     input.extend_from_slice(b"root\r\nvizxv\nguest\r\0guest\r\n");
@@ -241,39 +245,119 @@ async fn handles_pipelined_credentials_and_negotiation() {
     assert_eq!(end.raw_input.total_bytes, input.len() as u64);
 }
 
+async fn whole_session(h: &mut Harness) -> Vec<Event> {
+    let mut events = Vec::new();
+    loop {
+        let e = h.next().await;
+        let done = e.kind() == "session.end";
+        events.push(e);
+        if done {
+            return events;
+        }
+    }
+}
+
 #[tokio::test]
-async fn non_plain_modes_store_no_plaintext_password_anywhere() {
-    for (mode, tag) in [
-        (PasswordMode::Sha256, "\"mode\":\"sha256\""),
-        (PasswordMode::LengthOnly, "\"mode\":\"none\""),
+async fn non_plain_modes_store_no_plaintext_password_in_events_or_logs() {
+    let validator = Validator::new();
+    for (policy, tag) in [
+        (keyed(), "\"mode\":\"hmac_sha256\""),
+        (PasswordPolicy::LengthOnly, "\"mode\":\"none\""),
     ] {
-        let mut h = start(fast_config(), mode).await;
+        let logs = LogBuffer::default();
+        let guard = logs.install();
+        let mut h = start(fast_config(), policy.clone()).await;
         let mut s = TcpStream::connect(h.addr).await.unwrap();
         s.write_all(b"root\r\nS3cret-Pass\r\n").await.unwrap();
         let mut seen = Vec::new();
         read_until(&mut s, &mut seen, b"Login incorrect").await;
         drop(s);
         // Collect the whole session, including session.end with its raw-input capture.
-        let mut events = Vec::new();
-        loop {
-            let e = h.next().await;
-            let done = e.kind() == "session.end";
-            events.push(e);
-            if done {
-                break;
-            }
-        }
-        let json: String = events
-            .iter()
-            .map(|e| serde_json::to_string(e).unwrap())
-            .collect();
-        assert!(json.contains(tag));
-        assert!(!json.contains("S3cret-Pass"), "{mode:?}: plaintext leaked");
-        let end = session_end(&events);
-        assert_eq!(end.raw_input.captured_bytes, 0, "{mode:?}: raw bytes kept");
-        assert_eq!(end.raw_input.total_bytes, 19);
+        let events = whole_session(&mut h).await;
         h.stop().await;
+        drop(guard);
+        validator.check_all(&events);
+        let json = json_lines(&events);
+        let log = logs.text();
+        assert!(
+            log.contains("telnet: login attempt"),
+            "logs captured: {log}"
+        );
+        assert!(json.contains(tag));
+        assert!(
+            !json.contains("S3cret-Pass"),
+            "{policy:?}: plaintext leaked into events"
+        );
+        assert!(
+            !log.contains("S3cret-Pass"),
+            "{policy:?}: plaintext leaked into logs"
+        );
+        let end = session_end(&events);
+        assert_eq!(
+            end.raw_input.captured_bytes, 0,
+            "{policy:?}: raw bytes kept"
+        );
+        assert_eq!(end.raw_input.total_bytes, 19);
+        assert_eq!(end.raw_input.sha256, "", "{policy:?}: unkeyed raw hash");
+        if policy.mode() == PasswordMode::HmacSha256 {
+            assert_eq!(
+                end.raw_input.key_id.as_deref(),
+                Some(common::TEST_ONLY_KEY_ID)
+            );
+            assert_eq!(
+                end.raw_input.hmac_sha256.as_ref().map(String::len),
+                Some(64)
+            );
+        } else {
+            assert!(end.raw_input.hmac_sha256.is_none() && end.raw_input.key_id.is_none());
+        }
     }
+}
+
+#[tokio::test]
+async fn default_keyed_mode_records_known_hmac_and_byte_length() {
+    let mut h = start(fast_config(), keyed()).await;
+    let mut s = TcpStream::connect(h.addr).await.unwrap();
+    // "pässwörd": 8 characters, 10 UTF-8 bytes.
+    s.write_all("root\r\npässwörd\r\n".as_bytes())
+        .await
+        .unwrap();
+    let mut seen = Vec::new();
+    read_until(&mut s, &mut seen, b"Login incorrect").await;
+    drop(s);
+    let events = whole_session(&mut h).await;
+    h.stop().await;
+    Validator::new().check_all(&events);
+    let attempt = events
+        .iter()
+        .find_map(|e| match &e.body {
+            EventBody::AuthAttempt(a) => Some(a),
+            _ => None,
+        })
+        .unwrap();
+    let p = &attempt.password;
+    assert_eq!(p.mode, PasswordMode::HmacSha256);
+    assert_eq!(p.length, 10, "length counts bytes, not characters");
+    assert_eq!(p.key_id.as_deref(), Some(common::TEST_ONLY_KEY_ID));
+    assert_eq!(
+        p.hmac_sha256.as_deref(),
+        Some("c2d786a6125fad443fe25e59a477ece9ba1ba167b354453317f7ebf36c216f7a")
+    );
+    assert_eq!(attempt.username.text, "root");
+}
+
+#[tokio::test]
+async fn plain_mode_events_validate() {
+    let mut h = start(fast_config(), PasswordPolicy::Plain).await;
+    let mut s = TcpStream::connect(h.addr).await.unwrap();
+    s.write_all(b"root\r\nxc3511\r\n").await.unwrap();
+    let mut seen = Vec::new();
+    read_until(&mut s, &mut seen, b"Login incorrect").await;
+    drop(s);
+    let events = whole_session(&mut h).await;
+    h.stop().await;
+    Validator::new().check_all(&events);
+    assert_eq!(auth_attempts(&events)[0].1.as_deref(), Some("xc3511"));
 }
 
 #[tokio::test]
@@ -282,7 +366,7 @@ async fn idle_sessions_time_out() {
         idle_timeout_secs: 1,
         ..fast_config()
     };
-    let h = start(config, PasswordMode::Plain).await;
+    let h = start(config, PasswordPolicy::Plain).await;
     let mut s = TcpStream::connect(h.addr).await.unwrap();
     let mut seen = Vec::new();
     read_to_close(&mut s, &mut seen).await;
@@ -296,7 +380,7 @@ async fn byte_budget_ends_session() {
         max_session_bytes: 64,
         ..fast_config()
     };
-    let h = start(config, PasswordMode::Plain).await;
+    let h = start(config, PasswordPolicy::Plain).await;
     let mut s = TcpStream::connect(h.addr).await.unwrap();
     // Write may fail once the decoy closes; that is the expected outcome.
     let _ = s.write_all(&[b'A'; 4096]).await;
@@ -314,7 +398,7 @@ async fn long_lines_are_truncated() {
         max_line_bytes: 8,
         ..fast_config()
     };
-    let h = start(config, PasswordMode::Plain).await;
+    let h = start(config, PasswordPolicy::Plain).await;
     let mut s = TcpStream::connect(h.addr).await.unwrap();
     s.write_all(b"abcdefghijklmnop\r\npw\r\n").await.unwrap();
     let mut seen = Vec::new();
@@ -338,7 +422,7 @@ async fn per_source_limit_rejects_extra_connections() {
         max_sessions_per_source: 1,
         ..fast_config()
     };
-    let mut h = start(config, PasswordMode::Plain).await;
+    let mut h = start(config, PasswordPolicy::Plain).await;
     let mut first = TcpStream::connect(h.addr).await.unwrap();
     let mut seen = Vec::new();
     read_until(&mut first, &mut seen, b"login: ").await;
@@ -359,7 +443,7 @@ async fn per_source_limit_rejects_extra_connections() {
 
 #[tokio::test]
 async fn shutdown_ends_open_sessions() {
-    let mut h = start(fast_config(), PasswordMode::Plain).await;
+    let mut h = start(fast_config(), PasswordPolicy::Plain).await;
     let mut s = TcpStream::connect(h.addr).await.unwrap();
     let mut seen = Vec::new();
     read_until(&mut s, &mut seen, b"login: ").await;
@@ -385,7 +469,7 @@ async fn spool_writes_parseable_json_lines() {
         fast_config(),
         TENANT.into(),
         sensor(),
-        PasswordMode::Plain,
+        PasswordPolicy::Plain,
         4096,
         sink,
     ));

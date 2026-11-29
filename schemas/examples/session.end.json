@@ -33,7 +33,9 @@
       "b64": "",
       "captured_bytes": 0,
       "total_bytes": 30,
-      "sha256": "666a596df2cf2181e69835c4f812f7c6117ecbe5136a3a6be2a07ef4aaccd343"
+      "sha256": "",
+      "hmac_sha256": "f545daf8730dc1fc71b1f1a9bb23d2f2f86856674ef4562a7279e80694d641ef",
+      "key_id": "scs-lab-2026-11"
     },
     "telnet": {
       "options": [

@@ -7,8 +7,8 @@
 use std::sync::Arc;
 
 use chimera_event::{
-    AuthAttempt, EndReason, Endpoint, Event, EventBody, PasswordMode, SensorInfo, SessionEnd,
-    SessionStart, TelnetCommand, TelnetFingerprint, TelnetOption, Transport,
+    AuthAttempt, EndReason, Endpoint, Event, EventBody, SensorInfo, SessionEnd, SessionStart,
+    TelnetCommand, TelnetFingerprint, TelnetOption, Transport,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -16,7 +16,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::capture::{self, RawRecorder};
+use crate::capture::{self, PasswordPolicy, RawRecorder};
 use crate::config::TelnetConfig;
 use crate::server::{self, Common, Decoy, io_end_reason, stopped};
 use crate::sink::EventSink;
@@ -213,7 +213,7 @@ impl LineAssembler {
 /// Everything a Telnet session needs. Shared by all sessions of one listener.
 pub struct TelnetDecoy {
     pub config: TelnetConfig,
-    pub password_mode: PasswordMode,
+    pub policy: PasswordPolicy,
     pub raw_input_max_bytes: usize,
     common: Common,
 }
@@ -223,7 +223,7 @@ impl TelnetDecoy {
         config: TelnetConfig,
         tenant: String,
         mut sensor: SensorInfo,
-        password_mode: PasswordMode,
+        policy: PasswordPolicy,
         raw_input_max_bytes: usize,
         sink: EventSink,
     ) -> Self {
@@ -236,15 +236,9 @@ impl TelnetDecoy {
             config.max_sessions,
             config.max_sessions_per_source,
         );
-        // The raw input contains every password typed. When passwords are not to be stored in the clear, keep no raw
-        // bytes at all (the hash and byte counts are still recorded).
-        let raw_input_max_bytes = match password_mode {
-            PasswordMode::Plain => raw_input_max_bytes,
-            PasswordMode::Sha256 | PasswordMode::LengthOnly | PasswordMode::HmacSha256 => 0,
-        };
         Self {
             config,
-            password_mode,
+            policy,
             raw_input_max_bytes,
             common,
         }
@@ -345,7 +339,9 @@ impl<'a> Session<'a> {
 
         let mut decoder = TelnetDecoder::new();
         let mut assembler = LineAssembler::new(cfg.max_line_bytes);
-        let mut raw = RawRecorder::new(decoy.raw_input_max_bytes);
+        // The raw input contains every password typed: the policy keeps raw bytes (and an unkeyed hash) only under
+        // `plain`.
+        let mut raw = decoy.policy.raw_recorder(decoy.raw_input_max_bytes);
 
         let reason = self
             .converse(
@@ -473,12 +469,10 @@ impl<'a> Session<'a> {
             src = %self.src.ip, session = %self.id, attempt = self.attempts,
             username = ?username.text, "telnet: login attempt"
         );
-        let password = capture::password(
-            &pass.bytes,
-            pass.length,
-            pass.truncated,
-            self.decoy.password_mode,
-        );
+        let password = self
+            .decoy
+            .policy
+            .password(&pass.bytes, pass.length, pass.truncated);
         let attempt = self.attempts;
         self.emit(EventBody::AuthAttempt(AuthAttempt {
             attempt,

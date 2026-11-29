@@ -16,7 +16,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use chimera_event::{
     AuthAttempt, CapturedText, EndReason, Endpoint, Event, EventBody, HttpBody, HttpHeader,
-    HttpRequest, HttpSummary, PasswordMode, SensorInfo, SessionEnd, SessionStart, Transport,
+    HttpRequest, HttpSummary, SensorInfo, SessionEnd, SessionStart, Transport,
 };
 use chrono::Utc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -25,7 +25,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::capture::{self, RawRecorder};
+use crate::capture::{self, PasswordPolicy, RawRecorder};
 use crate::config::HttpConfig;
 use crate::server::{self, Common, Decoy, io_end_reason, stopped};
 use crate::sink::EventSink;
@@ -293,7 +293,22 @@ pub fn form_credential(s: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     Some((user.unwrap_or_default(), pass?))
 }
 
-/// Replace the values of password fields in a query string; `None` when there was none.
+/// Substrings that mark a field name as password-like for redaction (broader than [`PASS_KEYS`], which selects the
+/// credential that is recorded): `passwd`, `user_password`, `pwd1`, `PassPhrase`, ...
+const PASS_MARKERS: &[&[u8]] = &[b"pass", b"pwd", b"psw"];
+
+/// Whether a field name should have its value withheld when passwords are not stored in the clear.
+fn is_password_like_key(key: &[u8]) -> bool {
+    key_in(key, PASS_KEYS) || PASS_MARKERS.iter().any(|m| contains_ignore_case(key, m))
+}
+
+/// Whether a body mentions a password-like name anywhere (case-insensitive). Deliberately broad: a false positive
+/// only withholds a body from the event, a false negative would store a password in the clear.
+fn mentions_password(body: &[u8]) -> bool {
+    PASS_MARKERS.iter().any(|m| contains_ignore_case(body, m))
+}
+
+/// Replace the values of password-like fields in a query string; `None` when there was none.
 fn redact_query_target(target: &[u8]) -> Option<Vec<u8>> {
     let q = target.iter().position(|&b| b == b'?')?;
     let (path, query) = (&target[..=q], &target[q + 1..]);
@@ -305,7 +320,7 @@ fn redact_query_target(target: &[u8]) -> Option<Vec<u8>> {
         }
         let eq = pair.iter().position(|&b| b == b'=');
         let key = &pair[..eq.unwrap_or(pair.len())];
-        if eq.is_some() && key_in(&form_decode(key), PASS_KEYS) {
+        if eq.is_some() && is_password_like_key(&form_decode(key)) {
             out.extend_from_slice(key);
             out.push(b'=');
             out.extend_from_slice(REDACTED);
@@ -421,7 +436,7 @@ fn render(resp: &Response<'_>, server_header: &str, head_only: bool, keep_alive:
 
 pub struct HttpDecoy {
     pub config: HttpConfig,
-    pub password_mode: PasswordMode,
+    pub policy: PasswordPolicy,
     raw_input_max_bytes: usize,
     common: Common,
     pages: Pages,
@@ -432,7 +447,7 @@ impl HttpDecoy {
         config: HttpConfig,
         tenant: String,
         mut sensor: SensorInfo,
-        password_mode: PasswordMode,
+        policy: PasswordPolicy,
         raw_input_max_bytes: usize,
         sink: EventSink,
     ) -> Self {
@@ -445,15 +460,10 @@ impl HttpDecoy {
             config.max_sessions,
             config.max_sessions_per_source,
         );
-        // Raw input contains any password submitted; see the Telnet decoy.
-        let raw_input_max_bytes = match password_mode {
-            PasswordMode::Plain => raw_input_max_bytes,
-            PasswordMode::Sha256 | PasswordMode::LengthOnly | PasswordMode::HmacSha256 => 0,
-        };
         let pages = Pages::new(&config.title);
         Self {
             config,
-            password_mode,
+            policy,
             raw_input_max_bytes,
             common,
             pages,
@@ -545,7 +555,8 @@ impl<'a> Session<'a> {
         self.emit(EventBody::SessionStart(SessionStart {
             transport: Transport::Tcp,
         }));
-        let mut raw = RawRecorder::new(decoy.raw_input_max_bytes);
+        // Raw input contains any password submitted: raw bytes are kept only under `plain` (see the policy).
+        let mut raw = decoy.policy.raw_recorder(decoy.raw_input_max_bytes);
         let mut buf = Vec::new();
         let reason = self
             .converse(&mut stream, &mut shutdown, deadline, &mut raw, &mut buf)
@@ -805,10 +816,12 @@ impl<'a> Session<'a> {
         creds: &[Credential],
         status: u16,
     ) {
-        let redact = self.decoy.password_mode != PasswordMode::Plain;
+        let redact = !self.decoy.policy.is_plain();
+        // Withhold any body that carries, or may carry, a password: a form with a password field (whatever the
+        // method), or any body (JSON, XML, multipart, ...) that mentions a password-like name.
         let body_has_password = creds.iter().any(|c| c.method == "http_form")
-            && head.method == b"POST"
-            && form_credential(body).is_some();
+            || form_credential(body).is_some()
+            || mentions_password(body);
         let target = match redact.then(|| redact_query_target(&head.target)).flatten() {
             Some(t) => capture::text(&t, false),
             None => capture::text(&head.target, false),
@@ -892,12 +905,10 @@ impl<'a> Session<'a> {
             src = %self.src.ip, session = %self.id, attempt = self.attempts, method = cred.method,
             username = ?username.text, "http: login attempt"
         );
-        let password = capture::password(
-            &pass,
-            cred.password.len() as u64,
-            pass_cut,
-            self.decoy.password_mode,
-        );
+        let password = self
+            .decoy
+            .policy
+            .password(&pass, cred.password.len() as u64, pass_cut);
         let attempt = self.attempts;
         self.emit(EventBody::AuthAttempt(AuthAttempt {
             attempt,

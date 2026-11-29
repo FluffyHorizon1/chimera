@@ -262,9 +262,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "boon",
  "chimera-event",
  "chrono",
  "clap",
+ "getrandom 0.4.3",
+ "hmac",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -274,6 +277,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

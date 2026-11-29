@@ -817,9 +817,9 @@ pub struct CapturedText {
 
 /// How a password was recorded, chosen by sensor configuration.
 ///
-/// Approved model (#24): `hmac_sha256` is the default, `none` is supported and `plain` needs an explicit operator
-/// opt-in. The sensor-side capture (key management, defaults, opt-in) is implemented in #24; until then the sensor
-/// cannot produce `hmac_sha256`. `sha256` (unkeyed) is deprecated and kept only so existing records stay readable.
+/// Approved model (#24): `hmac_sha256` is the sensor default, `none` is supported and `plain` needs an explicit
+/// operator opt-in. `sha256` (unkeyed) is deprecated: current sensors never write it, and it is kept only so existing
+/// records stay readable.
 ///
 /// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -913,8 +913,18 @@ pub enum EndReason {
 
 /// A bounded prefix of the raw bytes the peer sent, protocol framing included.
 ///
+/// Raw input contains every password the peer sent, so it follows the sensor's password mode (#24):
+///
+/// - `plain`: the bytes (`b64`) and the unkeyed `sha256` of all of them;
+/// - `hmac_sha256`: no bytes, no unkeyed hash; `hmac_sha256` and `key_id` instead, under the same per-deployment key
+///   as the passwords;
+/// - `none`: no bytes and no hash, only the counts.
+///
 /// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(extend(
+    "dependentRequired" = {"hmac_sha256": ["key_id"], "key_id": ["hmac_sha256"]}
+))]
 pub struct RawCapture {
     /// Base64 (standard alphabet, padded) of the first `captured_bytes` bytes received. Empty unless the password
     /// mode is `plain`, because raw input contains the passwords.
@@ -924,8 +934,20 @@ pub struct RawCapture {
     /// Total bytes received in the session.
     pub total_bytes: u64,
     /// Lowercase hex SHA-256 over all `total_bytes` bytes, so identical payloads can be grouped even when truncated.
-    #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
+    /// Empty unless the password mode is `plain`: an unkeyed hash of a short session that contains a password can be
+    /// reversed by guessing.
+    #[schemars(regex(pattern = r"^([0-9a-f]{64})?$"))]
     pub sha256: String,
+    /// Lowercase hex HMAC-SHA256 over all `total_bytes` bytes under the per-deployment key; present only when the
+    /// password mode is `hmac_sha256`. Groups identical payloads within one `key_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub hmac_sha256: Option<String>,
+    /// Identifier of the key behind `hmac_sha256` (an operator label, never key material); present exactly when
+    /// `hmac_sha256` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 128), regex(pattern = r"^[A-Za-z0-9._:-]+$"))]
+    pub key_id: Option<String>,
 }
 
 /// A Telnet option negotiation the peer sent (RFC 854/855).
@@ -1203,6 +1225,8 @@ mod tests {
                     captured_bytes: 6,
                     total_bytes: 30,
                     sha256: "00".repeat(32),
+                    hmac_sha256: None,
+                    key_id: None,
                 },
                 telnet: Some(TelnetFingerprint {
                     options: vec![TelnetOption {

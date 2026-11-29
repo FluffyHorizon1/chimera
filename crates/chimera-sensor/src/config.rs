@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -9,6 +10,8 @@ use chimera_event::{Environment, PasswordMode};
 use serde::Deserialize;
 
 use crate::bind::{self, ExposedListener};
+use crate::capture::PasswordPolicy;
+use crate::key;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -210,18 +213,130 @@ impl Default for SpoolConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct CaptureConfig {
-    /// `plain`, `sha256` or `none` (`omit` is still accepted). `hmac_sha256` is rejected until #24 implements it.
-    pub password: PasswordMode,
-    /// Raw input bytes kept per session in `session.end` (all bytes are hashed).
+    /// How passwords (and the raw input that contains them) are recorded (#24). Unset means the default,
+    /// `hmac_sha256`, which needs `key_file` and `key_id`. `none` records the length only (`omit` is still accepted as
+    /// an alias). `plain` needs `allow_plain = true`. `sha256` (unkeyed) is deprecated and refused.
+    pub password: Option<PasswordMode>,
+    /// File holding the per-deployment HMAC key as hex (`chimera-sensor gen-key` writes one). Must be accessible by
+    /// its owner only on Unix. Relative paths are relative to the working directory. Used only with `hmac_sha256`.
+    pub key_file: Option<PathBuf>,
+    /// Label recorded with every keyed hash (`key_id` in events); an operator-chosen name for the key, never key
+    /// material. Change it whenever the key is rotated. Used only with `hmac_sha256`.
+    pub key_id: Option<String>,
+    /// Explicit opt-in required for `password = "plain"`, which stores credentials in clear text.
+    pub allow_plain: bool,
+    /// Raw input bytes kept per session in `session.end`; only under `plain` (no raw bytes are kept otherwise).
     pub raw_input_max_bytes: usize,
 }
 
 impl Default for CaptureConfig {
     fn default() -> Self {
         Self {
-            password: PasswordMode::Plain,
+            password: None,
+            key_file: None,
+            key_id: None,
+            allow_plain: false,
             raw_input_max_bytes: 4096,
         }
+    }
+}
+
+/// The default password mode (#24).
+pub const DEFAULT_PASSWORD_MODE: PasswordMode = PasswordMode::HmacSha256;
+
+impl CaptureConfig {
+    /// The effective password mode (the default when unset).
+    pub fn mode(&self) -> PasswordMode {
+        self.password.unwrap_or(DEFAULT_PASSWORD_MODE)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.raw_input_max_bytes <= 64 * 1024,
+            "capture.raw_input_max_bytes must be at most 65536"
+        );
+        let mode = self.mode();
+        match mode {
+            PasswordMode::HmacSha256 => {
+                if self.key_file.is_none() || self.key_id.is_none() {
+                    let missing = match (&self.key_file, &self.key_id) {
+                        (None, None) => "capture.key_file and capture.key_id are",
+                        (None, Some(_)) => "capture.key_file is",
+                        _ => "capture.key_id is",
+                    };
+                    let why = if self.password.is_none() {
+                        "capture.password is not set, and the default is now \"hmac_sha256\" (keyed hash, issue #24)"
+                    } else {
+                        "capture.password = \"hmac_sha256\""
+                    };
+                    bail!(
+                        "{why}, which needs a per-deployment key, but {missing} not set. Create a key with \
+                         `chimera-sensor gen-key --out chimera-capture.key`, then set capture.key_file to that path \
+                         and capture.key_id to a label for it (for example \"lab-2026-11\"). To record password \
+                         lengths only, set capture.password = \"none\". Plain-text capture is no longer the default."
+                    );
+                }
+                if let Some(id) = &self.key_id {
+                    ensure!(
+                        !id.is_empty()
+                            && id.len() <= 128
+                            && id
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b)),
+                        "capture.key_id must be 1-128 characters of [A-Za-z0-9._:-] (a label, never key material)"
+                    );
+                }
+            }
+            PasswordMode::Sha256 => bail!(
+                "capture.password = \"sha256\" (unkeyed SHA-256) is deprecated and no longer written: unkeyed \
+                 hashes of common passwords are reversed by lookup. Use the default \"hmac_sha256\" (see \
+                 `chimera-sensor gen-key`) or \"none\""
+            ),
+            PasswordMode::LengthOnly | PasswordMode::Plain => {
+                for (name, set) in [
+                    ("capture.key_file", self.key_file.is_some()),
+                    ("capture.key_id", self.key_id.is_some()),
+                ] {
+                    ensure!(
+                        !set,
+                        "{name} is only used with capture.password = \"hmac_sha256\"; remove it or switch modes"
+                    );
+                }
+            }
+        }
+        if mode == PasswordMode::Plain {
+            ensure!(
+                self.allow_plain,
+                "capture.password = \"plain\" stores captured passwords in clear text and needs the explicit \
+                 opt-in capture.allow_plain = true (a warning is then logged at every start)"
+            );
+        } else {
+            ensure!(
+                !self.allow_plain,
+                "capture.allow_plain = true is only valid with capture.password = \"plain\""
+            );
+        }
+        Ok(())
+    }
+
+    /// Build the capture policy, loading and checking the key file for `hmac_sha256`. Call on a validated config.
+    pub fn password_policy(&self) -> Result<PasswordPolicy> {
+        Ok(match self.mode() {
+            PasswordMode::HmacSha256 => {
+                let (Some(file), Some(key_id)) = (&self.key_file, &self.key_id) else {
+                    bail!("capture.key_file and capture.key_id are required for \"hmac_sha256\"");
+                };
+                PasswordPolicy::HmacSha256(Arc::new(key::load_key_file(file, key_id)?))
+            }
+            PasswordMode::LengthOnly => PasswordPolicy::LengthOnly,
+            PasswordMode::Plain if self.allow_plain => PasswordPolicy::Plain,
+            PasswordMode::Plain => {
+                bail!("capture.password = \"plain\" needs capture.allow_plain = true")
+            }
+            PasswordMode::Sha256 => {
+                bail!("capture.password = \"sha256\" is deprecated and refused")
+            }
+        })
     }
 }
 
@@ -386,14 +501,7 @@ impl Config {
             (1..=1_000_000).contains(&self.sensor.queue_capacity),
             "sensor.queue_capacity must be 1..=1000000"
         );
-        ensure!(
-            self.capture.password != PasswordMode::HmacSha256,
-            "capture.password = \"hmac_sha256\" is not implemented yet; use \"plain\", \"sha256\" or \"none\""
-        );
-        ensure!(
-            self.capture.raw_input_max_bytes <= 64 * 1024,
-            "capture.raw_input_max_bytes must be at most 65536"
-        );
+        self.capture.validate()?;
         ensure!(
             self.spool.max_daily_bytes >= 4096,
             "spool.max_daily_bytes must be at least 4096"
@@ -463,9 +571,17 @@ impl Config {
 mod tests {
     use super::*;
 
+    /// A `[capture]` table for `hmac_sha256`, appended by [`parse`]. Parsing never reads the key file.
+    const KEYED: &str = "[capture]\nkey_file = \"capture.key\"\nkey_id = \"test-k1\"\n";
+
+    /// Parse a config that has no `[capture]` table, with the keyed default completed by [`KEYED`].
+    fn parse(text: &str) -> Result<Config> {
+        Config::parse(&format!("{text}\n{KEYED}"))
+    }
+
     #[test]
     fn minimal_config_uses_safe_defaults() {
-        let c = Config::parse(
+        let c = parse(
             "[sensor]\nsensor_id = \"lab-01\"\ndeployment_id = \"scs-lab\"\ntenant = \"scs\"\n[telnet]\n",
         )
         .unwrap();
@@ -477,14 +593,14 @@ mod tests {
         assert!(c.spool.ship_state_dir.is_none());
         assert_eq!(c.spool.unshipped_max_days, 60);
         assert_eq!(c.spool.max_total_bytes, 4 * 1024 * 1024 * 1024);
-        assert_eq!(c.capture.password, PasswordMode::Plain);
+        assert_eq!(c.capture.mode(), PasswordMode::HmacSha256);
     }
 
     #[test]
     fn shipping_aware_retention_ceiling_is_checked() {
         let base = "[sensor]\nsensor_id = \"lab-01\"\ndeployment_id = \"scs-lab\"\ntenant = \"scs\"\n[telnet]\n";
         let ok = format!("{base}[spool]\nship_state_dir = \"ship-state\"\n");
-        let c = Config::parse(&ok).unwrap();
+        let c = parse(&ok).unwrap();
         assert_eq!(
             c.spool.ship_state_dir.as_deref(),
             Some(Path::new("ship-state"))
@@ -493,13 +609,10 @@ mod tests {
             "ship_state_dir = \"s\"\nretention_days = 90\n",
             "ship_state_dir = \"s\"\nmax_total_bytes = 4096\n",
         ] {
-            assert!(
-                Config::parse(&format!("{base}[spool]\n{bad}")).is_err(),
-                "{bad}"
-            );
+            assert!(parse(&format!("{base}[spool]\n{bad}")).is_err(), "{bad}");
         }
         // Without shipping awareness the ceilings are not used, so they are not checked (existing configs keep working).
-        Config::parse(&format!("{base}[spool]\nretention_days = 90\n")).unwrap();
+        parse(&format!("{base}[spool]\nretention_days = 90\n")).unwrap();
     }
 
     #[test]
@@ -511,46 +624,145 @@ mod tests {
     #[test]
     fn rejects_unknown_fields_and_bad_limits() {
         let base = "[sensor]\nsensor_id = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n";
-        assert!(Config::parse(&format!("{base}[telnet]\nmax_atempts = 3\n")).is_err());
-        assert!(Config::parse(&format!("{base}[telnet]\nmax_attempts = 0\n")).is_err());
-        assert!(Config::parse(&format!("{base}[telnet]\nhostname = \"a b\"\n")).is_err());
-        assert!(Config::parse(&format!("{base}[telnet]\nbanner = \"\\u001b[2J\"\n")).is_err());
-        assert!(Config::parse(base).is_err(), "no decoy configured");
-        assert!(Config::parse(&format!("{base}[http]\ntitle = \"<script>\"\n")).is_err());
+        assert!(parse(&format!("{base}[telnet]\nmax_atempts = 3\n")).is_err());
+        assert!(parse(&format!("{base}[telnet]\nmax_attempts = 0\n")).is_err());
+        assert!(parse(&format!("{base}[telnet]\nhostname = \"a b\"\n")).is_err());
+        assert!(parse(&format!("{base}[telnet]\nbanner = \"\\u001b[2J\"\n")).is_err());
+        assert!(parse(base).is_err(), "no decoy configured");
+        assert!(parse(&format!("{base}[http]\ntitle = \"<script>\"\n")).is_err());
+        assert!(parse(&format!("{base}[http]\nserver_header = \"a\\r\\nX: y\"\n")).is_err());
         assert!(
-            Config::parse(&format!("{base}[http]\nserver_header = \"a\\r\\nX: y\"\n")).is_err()
-        );
-        assert!(
-            Config::parse(&format!(
+            parse(&format!(
                 "{base}[telnet]\nlisten = \"127.0.0.1:9000\"\n[http]\nlisten = \"127.0.0.1:9000\"\n"
             ))
             .is_err()
         );
     }
 
+    const SENSOR: &str =
+        "[sensor]\nsensor_id = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n[telnet]\n";
+
+    fn capture(table: &str) -> Result<Config> {
+        Config::parse(&format!("{SENSOR}[capture]\n{table}"))
+    }
+
+    fn err(table: &str) -> String {
+        format!("{:#}", capture(table).unwrap_err())
+    }
+
     #[test]
-    fn password_modes_parse_and_unimplemented_hmac_is_rejected() {
-        let base = "[sensor]\nsensor_id = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n[telnet]\n";
-        for (value, mode) in [
-            ("plain", PasswordMode::Plain),
-            ("sha256", PasswordMode::Sha256),
-            ("none", PasswordMode::LengthOnly),
-            ("omit", PasswordMode::LengthOnly),
-        ] {
-            let c = Config::parse(&format!("{base}[capture]\npassword = \"{value}\"\n")).unwrap();
-            assert_eq!(c.capture.password, mode, "{value}");
+    fn default_mode_is_keyed_hash() {
+        let c = capture("key_file = \"k\"\nkey_id = \"lab-2026-11\"\n").unwrap();
+        assert_eq!(c.capture.password, None);
+        assert_eq!(c.capture.mode(), PasswordMode::HmacSha256);
+        assert_eq!(c.capture.key_id.as_deref(), Some("lab-2026-11"));
+        let c = capture("password = \"hmac_sha256\"\nkey_file = \"k\"\nkey_id = \"k1\"\n").unwrap();
+        assert_eq!(c.capture.mode(), PasswordMode::HmacSha256);
+    }
+
+    #[test]
+    fn unset_mode_without_a_key_fails_with_upgrade_guidance() {
+        // An existing config with no capture settings (previously `plain`) must not silently fall back to anything.
+        let e = format!("{:#}", Config::parse(SENSOR).unwrap_err());
+        assert!(e.contains("capture.password is not set"), "{e}");
+        assert!(e.contains("chimera-sensor gen-key"), "{e}");
+        assert!(
+            e.contains("capture.key_file and capture.key_id are not set"),
+            "{e}"
+        );
+        assert!(e.contains("\"none\""), "{e}");
+        let e = err("key_file = \"k\"\n");
+        assert!(e.contains("capture.key_id is not set"), "{e}");
+        let e = err("key_id = \"k1\"\n");
+        assert!(e.contains("capture.key_file is not set"), "{e}");
+        let e = err("password = \"hmac_sha256\"\n");
+        assert!(e.contains("capture.password = \"hmac_sha256\""), "{e}");
+    }
+
+    #[test]
+    fn key_id_is_a_label() {
+        for bad in ["", "has space", "a/b", &"k".repeat(129)] {
+            let e = err(&format!("key_file = \"k\"\nkey_id = \"{bad}\"\n"));
+            assert!(e.contains("capture.key_id must be"), "{bad:?}: {e}");
         }
-        let err =
-            Config::parse(&format!("{base}[capture]\npassword = \"hmac_sha256\"\n")).unwrap_err();
-        assert!(format!("{err:#}").contains("not implemented"), "{err:#}");
+    }
+
+    #[test]
+    fn plain_needs_explicit_opt_in() {
+        let e = err("password = \"plain\"\n");
+        assert!(e.contains("capture.allow_plain = true"), "{e}");
+        let e = err("password = \"plain\"\nallow_plain = false\n");
+        assert!(e.contains("capture.allow_plain = true"), "{e}");
+        let c = capture("password = \"plain\"\nallow_plain = true\n").unwrap();
+        assert_eq!(c.capture.mode(), PasswordMode::Plain);
+        assert!(matches!(
+            c.capture.password_policy().unwrap(),
+            PasswordPolicy::Plain
+        ));
+        // The opt-in alone does not select plain, and is refused with any other mode.
+        let e = err("allow_plain = true\nkey_file = \"k\"\nkey_id = \"k1\"\n");
+        assert!(
+            e.contains("only valid with capture.password = \"plain\""),
+            "{e}"
+        );
+        let e = err("password = \"none\"\nallow_plain = true\n");
+        assert!(e.contains("only valid"), "{e}");
+    }
+
+    #[test]
+    fn none_and_legacy_omit_record_length_only() {
+        for value in ["none", "omit"] {
+            let c = capture(&format!("password = \"{value}\"\n")).unwrap();
+            assert_eq!(c.capture.mode(), PasswordMode::LengthOnly, "{value}");
+            assert!(matches!(
+                c.capture.password_policy().unwrap(),
+                PasswordPolicy::LengthOnly
+            ));
+        }
+        let e = err("password = \"none\"\nkey_file = \"k\"\n");
+        assert!(e.contains("capture.key_file is only used"), "{e}");
+        let e = err("password = \"plain\"\nallow_plain = true\nkey_id = \"k1\"\n");
+        assert!(e.contains("capture.key_id is only used"), "{e}");
+    }
+
+    #[test]
+    fn unkeyed_sha256_is_deprecated_and_refused() {
+        let e = err("password = \"sha256\"\n");
+        assert!(e.contains("deprecated"), "{e}");
+    }
+
+    #[test]
+    fn keyed_policy_loads_the_key_file_and_refuses_a_missing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture.key");
+        let toml_path = path.display().to_string().replace('\\', "\\\\");
+        let c = capture(&format!("key_file = \"{toml_path}\"\nkey_id = \"k1\"\n")).unwrap();
+        let e = format!("{:#}", c.capture.password_policy().unwrap_err());
+        assert!(e.contains("opening capture.key_file"), "{e}");
+        crate::key::generate_key_file(&path).unwrap();
+        let policy = c.capture.password_policy().unwrap();
+        match &policy {
+            PasswordPolicy::HmacSha256(key) => assert_eq!(key.key_id(), "k1"),
+            other => panic!("{other:?}"),
+        }
+        // The default config produces keyed-hash captures.
+        let p = policy.password(b"hunter2", 7, false);
+        assert_eq!(p.mode, PasswordMode::HmacSha256);
+        assert_eq!(p.hmac_sha256.map(|h| h.len()), Some(64));
+        assert!(p.value.is_none());
+    }
+
+    #[test]
+    fn raw_input_limit_is_checked() {
+        let e = err("password = \"none\"\nraw_input_max_bytes = 70000\n");
+        assert!(e.contains("raw_input_max_bytes"), "{e}");
     }
 
     #[test]
     fn http_only_config_is_accepted_with_loopback_default() {
-        let c = Config::parse(
-            "[sensor]\nsensor_id = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n[http]\n",
-        )
-        .unwrap();
+        let c =
+            parse("[sensor]\nsensor_id = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n[http]\n")
+                .unwrap();
         assert!(c.telnet.is_none());
         assert!(c.http.unwrap().listen.ip().is_loopback());
     }
@@ -558,17 +770,17 @@ mod tests {
     #[test]
     fn tenant_is_required_and_validated() {
         let head = "[sensor]\nsensor_id = \"a\"\ndeployment_id = \"b\"\n";
-        let err = Config::parse(&format!("{head}[telnet]\n")).unwrap_err();
+        let err = parse(&format!("{head}[telnet]\n")).unwrap_err();
         assert!(format!("{err:#}").contains("tenant"), "{err:#}");
         for bad in ["", "SCS", "scs_lab", "-scs", "scs-", &"a".repeat(64)] {
             let text = format!("{head}tenant = \"{bad}\"\n[telnet]\n");
-            let err = Config::parse(&text).unwrap_err();
+            let err = parse(&text).unwrap_err();
             assert!(
                 format!("{err:#}").contains("sensor.tenant"),
                 "{bad:?}: {err:#}"
             );
         }
-        let c = Config::parse(&format!("{head}tenant = \"client-01\"\n[telnet]\n")).unwrap();
+        let c = parse(&format!("{head}tenant = \"client-01\"\n[telnet]\n")).unwrap();
         assert_eq!(c.sensor.tenant, "client-01");
     }
 
@@ -576,7 +788,7 @@ mod tests {
     fn production_is_refused_until_events_are_signed() {
         let text = "[sensor]\nsensor_id = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n\
                     environment = \"production\"\n[telnet]\n";
-        let err = Config::parse(text).unwrap_err();
+        let err = parse(text).unwrap_err();
         assert!(format!("{err:#}").contains("#57"), "{err:#}");
     }
 
@@ -598,7 +810,7 @@ mod tests {
 
     #[test]
     fn decoys_default_to_loopback_without_exposure() {
-        let c = Config::parse(&format!("{BASE}[telnet]\n[http]\n")).unwrap();
+        let c = parse(&format!("{BASE}[telnet]\n[http]\n")).unwrap();
         let (t, h) = (c.telnet.as_ref().unwrap(), c.http.as_ref().unwrap());
         assert_eq!(t.listen, "127.0.0.1:2323".parse().unwrap());
         assert_eq!(h.listen, "127.0.0.1:8080".parse().unwrap());
@@ -617,7 +829,7 @@ mod tests {
             "[::ffff:127.0.0.1]:2323",
         ] {
             for table in ["telnet", "http"] {
-                let c = Config::parse(&format!("{BASE}[{table}]\nlisten = \"{addr}\"\n"))
+                let c = parse(&format!("{BASE}[{table}]\nlisten = \"{addr}\"\n"))
                     .unwrap_or_else(|e| panic!("{table} {addr}: {e:#}"));
                 assert!(c.exposed_listeners().is_empty(), "{table} {addr}");
             }
@@ -628,8 +840,7 @@ mod tests {
     fn non_loopback_listen_without_opt_in_is_rejected() {
         for addr in NON_LOOPBACK {
             for table in ["telnet", "http"] {
-                let err =
-                    Config::parse(&format!("{BASE}[{table}]\nlisten = \"{addr}\"\n")).unwrap_err();
+                let err = parse(&format!("{BASE}[{table}]\nlisten = \"{addr}\"\n")).unwrap_err();
                 let msg = format!("{err:#}");
                 assert!(
                     msg.contains(&format!("{table}.expose = true"))
@@ -639,7 +850,7 @@ mod tests {
                 let explicit_off =
                     format!("{BASE}[{table}]\nlisten = \"{addr}\"\nexpose = false\n");
                 assert!(
-                    Config::parse(&explicit_off).is_err(),
+                    parse(&explicit_off).is_err(),
                     "{table} {addr} expose = false"
                 );
             }
@@ -650,7 +861,7 @@ mod tests {
     fn non_loopback_listen_with_opt_in_is_accepted_and_reported() {
         for addr in NON_LOOPBACK {
             for table in ["telnet", "http"] {
-                let c = Config::parse(&format!(
+                let c = parse(&format!(
                     "{BASE}[{table}]\nlisten = \"{addr}\"\nexpose = true\n"
                 ))
                 .unwrap_or_else(|e| panic!("{table} {addr}: {e:#}"));
@@ -669,9 +880,9 @@ mod tests {
         let text = format!(
             "{BASE}[telnet]\nlisten = \"0.0.0.0:2323\"\nexpose = true\n[http]\nlisten = \"0.0.0.0:8080\"\n"
         );
-        let err = Config::parse(&text).unwrap_err();
+        let err = parse(&text).unwrap_err();
         assert!(format!("{err:#}").contains("http.expose = true"), "{err:#}");
-        let c = Config::parse(&format!(
+        let c = parse(&format!(
             "{BASE}[telnet]\nlisten = \"0.0.0.0:2323\"\nexpose = true\n[http]\n"
         ))
         .unwrap();
@@ -683,7 +894,7 @@ mod tests {
     #[test]
     fn expose_with_loopback_listen_is_rejected() {
         for table in ["telnet", "http"] {
-            let err = Config::parse(&format!("{BASE}[{table}]\nexpose = true\n")).unwrap_err();
+            let err = parse(&format!("{BASE}[{table}]\nexpose = true\n")).unwrap_err();
             assert!(format!("{err:#}").contains("loopback"), "{table}: {err:#}");
         }
     }
@@ -701,7 +912,7 @@ mod tests {
         ] {
             for table in ["telnet", "http"] {
                 let text = format!("{BASE}[{table}]\nlisten = \"{addr}\"\nexpose = true\n");
-                let err = Config::parse(&text).unwrap_err();
+                let err = parse(&text).unwrap_err();
                 let msg = format!("{err:#}");
                 assert!(msg.contains("IP address literal"), "{table} {addr}: {msg}");
             }
@@ -712,7 +923,7 @@ mod tests {
     fn multicast_and_broadcast_listen_addresses_are_rejected() {
         for addr in ["224.0.0.1:2323", "255.255.255.255:2323", "[ff02::1]:2323"] {
             let text = format!("{BASE}[telnet]\nlisten = \"{addr}\"\nexpose = true\n");
-            let err = Config::parse(&text).unwrap_err();
+            let err = parse(&text).unwrap_err();
             assert!(format!("{err:#}").contains("multicast"), "{addr}: {err:#}");
         }
     }
@@ -743,9 +954,60 @@ mod tests {
         String::from_utf8(bytes).unwrap()
     }
 
+    fn captured_logs(f: impl FnOnce()) -> String {
+        let buf = Captured::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let bytes = buf.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn plain_opt_in_logs_a_startup_warning_naming_the_risk() {
+        let c = capture("password = \"plain\"\nallow_plain = true\n").unwrap();
+        let policy = c.capture.password_policy().unwrap();
+        let log = captured_logs(|| policy.log_startup());
+        let warn: Vec<&str> = log.lines().filter(|l| l.contains("WARN")).collect();
+        assert_eq!(warn.len(), 1, "{log}");
+        assert!(warn[0].contains("PLAINTEXT CREDENTIAL CAPTURE"), "{log}");
+        assert!(warn[0].contains("clear text"), "{log}");
+        assert!(warn[0].contains("third parties"), "{log}");
+    }
+
+    #[test]
+    fn keyed_and_length_only_modes_start_without_a_warning_or_key_material() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture.key");
+        crate::key::generate_key_file(&path).unwrap();
+        let key_hex = std::fs::read_to_string(&path).unwrap();
+        let toml_path = path.display().to_string().replace('\\', "\\\\");
+        let keyed = capture(&format!(
+            "key_file = \"{toml_path}\"\nkey_id = \"lab-k1\"\n"
+        ))
+        .unwrap();
+        let none = capture("password = \"none\"\n").unwrap();
+        for c in [keyed, none] {
+            let policy = c.capture.password_policy().unwrap();
+            let log = captured_logs(|| policy.log_startup());
+            assert!(!log.contains("WARN"), "{log}");
+            assert!(log.contains("credential capture"), "{log}");
+            assert!(!log.contains(key_hex.trim()), "key material logged: {log}");
+            let debug = format!("{c:?} {policy:?}");
+            assert!(
+                !debug.contains(key_hex.trim()),
+                "key material in Debug: {debug}"
+            );
+        }
+    }
+
     #[test]
     fn exposure_warning_is_logged_for_each_exposed_listener() {
-        let c = Config::parse(&format!(
+        let c = parse(&format!(
             "{BASE}[telnet]\nlisten = \"0.0.0.0:2323\"\nexpose = true\n\
              [http]\nlisten = \"[2001:db8::10]:8080\"\nexpose = true\n"
         ))
@@ -767,7 +1029,7 @@ mod tests {
 
     #[test]
     fn no_exposure_warning_on_loopback() {
-        let c = Config::parse(&format!("{BASE}[telnet]\n[http]\n")).unwrap();
+        let c = parse(&format!("{BASE}[telnet]\n[http]\n")).unwrap();
         assert_eq!(captured_warnings(&c), "");
     }
 
@@ -775,7 +1037,7 @@ mod tests {
     fn exposure_does_not_bypass_the_production_refusal() {
         let text = "[sensor]\nsensor_id = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n\
                     environment = \"production\"\n[telnet]\nlisten = \"0.0.0.0:2323\"\nexpose = true\n";
-        let err = Config::parse(text).unwrap_err();
+        let err = parse(text).unwrap_err();
         assert!(format!("{err:#}").contains("#57"), "{err:#}");
     }
 
