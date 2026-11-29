@@ -17,11 +17,11 @@ money. Contributors prepare options and evidence for those items; they do not ca
 | --- | --- |
 | Crates | `chimera-event` (schema types, no I/O), `chimera-sensor` (decoys, spool, config, binary) and `chimera-ship` (outbound-only shipper, off by default; #7, PR #60). Layout in [ADR 0001](adr/0001-crate-layout.md). Rust 2024, `unsafe_code` forbidden. |
 | Decoys | Low-interaction **Telnet** and **HTTP admin-panel** decoys behind a shared decoy server (HTTP re-landed in #52). |
-| Event schema | `chimera.event/1`: Rust types, Markdown spec, JSON Schema and one example per kind (PR #56). Provisional until SIEM review of the `tenant` and signature fields (#8). |
-| Storage | Local JSON Lines spool, one file per UTC day, owner-only permissions on Unix, daily size cap, retention pruning. |
-| Config | TOML, validated at load (`check-config`), loopback defaults, documented by example file only. |
+| Event schema | `chimera.event/1`: Rust types, Markdown spec, JSON Schema and one example per kind (PR #56). Required `tenant` and per-event `sig` fields added (PR #65). Provisional until SIEM review of those fields (#8). |
+| Storage | Local JSON Lines spool, one file per UTC day, owner-only permissions on Unix, daily size cap, retention pruning. Shipping-aware retention when `[spool] ship_state_dir` is set (#62, PR #66): expiry waits for the shipper cursor; a missing or corrupt cursor keeps everything; a disk-safety ceiling (`unshipped_max_days = 60`, `max_total_bytes = 4 GiB` by default) prunes oldest first. |
+| Config | TOML, validated at load (`check-config`), loopback defaults with per-listener `expose = true` opt-in for non-loopback binds (#15, PR #67), documented by example file only. |
 | Logging | `tracing` with `RUST_LOG` filter, human-readable format only. No metrics. |
-| Tests | Unit tests plus loopback end-to-end tests for the Telnet decoy (and HTTP on the stacked branch). No fuzzing, coverage or property tests. |
+| Tests | Unit tests plus loopback end-to-end tests for the Telnet and HTTP decoys. No fuzzing, coverage or property tests. |
 | CI | GitHub Actions: rustfmt, clippy (`-D warnings`), tests on Ubuntu and Windows, cargo-audit and cargo-deny (#50). All six are required checks on `main`. |
 | Docs | README, CONTRIBUTING, DESIGN (safety model, GDPR, phases, open questions), EVENT_SCHEMA. |
 | Packaging | None: no release profile, container image, service unit, SBOM or release workflow. |
@@ -86,11 +86,12 @@ Envelope sketch (draft, not normative until the schema issue is closed):
   "$id": "https://github.com/FluffyHorizon1/chimera/schemas/chimera.event.v1.schema.json",
   "title": "chimera.event/1",
   "type": "object",
-  "required": ["schema", "event_id", "ts", "sensor", "session_id", "seq", "src", "dst", "kind", "data"],
+  "required": ["schema", "event_id", "ts", "tenant", "sensor", "session_id", "seq", "src", "dst", "kind", "data"],
   "properties": {
     "schema": { "const": "chimera.event/1" },
     "event_id": { "type": "string", "format": "uuid" },
     "ts": { "type": "string", "format": "date-time" },
+    "tenant": { "type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" },
     "sensor": {
       "type": "object",
       "required": ["sensor_id", "deployment_id", "environment", "decoy", "profile", "software"],
@@ -123,10 +124,11 @@ Envelope sketch (draft, not normative until the schema issue is closed):
 }
 ```
 
-Example (synthetic, RFC 5737 addresses):
+Example (synthetic, RFC 5737 addresses). `sig` is required when `sensor.environment` is `production` (the sensor
+refuses that environment until #57 lands) and is omitted on this lab example:
 
 ```json
-{"schema":"chimera.event/1","event_id":"01a22379-f97e-70d0-aba1-66dd2431755d","ts":"2026-11-28T18:45:26.014Z","sensor":{"sensor_id":"lab-sensor-01","deployment_id":"scs-lab","environment":"lab","decoy":"telnet","profile":"generic-router","software":"chimera-sensor 0.1.0"},"session_id":"01a22379-f95c-710a-8918-45bbf10579c0","seq":1,"src":{"ip":"203.0.113.7","port":51234},"dst":{"ip":"198.51.100.2","port":2323},"kind":"auth.attempt","data":{"attempt":1,"method":"telnet_login","username":{"text":"root"},"password":{"mode":"sha256","length":6,"sha256":"<hex>"},"success":false}}
+{"schema":"chimera.event/1","event_id":"01a22379-f97e-70d0-aba1-66dd2431755d","ts":"2026-11-28T18:45:26.014Z","tenant":"scs","sensor":{"sensor_id":"lab-sensor-01","deployment_id":"scs-lab","environment":"lab","decoy":"telnet","profile":"generic-router","software":"chimera-sensor 0.1.0"},"session_id":"01a22379-f95c-710a-8918-45bbf10579c0","seq":1,"src":{"ip":"203.0.113.7","port":51234},"dst":{"ip":"198.51.100.2","port":2323},"kind":"auth.attempt","data":{"attempt":1,"method":"telnet_login","username":{"text":"root"},"password":{"mode":"hmac_sha256","length":6,"hmac_sha256":"57db291199c4e313bca414cdfbb22811c73a327564693b183431bfd40897af63","key_id":"test-only-k1"},"success":false}}
 ```
 
 ## 5. Safe isolation of decoys
@@ -142,9 +144,9 @@ Decoys face hostile traffic on purpose. In addition to the binding rules in DESI
   decoy profile may be a working credential for any real system.
 - **Egress control.** The sensor makes no outbound connections until the shipper exists, then only to the collector.
   Deployment guidance ships default-deny egress rules, and a test asserts the decoys never connect out.
-- **Bind defaults.** Listeners default to loopback. Binding to a non-loopback address must be an explicit,
-  validated choice in config, and the sensor logs a prominent warning when it does. Exposing a decoy to the public
-  internet is an **Owner decision**.
+- **Bind defaults.** **Done (#15, PR #67):** listeners default to loopback. A non-loopback listen requires
+  `expose = true` on that listener and logs a `DECOY EXPOSED` warning at startup. `listen` must be an IP literal;
+  multicast and broadcast addresses are refused. Exposing a decoy to the public internet is an **Owner decision**.
 - **Resource bounds.** Every limit has a default and an upper bound validated at load, including event volume per
   source, so that a noisy peer cannot exhaust the queue or the daily spool budget.
 - **Input handling.** Protocol parsers are reviewed for input validation and bounded allocation, and fuzzed (M4).
@@ -180,14 +182,16 @@ Goal: a published, machine-checkable schema and an agreed, authenticated path in
 - Sensor identity: persistent random UUID `sensor_id` mapped to the SIEM `device_id` at enrolment (#13, decided).
 - Shipper design and first implementation (`chimera-ship`): batched, sequenced, resumable, mTLS (after the transport
   decision).
+- Shipping-aware spool retention: when `[spool] ship_state_dir` is set, expiry waits for the shipper cursor, with a
+  hard disk-safety ceiling. **Done (#62, PR #66).**
 - DESIGN §5 refreshed to match the SIEM's current protocol (done).
 
 ### M2 Decoy hardening & isolation
 
 Issues: #15–#24 (label `M2 Decoy hardening & isolation`).
 
-- Explicit opt-in and validation for non-loopback binds.
-- Per-source event-rate limits and event-volume budgets.
+- Explicit opt-in and validation for non-loopback binds. **Done (#15, PR #67):** per-listener `expose = true`.
+- Per-source event-rate limits and event-volume budgets. **Done (#16, PR #69).**
 - Hardened service unit and sandboxing evaluation for the sensor process.
 - Egress control: reference firewall rules and a no-outbound-connections test.
 - No-real-credentials policy and checks for decoy personas.
@@ -195,7 +199,7 @@ Issues: #15–#24 (label `M2 Decoy hardening & isolation`).
 - Review spool storage permissions and handling on all supported platforms.
 - SSH auth-only decoy.
 - Decoy profiles and fingerprint resistance.
-- Default credential capture: keyed hash by default, `plain` only by explicit opt-in (#24, decided).
+- Default credential capture: keyed hash by default, `plain` only by explicit opt-in. **Done (#24, PR #68).**
 
 ### M3 Observability & configuration
 
@@ -255,7 +259,7 @@ Issues: #42–#49 (label `M6 Packaging & release-ready`).
 | SIEM plaintext handling | The SIEM strips plaintext password fields at ingest and still raises the alert. |
 | #13 Sensor identity | Each sensor generates a random UUID `sensor_id` on first run, persists it, and carries an operator-set display name. The SIEM `device_id` maps to `sensor_id` at enrolment, never derived from hostname or IP. |
 | #24 Credential capture | Default is a keyed hash (HMAC-SHA256 with a per-deployment key, plus length). `none` is supported. `plain` needs explicit opt-in and logs a startup warning. |
-| #39 Data protection | Captured IPs and credentials are personal data. Default spool retention 30 days, with data minimisation. A DPIA is completed before any pilot that touches third-party traffic. The project owner's organisation is controller for its own sensors and processor for customer-hosted ones. |
+| #39 Data protection | Captured IPs and credentials are personal data. Default spool retention is 30 days for shipped data and when shipping is not configured, with data minimisation. Unshipped data may be kept for up to 60 days (`unshipped_max_days`, default 60), as decided by the project owner on 29 Nov 2026. A DPIA is completed before any pilot that touches third-party traffic. The project owner's organisation is controller for its own sensors and processor for customer-hosted ones. |
 | #40 Licence | Keep the existing Secured Cyber Solutions proprietary licence (closed). |
 | #48 First release | v0.1.0 as a GitHub pre-release only after M0–M2 close, with binaries, SBOM and checksums. No crates.io or other registries yet. The project owner publishes; automation creates drafts only (#46). |
 | #49 Pilot and exposure | No internet exposure until M2 and M5 close. First pilot on an isolated lab server with outbound egress blocked, a non-root service account and a 2-week review; the project owner signs off before go-live. #49 stays open as the gate. |
