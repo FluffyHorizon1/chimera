@@ -67,15 +67,17 @@ pub fn encode_public_key(key: &VerifyingKey) -> String {
     URL_SAFE_NO_PAD.encode(key.as_bytes())
 }
 
-/// Decode an enrolled public key from unpadded base64url. Refuses anything that is not exactly 32 bytes or is not a
-/// valid, non-weak Ed25519 point.
+/// Decode an enrolled public key from unpadded base64url. Refuses anything that is not exactly 32 bytes, is not a
+/// valid Ed25519 point, is a small-order (weak) point, or is a non-canonical encoding of a point (a `y` coordinate
+/// of at least the field prime, or a set sign bit with `x = 0`): the key must re-encode to exactly the bytes given.
+/// These are the SIEM registry's enrolment rules too (#75).
 pub fn decode_public_key(text: &str) -> Result<VerifyingKey, VerifyError> {
     let bytes = URL_SAFE_NO_PAD
         .decode(text.trim())
         .map_err(|_| VerifyError::BadPublicKey)?;
     let bytes: [u8; 32] = bytes.try_into().map_err(|_| VerifyError::BadPublicKey)?;
     let key = VerifyingKey::from_bytes(&bytes).map_err(|_| VerifyError::BadPublicKey)?;
-    if key.is_weak() {
+    if key.is_weak() || key.to_edwards().compress().to_bytes() != bytes {
         return Err(VerifyError::BadPublicKey);
     }
     Ok(key)

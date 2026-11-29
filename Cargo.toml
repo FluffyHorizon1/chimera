@@ -24,6 +24,8 @@ base64 = "0.22"
 boon = "0.6"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 clap = { version = "4", features = ["derive"] }
+# Test-vector generation only (already in the tree through ed25519-dalek).
+curve25519-dalek = "5"
 ed25519-dalek = "3"
 fastrand = "2"
 getrandom = "0.4"

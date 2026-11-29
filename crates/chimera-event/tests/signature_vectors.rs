@@ -16,9 +16,11 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chimera_event::canonical::{CanonicalError, parse_strict, signing_input, signing_input_str};
 use chimera_event::{Event, SIG_ALG_ED25519, SIG_VALUE_LEN, Signature, SignatureAlg};
-use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
+use curve25519_dalek::scalar::Scalar;
+use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 
 /// The test key's seed is SHA-256 of this ASCII label. TEST ONLY.
 const SEED_LABEL: &str = "chimera.event/1 TEST-ONLY signing key 1 - never use outside tests";
@@ -122,6 +124,145 @@ fn unsigned_events() -> Vec<(&'static str, &'static str, Value)> {
     ]
 }
 
+/// The group order L, little-endian.
+const GROUP_ORDER_LE: [u8; 32] = [
+    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+];
+/// Canonical encoding of the identity point (small order).
+const IDENTITY: [u8; 32] = {
+    let mut b = [0; 32];
+    b[0] = 1;
+    b
+};
+/// Non-canonical encoding of the identity: y = p + 1 (p = 2^255 - 19), little-endian.
+const IDENTITY_NON_CANONICAL: [u8; 32] = {
+    let mut b = [0xff; 32];
+    b[0] = 0xee;
+    b[31] = 0x7f;
+    b
+};
+/// `key_id` used by the small-order public key vector (never a real key). TEST ONLY.
+const SMALL_ORDER_KEY_ID: &str = "test-only-small-order";
+
+/// Little-endian 256-bit addition (no overflow for S < L, since S + L < 2^254).
+fn add_le(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let mut carry = 0u16;
+    for i in 0..32 {
+        let sum = u16::from(a[i]) + u16::from(b[i]) + carry;
+        out[i] = (sum & 0xff) as u8;
+        carry = sum >> 8;
+    }
+    assert_eq!(carry, 0);
+    out
+}
+
+/// The test key's secret scalar `a` (RFC 8032: the clamped first half of SHA-512 of the seed).
+fn secret_scalar(key: &SigningKey) -> Scalar {
+    let h = Sha512::digest(key.to_bytes());
+    let mut a = [0u8; 32];
+    a.copy_from_slice(&h[..32]);
+    a[0] &= 248;
+    a[31] &= 127;
+    a[31] |= 64;
+    Scalar::from_bytes_mod_order(a)
+}
+
+/// RFC 8032 challenge `h = SHA-512(R || A || M) mod L`.
+fn challenge(r: &[u8; 32], a: &[u8; 32], message: &[u8]) -> Scalar {
+    let digest: [u8; 64] = Sha512::new()
+        .chain_update(r)
+        .chain_update(a)
+        .chain_update(message)
+        .finalize()
+        .into();
+    Scalar::from_bytes_mod_order_wide(&digest)
+}
+
+/// `signed` with its signature replaced by `r || s` (and optionally another `key_id`), as one JSON Lines record.
+fn with_raw_signature(signed: &Value, r: &[u8; 32], s: &[u8; 32], key_id: Option<&str>) -> String {
+    let mut out = signed.clone();
+    let mut raw = [0u8; 64];
+    raw[..32].copy_from_slice(r);
+    raw[32..].copy_from_slice(s);
+    out["sig"]["value"] = URL_SAFE_NO_PAD.encode(raw).into();
+    if let Some(key_id) = key_id {
+        out["sig"]["key_id"] = key_id.into();
+    }
+    serde_json::to_string(&out).unwrap()
+}
+
+/// A non-canonical encoding (y + p, with y < 19) of a point of large order: the first such y that is on the curve.
+fn non_canonical_large_order_point() -> [u8; 32] {
+    for y in 2u8..19 {
+        // y + p = y + 2^255 - 19 = (y - 19) + 2^255: little-endian 0xff.. with the low byte y - 19 + 256 and top 0x7f.
+        let mut b = [0xff; 32];
+        b[0] = y.wrapping_sub(19);
+        b[31] = 0x7f;
+        if let Some(point) = CompressedEdwardsY(b).decompress()
+            && !point.is_small_order()
+        {
+            assert_ne!(point.compress().to_bytes(), b);
+            return b;
+        }
+    }
+    unreachable!("some y < 19 is on the curve");
+}
+
+/// Crypto-edge records that must fail verification under the test key (#75), appended to `invalid`.
+///
+/// `small-order-r` passes the plain cofactorless equation `[S]B - [h]A == R`, so it is rejected only by a verifier
+/// that refuses small-order `R` (as `verify_strict` does and the SIEM's blocklist will).
+fn crypto_edge_invalid(key: &SigningKey, signed: &Value, unsigned: &Value) -> Vec<Value> {
+    let a = key.verifying_key().to_bytes();
+    let message = signing_input(unsigned).unwrap();
+    let raw = URL_SAFE_NO_PAD
+        .decode(signed["sig"]["value"].as_str().unwrap())
+        .unwrap();
+    let (r, s): ([u8; 32], [u8; 32]) =
+        (raw[..32].try_into().unwrap(), raw[32..].try_into().unwrap());
+    let secret = secret_scalar(key);
+    let s_for = |r: &[u8; 32]| (challenge(r, &a, &message) * secret).to_bytes();
+    vec![
+        json!({"name": "s-not-reduced",
+               "reason": "S replaced by S + L (L is the group order) in the auth.attempt-lab signature: the group equation still holds, but S must be less than L (non-malleability)",
+               "signed_event_line": with_raw_signature(signed, &r, &add_le(&s, &GROUP_ORDER_LE), None)}),
+        json!({"name": "small-order-r",
+               "reason": "R is the identity (a small-order point, canonical encoding) and S = h*a mod L, so [S]B - [h]A == R holds; verifiers must reject a small-order R",
+               "signed_event_line": with_raw_signature(signed, &IDENTITY, &s_for(&IDENTITY), None)}),
+        json!({"name": "non-canonical-r",
+               "reason": "R is a non-canonical encoding of the identity (y = p + 1) and S = h*a mod L with h over those bytes, so [S]B - [h]A equals the decoded R; verifiers must compare encodings and reject it",
+               "signed_event_line": with_raw_signature(signed, &IDENTITY_NON_CANONICAL, &s_for(&IDENTITY_NON_CANONICAL), None)}),
+    ]
+}
+
+/// Public keys that must be refused at enrolment (#75). The small-order key comes with a record whose signature
+/// passes the plain cofactorless equation under that key for any message, so verifiers must also reject it.
+fn invalid_public_keys(signed: &Value) -> Vec<Value> {
+    // With A the identity, [S]B - [h]A = [S]B for every h: pick S from a public label and R = [S]B.
+    let s = Scalar::from_bytes_mod_order_wide(
+        &Sha512::digest(b"chimera.event/1 TEST-ONLY small-order public key vector").into(),
+    );
+    let r = EdwardsPoint::mul_base(&s).compress().to_bytes();
+    let non_canonical = non_canonical_large_order_point();
+    vec![
+        json!({"name": "small-order-public-key",
+               "reason": "the public key is the identity (small order); the record's signature satisfies [S]B - [h]A == R under it for any message, so it must be refused at enrolment and at verification",
+               "public_key_hex": hex(&IDENTITY),
+               "public_key_b64url": URL_SAFE_NO_PAD.encode(IDENTITY),
+               "signed_event_line": with_raw_signature(signed, &r, &s.to_bytes(), Some(SMALL_ORDER_KEY_ID))}),
+        json!({"name": "non-canonical-public-key",
+               "reason": "a valid point of large order encoded with y >= p (y + p); it re-encodes to different bytes, so it must be refused at enrolment (no signature: its discrete log is unknown)",
+               "public_key_hex": hex(&non_canonical),
+               "public_key_b64url": URL_SAFE_NO_PAD.encode(non_canonical)}),
+        json!({"name": "non-canonical-small-order-public-key",
+               "reason": "the identity with the sign bit set (x = 0): non-canonical and small order",
+               "public_key_hex": hex(&{ let mut b = IDENTITY; b[31] |= 0x80; b }),
+               "public_key_b64url": URL_SAFE_NO_PAD.encode({ let mut b = IDENTITY; b[31] |= 0x80; b })}),
+    ]
+}
+
 fn generate() -> Value {
     let key = test_key();
     let public = key.verifying_key();
@@ -157,7 +298,7 @@ fn generate() -> Value {
         1,
     );
     assert_ne!(duplicate, first);
-    let invalid = vec![
+    let mut invalid = vec![
         json!({"name": "field-changed-after-signing", "reason": "seq changed from 1 to 2 after signing",
                "signed_event_line": serde_json::to_string(&tampered).unwrap()}),
         json!({"name": "signature-from-another-event", "reason": "sig.value copied from the auth.attempt-lab vector",
@@ -167,6 +308,12 @@ fn generate() -> Value {
         json!({"name": "duplicate-member-name", "reason": "two tenant members: not I-JSON, so it cannot be canonicalised",
                "signed_event_line": duplicate}),
     ];
+    // #75: crypto-edge cases, appended so that the entries above keep their positions.
+    invalid.extend(crypto_edge_invalid(
+        &key,
+        &signed_lines[0],
+        &unsigned_events()[0].2,
+    ));
 
     json!({
         "description": "Test vectors for the chimera.event/1 per-event signature (sig), as agreed with the SIEM side in #8. See docs/EVENT_SCHEMA.md.",
@@ -185,6 +332,7 @@ fn generate() -> Value {
         },
         "vectors": vectors,
         "invalid": invalid,
+        "invalid_public_keys": invalid_public_keys(&signed_lines[0]),
     })
 }
 
@@ -289,4 +437,62 @@ fn records_that_cannot_be_canonicalised_cannot_be_signed() {
         signing_input(&v),
         Err(CanonicalError::UnsupportedNumber(_))
     ));
+}
+
+/// The crypto-edge vectors exercise what they claim: a plain cofactorless verifier (`verify`) accepts the
+/// small-order cases that `verify_strict` rejects, and the non-canonical key re-encodes differently.
+#[test]
+fn crypto_edge_vectors_need_the_strict_checks() {
+    let file = read_json(&vectors_path());
+    let public = test_key().verifying_key();
+    let invalid = file["invalid"].as_array().unwrap();
+    let line = |name: &str| {
+        invalid
+            .iter()
+            .find(|v| v["name"] == name)
+            .unwrap_or_else(|| panic!("{name} missing"))["signed_event_line"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let parts = |line: &str, key: &VerifyingKey| {
+        let value = parse_strict(line).unwrap();
+        let raw = URL_SAFE_NO_PAD
+            .decode(value["sig"]["value"].as_str().unwrap())
+            .unwrap();
+        let signature = ed25519_dalek::Signature::from_slice(&raw).unwrap();
+        let input = signing_input(&value).unwrap();
+        (
+            key.verify(&input, &signature).is_ok(),
+            key.verify_strict(&input, &signature).is_ok(),
+        )
+    };
+    assert_eq!(parts(&line("small-order-r"), &public), (true, false));
+    assert_eq!(parts(&line("non-canonical-r"), &public), (false, false));
+    assert_eq!(parts(&line("s-not-reduced"), &public), (false, false));
+
+    let keys = file["invalid_public_keys"].as_array().unwrap();
+    let bytes = |v: &Value| -> [u8; 32] {
+        URL_SAFE_NO_PAD
+            .decode(v["public_key_b64url"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap()
+    };
+    let small = &keys[0];
+    assert_eq!(small["name"], "small-order-public-key");
+    let small_key = VerifyingKey::from_bytes(&bytes(small)).unwrap();
+    assert!(small_key.is_weak());
+    let small_line = small["signed_event_line"].as_str().unwrap();
+    assert_eq!(parts(small_line, &small_key), (true, false));
+    for v in &keys[1..] {
+        let b = bytes(v);
+        let point = CompressedEdwardsY(b).decompress().unwrap();
+        assert_ne!(point.compress().to_bytes(), b, "{}", v["name"]);
+        assert!(
+            CompressedEdwardsY(b).decompress_rfc8032().is_none(),
+            "{}",
+            v["name"]
+        );
+    }
 }

@@ -170,6 +170,11 @@ fn prepare(mut line: Vec<u8>, max: usize, sensor_id: Option<&str>) -> Prepared {
     if line.iter().all(u8::is_ascii_whitespace) {
         return Prepared::Blank;
     }
+    // The SIEM rejects a whole batch with a CR anywhere (#75). Compact JSON never contains one, but JSON whitespace
+    // may: skip such a record rather than send it.
+    if line.contains(&b'\r') {
+        return Prepared::Invalid;
+    }
     let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&line) else {
         return Prepared::Invalid;
     };
@@ -472,7 +477,7 @@ mod tests {
         let payload = crate::batch::encode(
             &crate::batch::BatchHeader {
                 device_id: i32::MAX,
-                batch_seq: u64::MAX,
+                batch_seq: crate::batch::MAX_BATCH_SEQ,
                 timestamp_ms: i64::MAX,
             },
             &c.records,
@@ -688,5 +693,29 @@ mod tests {
         assert_eq!(c.skipped.unsigned_production, 6);
         assert_eq!(c.skipped.invalid, 0);
         assert_eq!(c.end.unwrap().offset, body.len() as u64);
+    }
+
+    #[test]
+    fn records_with_a_cr_inside_are_skipped_as_invalid_but_crlf_endings_are_fine() {
+        let d = tempfile::tempdir().unwrap();
+        let body = format!(
+            "{}\r\n{}\n{}\n",
+            rec(1),
+            r#"{"schema":"chimera.event/1",\r"n":2}"#,
+            rec(3)
+        );
+        write(d.path(), "events-2026-11-28.jsonl", &body);
+        let c = read_chunk(d.path(), None, lim()).unwrap();
+        assert_eq!(strs(&c), [rec(1), rec(3)]);
+        assert_eq!(c.skipped.invalid, 1);
+        crate::batch::encode(
+            &crate::batch::BatchHeader {
+                device_id: 1 << 30,
+                batch_seq: 0,
+                timestamp_ms: 0,
+            },
+            &c.records,
+        )
+        .unwrap();
     }
 }

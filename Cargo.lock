@@ -247,6 +247,7 @@ dependencies = [
  "base64 0.22.1",
  "boon",
  "chrono",
+ "curve25519-dalek",
  "ed25519-dalek",
  "fastrand",
  "schemars",

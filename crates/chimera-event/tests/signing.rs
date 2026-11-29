@@ -135,6 +135,43 @@ fn key_id_is_derived_from_the_public_key() {
     }
 }
 
+/// #75: enrolment refuses small-order and non-canonically encoded public keys (the SIEM registry's rules), and the
+/// verifier refuses the small-order key's record even though it passes the plain cofactorless equation.
+#[test]
+fn crypto_edge_public_keys_are_refused() {
+    let file = vectors();
+    let keys = file["invalid_public_keys"].as_array().unwrap();
+    assert!(keys.len() >= 2);
+    for v in keys {
+        let name = v["name"].as_str().unwrap();
+        let text = v["public_key_b64url"].as_str().unwrap();
+        assert_eq!(
+            decode_public_key(text),
+            Err(VerifyError::BadPublicKey),
+            "{name}"
+        );
+        if let Some(line) = v["signed_event_line"].as_str() {
+            let bytes: [u8; 32] = hex_bytes(v["public_key_hex"].as_str().unwrap());
+            let key = ed25519_dalek::VerifyingKey::from_bytes(&bytes).unwrap();
+            assert!(verify_record_with_key(line, &key).is_err(), "{name}");
+        }
+    }
+    // The published test key itself is canonical and accepted.
+    let key = test_key(&file).verifying_key();
+    assert_eq!(
+        decode_public_key(file["test_key"]["public_key_b64url"].as_str().unwrap()).unwrap(),
+        key
+    );
+}
+
+fn hex_bytes(hex: &str) -> [u8; 32] {
+    (0..32)
+        .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap()
+}
+
 /// Every leaf of `value`, as a JSON pointer.
 fn leaves(value: &Value, path: String, out: &mut Vec<String>) {
     match value {

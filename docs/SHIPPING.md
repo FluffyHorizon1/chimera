@@ -47,9 +47,13 @@ and derives `device_id` from it, so a sensor has one identity and the SIEM enrol
   16 bytes of `sensor_id`), shifted right by two bits, with bit 30 set. The result is always between 2^30
   (1073741824) and 2^31 − 1: positive, fits the SIEM's `int32`, deterministic, and clear of small hand-assigned
   agent IDs such as 7001. Example: `sensor_id` `3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93` (the one in the schema
-  examples) gives `device_id` `1988090721`. Because it is a 30-bit hash, two sensors could in principle collide
-  (about 1 in 900,000 among 50 sensors); the SIEM must refuse to enrol a `device_id` that is already taken, and the
-  operator then re-identifies one sensor (delete its `sensor-id` and enrol the new one).
+  examples) gives `device_id` `1988090721`, a value the SIEM side has reproduced independently (#75). The SIEM
+  reserves 2^30..2^31 − 1 for derived IDs, and once its device binding lands it refuses native agents configured
+  inside that range. Because it is a 30-bit hash, two sensors could in principle collide (about 1 in 900,000 among
+  50 sensors; about even odds at roughly 38,600 sensors on one SIEM); the SIEM refuses to enrol a `device_id` that is
+  already taken, and the operator then re-identifies one sensor (new `sensor-id` and signing key) and enrols again.
+  `device_id` identifies a sensor but does not authenticate it: that comes from the SIEM's binding of the connection
+  to the device and tenant, together with the per-event signatures.
 - **Enrolment.** `chimera-ship check-config` prints `sensor_id` and the derived `device_id`; the sensor's enrolment
   record (`chimera-sensor signing-key show`, [SIGNING.md](SIGNING.md)) and `chimera-sensor check-config` carry the
   same `device_id`. The SIEM enrols the sensor under that `device_id` and maps it to the `sensor_id`.
@@ -66,7 +70,10 @@ and derives `device_id` from it, so a sensor has one identity and the SIEM enrol
   `chimera-ship.toml`, and restart the shipper. Events already delivered under the old hand-set `device_id` stay
   under that device in the SIEM; key per-sensor history on `sensor_id`.
 
-## `MSG_DECEPTION` payload (PROVISIONAL until the SIEM handler ships)
+## `MSG_DECEPTION` payload
+
+Agreed with the SIEM side (#10; confirmed on #75): the SIEM's `0x0D` parser (SecureSeaHorseSIEM#28) will accept
+exactly what `chimera_ship::batch::encode` writes.
 
 Modelled on `MSG_LOG_BATCH` (`SSH-LOGBATCH/1`, `server/src/log_batch.h`): a text header, an empty line, then one
 compact `chimera.event/1` JSON object per line, exactly as in the spool.
@@ -75,7 +82,7 @@ compact `chimera.event/1` JSON object per line, exactly as in the spool.
 CHIMERA-DECEPTION/1
 device_id=1988090721
 batch_seq=42
-timestamp_ms=1764355526014
+timestamp_ms=1795891526014
 record_count=2
 
 {"schema":"chimera.event/1",...}
@@ -89,10 +96,36 @@ Limits, all enforced by the SIEM and by the shipper:
   (it bounds captured input and drops what is still too large, see
   [EVENT_SCHEMA.md](EVENT_SCHEMA.md#size-limit)), so this check is a second line of defence;
 - one payload at most **256 KiB** (as `kLogBatchMaxBytes`);
-- at most **32 records** per batch (as `kLogBatchMaxRecords`).
+- **1 to 32 records** per batch (as `kLogBatchMaxRecords`); the shipper never sends an empty batch.
 
-The SIEM drops a batch whose envelope is corrupt, and skips bad records inside a valid batch individually.
-Receivers ignore unknown header keys and deduplicate records on `event_id`.
+The SIEM drops a whole batch (counted and logged) whose envelope breaks any of these rules, and skips a bad record
+inside a valid batch on its own. `chimera_ship::batch::encode` refuses header values outside them and
+`chimera_ship::batch::decode` applies the same rules:
+
+- **Framing.** The first line is exactly `CHIMERA-DECEPTION/1`. Lines end in LF only; a CR byte anywhere in the
+  payload is rejected, not stripped (the shipper skips and counts a spool record with a CR inside it, which only
+  hand-edited JSON could contain). The payload is UTF-8, with exactly one empty line after the header and exactly
+  one LF after the last record, and nothing after it.
+- **Header keys.** `device_id`, `batch_seq`, `timestamp_ms` and `record_count` each appear exactly once, in any
+  order. A duplicate key is rejected, and so is an **unknown key**: the `/1` key set is closed, and a new header key
+  means a new version, `CHIMERA-DECEPTION/2`.
+- **Numbers.** Plain decimal only (`0` or `[1-9][0-9]*`): no sign, no `+`, no leading zeros, no whitespace.
+- **`device_id`** is a derived ID, 2^30..2^31 − 1 (see [Device identity](#device-identity)). Once the SIEM's device
+  binding lands it must also equal the device bound to the connection, and each record's `sensor.sensor_id` (and the
+  `device_id` recomputed from it) is checked against the enrolment record by record.
+- **`record_count`** is 1..32 and equals the number of record lines.
+- **`batch_seq`** is 0..2^63 − 1 (it fits a signed 64-bit column). It goes up by one for every batch the shipper
+  commits, is unchanged when a batch is resent (after a reconnect or restart, starting at the same record), and goes
+  back to 0 when the shipper's state is reset (its state file is missing), in which case the spool is shipped again.
+  The SIEM keeps the last value per device: the same value is a resend, last + 1 is normal, a jump forward raises a
+  data-loss alert for that device, and a lower value is treated as a shipper reset (re-baselined and logged, no
+  alert). Records are deduplicated on `event_id` in every case.
+- **`timestamp_ms`** is a non-negative 64-bit integer: the shipper's clock when it built the batch (a resend gets a
+  new value). It is informational only; the SIEM never uses it for ordering, deduplication or key-retirement
+  decisions.
+
+The header is authenticated only by the connection's frame HMAC, so the SIEM treats it as routing and bookkeeping.
+What makes a record trustworthy is the connection's device binding plus the record's own signature.
 
 Records are forwarded as JSON values, not rebuilt field by field: anything the sensor writes (including fields
 added to the schema later) reaches the SIEM unchanged. The single exception is the legacy password mode `omit`,
