@@ -2,6 +2,8 @@
 //! can own the process-wide `tracing` subscriber. All traffic is synthetic and on loopback.
 
 #![allow(clippy::unwrap_used)]
+// Test code plays the attacker's side and connects to the decoys (#18 forbids that in the sensor itself).
+#![allow(clippy::disallowed_methods)]
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -3,6 +3,8 @@
 
 // Test helpers outside `#[test]` functions are not covered by clippy's allow-unwrap-in-tests.
 #![allow(clippy::unwrap_used)]
+// Test code plays the attacker's side and connects to the decoys (#18 forbids that in the sensor itself).
+#![allow(clippy::disallowed_methods)]
 
 use std::net::SocketAddr;
 use std::sync::Arc;

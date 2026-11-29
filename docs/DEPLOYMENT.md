@@ -118,3 +118,74 @@ place. The sensor still never runs as root.
 
 Run each program under its own unprivileged account with the same file permissions. The root check applies on every
 Unix.
+
+## Egress control (#18)
+
+**The sensor never opens an outbound connection and never resolves a name.** Decoys only accept connections, and
+they answer only on the connection the attacker opened. Three checks enforce this in CI:
+
+- **Code:** `crates/chimera-sensor/clippy.toml` forbids every outbound or resolving call in the sensor (TCP
+  `connect`, any UDP socket, `lookup_host`, `to_socket_addrs`), so the `clippy` job fails on one.
+- **Dependencies:** `crates/chimera-sensor/tests/no_outbound.rs` checks that the source has no such call, and that
+  the sensor's dependencies are a reviewed list.
+- **Run time (Linux):** the same test runs `chimera-sensor run`, drives Telnet and HTTP sessions at it (including
+  absolute-form and `CONNECT` requests a proxy would follow), and samples every socket the process holds. Each one
+  must be a decoy listener or a connection accepted on one, and the process must have no UDP sockets.
+
+The shipper is the only component that connects out, and only to the SIEM (`[siem]` in `chimera-ship.toml`, port
+65432 by default). A host firewall that denies all other egress is the second layer, and is required before a decoy
+is exposed.
+
+### nftables (Linux)
+
+Replace `192.0.2.50` (a documentation address) with the SIEM's address. Load the rules with `nft -f`, keeping your
+own management rules (SSH, NTP, package updates) for administrative accounts only.
+
+```nft
+table inet chimera_egress {
+    chain output {
+        type filter hook output priority filter; policy drop;
+
+        oif "lo" accept
+        # Replies on connections that were opened from outside (decoy sessions, SSH).
+        ct state established,related accept
+
+        # The shipper, and only the shipper, to the SIEM.
+        meta skuid "chimera-ship" ip daddr 192.0.2.50 tcp dport 65432 ct state new accept
+        # Only if [siem] names a host: let the shipper reach the local resolver.
+        # meta skuid "chimera-ship" ip daddr 127.0.0.53 udp dport 53 accept
+
+        # Anything the sensor tries is logged and dropped.
+        meta skuid "chimera-sensor" log prefix "chimera-sensor egress: " drop
+
+        # Host management for administrative accounts goes here, for example:
+        # meta skuid 0 udp dport 123 accept
+    }
+}
+```
+
+- `policy drop` makes the default deny. The sensor gets nothing new, because replies to inbound sessions match
+  `established`.
+- For an IPv6 SIEM, use `ip6 daddr` in the shipper rule.
+- Check with `nft list ruleset`. Then, from the sensor host, a `sudo -u chimera-sensor` connection attempt to any
+  address must fail, while `chimera-ship` must still deliver: its log shows batches confirmed.
+
+**systemd layer (optional).** `packaging/systemd/ship-egress.conf.example` limits the shipper's unit to the SIEM
+address with `IPAddressDeny=any` and `IPAddressAllow=`. The sensor unit doesn't use `IPAddressDeny=`, because it
+filters inbound traffic too. On a sensor host the host firewall above is the egress control.
+
+### Windows Firewall
+
+Run in an elevated PowerShell. Set the paths and the SIEM address first, and keep your own outbound rules for host
+management:
+
+```powershell
+Set-NetFirewallProfile -Profile Domain,Private,Public -DefaultOutboundAction Block
+New-NetFirewallRule -DisplayName "Chimera shipper to SIEM" -Direction Outbound -Action Allow `
+  -Program "C:\Program Files\Chimera\chimera-ship.exe" -Protocol TCP -RemoteAddress 192.0.2.50 -RemotePort 65432
+New-NetFirewallRule -DisplayName "Chimera sensor: no outbound" -Direction Outbound -Action Block `
+  -Program "C:\Program Files\Chimera\chimera-sensor.exe"
+```
+
+The firewall is stateful, so the sensor's replies to inbound decoy sessions are still allowed. Inbound rules for the
+decoy ports are part of the exposure decision and are not shown here.

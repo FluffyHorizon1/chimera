@@ -1,0 +1,8 @@
+# Optional drop-in for chimera-ship.service (#18): a second egress layer inside systemd, on top of the host firewall
+# (docs/DEPLOYMENT.md, "Egress control"). Install as /etc/systemd/system/chimera-ship.service.d/egress.conf and
+# replace 192.0.2.50 (a documentation address) with the SIEM's address. The shipper accepts no inbound connections,
+# so denying everything else is safe. If [siem] names a host rather than an address, also allow the local resolver
+# (for example 127.0.0.53 for systemd-resolved), or better, configure the SIEM by address.
+[Service]
+IPAddressDeny=any
+IPAddressAllow=192.0.2.50
