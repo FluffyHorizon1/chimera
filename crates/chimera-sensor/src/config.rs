@@ -100,6 +100,7 @@ impl HttpConfig {
 
     pub fn validate(&self) -> Result<()> {
         bind::check_listener("http", self.listen, self.expose)?;
+        check_profile("http", &self.profile)?;
         ensure!(
             (1..=100).contains(&self.max_requests),
             "http.max_requests must be 1..=100"
@@ -350,7 +351,8 @@ pub struct CaptureConfig {
     pub key_id: Option<String>,
     /// Explicit opt-in required for `password = "plain"`, which stores credentials in clear text.
     pub allow_plain: bool,
-    /// Raw input bytes kept per session in `session.end`; only under `plain` (no raw bytes are kept otherwise).
+    /// Raw input bytes kept per session in `session.end`; only under `plain` (no raw bytes are kept otherwise). At
+    /// most [`MAX_RAW_INPUT_BYTES`], so that `session.end` (base64 grows it by a third) fits the 64 KiB event limit.
     pub raw_input_max_bytes: usize,
 }
 
@@ -366,6 +368,25 @@ impl Default for CaptureConfig {
     }
 }
 
+/// Largest `capture.raw_input_max_bytes` (#71): 32 KiB is 43 692 bytes of base64, leaving ample room in a 64 KiB
+/// `session.end` event for the rest of the summary and the signature.
+pub const MAX_RAW_INPUT_BYTES: usize = 32 * 1024;
+
+/// Largest `profile` length. The profile is in every event, so it must stay small (#71).
+pub const MAX_PROFILE_LEN: usize = 64;
+
+/// Check a decoy `profile`: 1-64 characters of `[A-Za-z0-9._:-]`.
+fn check_profile(section: &str, profile: &str) -> Result<()> {
+    ensure!(
+        (1..=MAX_PROFILE_LEN).contains(&profile.len())
+            && profile
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b)),
+        "{section}.profile must be 1-{MAX_PROFILE_LEN} characters of [A-Za-z0-9._:-]"
+    );
+    Ok(())
+}
+
 /// The default password mode (#24).
 pub const DEFAULT_PASSWORD_MODE: PasswordMode = PasswordMode::HmacSha256;
 
@@ -377,8 +398,8 @@ impl CaptureConfig {
 
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.raw_input_max_bytes <= 64 * 1024,
-            "capture.raw_input_max_bytes must be at most 65536"
+            self.raw_input_max_bytes <= MAX_RAW_INPUT_BYTES,
+            "capture.raw_input_max_bytes must be at most {MAX_RAW_INPUT_BYTES} (the 64 KiB per-event limit, #71)"
         );
         let mode = self.mode();
         match mode {
@@ -526,6 +547,7 @@ impl TelnetConfig {
 
     pub fn validate(&self) -> Result<()> {
         bind::check_listener("telnet", self.listen, self.expose)?;
+        check_profile("telnet", &self.profile)?;
         ensure!(
             (1..=10).contains(&self.max_attempts),
             "telnet.max_attempts must be 1..=10"
@@ -966,6 +988,32 @@ mod tests {
     fn raw_input_limit_is_checked() {
         let e = err("password = \"none\"\nraw_input_max_bytes = 70000\n");
         assert!(e.contains("raw_input_max_bytes"), "{e}");
+        let e = err("password = \"none\"\nraw_input_max_bytes = 32769\n");
+        assert!(e.contains("at most 32768"), "{e}");
+        assert!(capture("password = \"none\"\nraw_input_max_bytes = 32768\n").is_ok());
+    }
+
+    #[test]
+    fn profile_is_bounded() {
+        const BASE: &str = "[sensor]\nname = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n";
+        for section in ["telnet", "http"] {
+            assert!(
+                parse(&format!(
+                    "{BASE}[{section}]\nprofile = \"{}\"\n",
+                    "a".repeat(64)
+                ))
+                .is_ok()
+            );
+            for bad in ["", "two words", "\\u00e9"] {
+                let e = format!(
+                    "{:#}",
+                    parse(&format!("{BASE}[{section}]\nprofile = \"{bad}\"\n")).unwrap_err()
+                );
+                assert!(e.contains("profile"), "{section} {bad:?}: {e}");
+            }
+            let long = format!("{BASE}[{section}]\nprofile = \"{}\"\n", "a".repeat(65));
+            assert!(parse(&long).is_err());
+        }
     }
 
     #[test]

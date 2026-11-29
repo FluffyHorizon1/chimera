@@ -31,6 +31,17 @@ use crate::config::HttpConfig;
 use crate::server::{self, Common, Decoy, io_end_reason, stopped};
 use crate::sink::EventSink;
 
+/// Room kept for the event envelope (schema, IDs, sensor, addresses, timestamp, signature: about 1 KiB at most) when
+/// sizing the data of an `http.request` event, so the signed line stays within `MAX_EVENT_BYTES` (#71).
+pub const ENVELOPE_RESERVE: usize = 2048;
+/// Most bytes the data of an `http.request` event may take as JSON.
+pub const MAX_REQUEST_DATA_JSON: usize = chimera_event::MAX_EVENT_BYTES - ENVELOPE_RESERVE;
+/// Most bytes the request target may take as JSON in an event; a longer one is cut and marked truncated.
+pub const MAX_TARGET_JSON: usize = 16 * 1024;
+/// Most body bytes carried in an event (16 KiB as base64). `http.max_body_bytes` bounds what is read, and may be
+/// larger; the rest is marked truncated.
+pub const MAX_EVENT_BODY_BYTES: usize = 12 * 1024;
+
 /// Credentials longer than this are cut (and marked truncated) in `auth.attempt` events.
 const MAX_CREDENTIAL_BYTES: usize = 256;
 /// Form fields parsed from one query string or body.
@@ -831,10 +842,10 @@ impl<'a> Session<'a> {
             || form_credential(body).is_some()
             || mentions_password(body);
         let target = match redact.then(|| redact_query_target(&head.target)).flatten() {
-            Some(t) => capture::text(&t, false),
-            None => capture::text(&head.target, false),
+            Some(t) => capture::text_within(&t, false, MAX_TARGET_JSON),
+            None => capture::text_within(&head.target, false, MAX_TARGET_JSON),
         };
-        let headers = head
+        let headers: Vec<HttpHeader> = head
             .headers
             .iter()
             .map(|(name, value)| {
@@ -870,12 +881,13 @@ impl<'a> Session<'a> {
                     redacted: true,
                 }
             } else {
+                let kept = &body[..body.len().min(MAX_EVENT_BODY_BYTES)];
                 HttpBody {
                     declared_length: declared,
-                    b64: B64.encode(body),
-                    captured_bytes: body.len() as u64,
-                    sha256: capture::sha256_hex(body),
-                    truncated: body_truncated,
+                    b64: B64.encode(kept),
+                    captured_bytes: kept.len() as u64,
+                    sha256: capture::sha256_hex(kept),
+                    truncated: body_truncated || kept.len() < body.len(),
                     redacted: false,
                 }
             }
@@ -885,17 +897,20 @@ impl<'a> Session<'a> {
             method = ?String::from_utf8_lossy(&head.method), path = ?String::from_utf8_lossy(head.path()),
             status, "http: request"
         );
-        let request = self.requests;
-        self.emit(EventBody::HttpRequest(HttpRequest {
-            request,
-            method: capture::text(&head.method, false),
-            target,
-            version: capture::text(&head.version, false),
+        let request = fit_headers(
+            HttpRequest {
+                request: self.requests,
+                method: capture::text(&head.method, false),
+                target,
+                version: capture::text(&head.version, false),
+                headers: Vec::new(),
+                headers_truncated: head.headers_truncated,
+                body,
+                status,
+            },
             headers,
-            headers_truncated: head.headers_truncated,
-            body,
-            status,
-        }));
+        );
+        self.emit(EventBody::HttpRequest(request));
     }
 
     fn record_attempt(&mut self, cred: &Credential) {
@@ -926,6 +941,25 @@ impl<'a> Session<'a> {
             success: false,
         }));
     }
+}
+
+/// Add `headers` to `request` in order while its JSON stays within [`MAX_REQUEST_DATA_JSON`] (#71). The first
+/// header that does not fit, and every one after it, is left out and `headers_truncated` is set, as for headers
+/// beyond `http.max_headers`. With the target and body already bounded, this keeps every `http.request` event within
+/// the per-event limit, so the spool writer never has to drop one.
+pub fn fit_headers(mut request: HttpRequest, headers: Vec<HttpHeader>) -> HttpRequest {
+    let mut room = MAX_REQUEST_DATA_JSON.saturating_sub(capture::json_len(&request));
+    for header in headers {
+        // One more array element: the header and a separating comma.
+        let needed = capture::json_len(&header) + 1;
+        if needed > room {
+            request.headers_truncated = true;
+            break;
+        }
+        room -= needed;
+        request.headers.push(header);
+    }
+    request
 }
 
 /// Bodies that are clearly not URL-encoded forms (JSON, multipart, XML) are not searched for form credentials.

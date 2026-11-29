@@ -46,6 +46,45 @@ pub fn text(bytes: &[u8], truncated: bool) -> CapturedText {
     }
 }
 
+/// Length in bytes of `value` serialised as compact JSON, as the spool writes it.
+pub fn json_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    // Serialising these plain data types cannot fail; a failure would only make the estimate smaller.
+    let _ = serde_json::to_writer(&mut count, value);
+    count.0
+}
+
+/// Capture `bytes` as text whose JSON form is at most `max_json` bytes (#71): the longest prefix that fits, marked
+/// `truncated` if it had to be cut. Escaping can make the JSON up to six times longer than the input (control
+/// characters become `\u00XX`), and invalid UTF-8 adds `raw_b64`, so the cut is measured on the JSON, not the input.
+pub fn text_within(bytes: &[u8], truncated: bool, max_json: usize) -> CapturedText {
+    let whole = text(bytes, truncated);
+    if json_len(&whole) <= max_json {
+        return whole;
+    }
+    // Invariant: a prefix of `lo` bytes fits (the empty one always does for any sane limit), `hi` bytes do not.
+    let (mut lo, mut hi) = (0usize, bytes.len());
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if json_len(&text(&bytes[..mid], true)) <= max_json {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    text(&bytes[..lo], true)
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -266,6 +305,26 @@ mod tests {
     /// TEST-ONLY key (bytes 0x00..=0x1f), also used in docs/EVENT_SCHEMA.md. Never use it in a deployment.
     pub(crate) const TEST_ONLY_KEY_HEX: &str =
         "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+
+    #[test]
+    fn text_within_keeps_the_longest_prefix_that_fits() {
+        // Fits already: unchanged.
+        assert_eq!(text_within(b"abc", false, 100), text(b"abc", false));
+        // Control characters escape to six bytes each: `{"text":"` + 6n + `","truncated":true}`.
+        let ctl = [1u8; 100];
+        let t = text_within(&ctl, false, 200);
+        assert!(t.truncated);
+        assert!(json_len(&t) <= 200);
+        let n = t.text.len();
+        assert!(json_len(&text(&ctl[..n + 1], true)) > 200);
+        // Invalid UTF-8 adds raw_b64; the cut still fits and is exact about the bytes kept.
+        let bad = [0xffu8; 300];
+        let t = text_within(&bad, true, 256);
+        assert!(t.truncated && json_len(&t) <= 256);
+        assert!(t.raw_b64.is_some());
+        // Nothing fits but the empty prefix.
+        assert_eq!(text_within(&ctl, false, 30).text, "");
+    }
 
     fn test_key() -> Arc<CaptureKey> {
         let key: Vec<u8> = (0u8..32).collect();
