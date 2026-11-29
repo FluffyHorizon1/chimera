@@ -93,7 +93,9 @@ object per line, UTF-8.
   "event_id": "0193f1c2-…",          // UUIDv7, time-ordered
   "ts": "2026-11-28T18:40:12.345Z",  // UTC, RFC 3339, ms
   "tenant": "scs",                   // required lowercase slug, 1–63
-  "sensor": { "sensor_id": "…", "deployment_id": "…", "environment": "production|lab",
+  "sensor": { "sensor_id": "3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93",  // persisted v4 UUID
+              "display_name": "lab-sensor-01", "deployment_id": "…",
+              "environment": "production|lab",
               "decoy": "telnet", "profile": "…", "software": "chimera-sensor 0.1.0" },
   "session_id": "…",                 // UUIDv7, groups one connection
   "seq": 2,                          // order within the session
@@ -111,6 +113,12 @@ object per line, UTF-8.
 the event with the top-level `sig` removed. It is required when `sensor.environment` is `production`. The sensor does
 not sign yet (#57), so it refuses `environment = "production"` until that work lands. Details are in
 [`EVENT_SCHEMA.md`](EVENT_SCHEMA.md).
+
+`sensor.sensor_id` is a random version 4 UUID, generated on first run and stored in
+`[sensor] state_dir/sensor-id` (default `state/`). A missing file is treated as a new sensor; a corrupt or unsafe
+file stops the sensor rather than being replaced. `[sensor] name` is required (1–64 ASCII characters) and is written
+into every event as `sensor.display_name`. The identity cannot be set in the configuration;
+`chimera-sensor sensor-id` prints it for SIEM enrolment.
 
 Kinds in v1:
 
