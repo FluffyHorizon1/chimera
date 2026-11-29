@@ -36,7 +36,7 @@ are binding on every decoy:
 | **Captures are inert.** | Payloads are stored as escaped JSON strings, base64 and SHA-256. Nothing reads a captured payload back to act on it, and spool files are created without execute permission. |
 | **Safe logs.** | Operator logs print attacker strings with `Debug` escaping, so control characters cannot forge log lines or terminal escapes. |
 | **Safe defaults.** | Decoys bind to loopback unless a listener sets `expose = true`. A non-loopback listen logs a `DECOY EXPOSED` warning at startup. The default `environment` is `lab`. |
-| **Signing keys stay on the host.** | The per-sensor signing key lives in the sensor state directory, next to the persisted identity. Protect that directory: a copy of it copies the key. A full threat model is tracked in #36; platform permission hardening for the state directory is tracked in #80. |
+| **Signing keys stay on the host.** | The per-sensor signing key lives in the sensor state directory, next to the persisted identity. Protect that directory: a copy of it copies the key. A full threat model is tracked in #36; platform permission hardening for the state directory is **Done (#80, PR #116)**. |
 | **No real credentials.** Decoy personas, banners and planted material are synthetic. | Policy and checks are in [CONTRIBUTING.md, Synthetic data only](../CONTRIBUTING.md#synthetic-data-only). The sensor refuses persona text that looks like a real credential at start-up. |
 
 Interaction level: this phase builds **low-interaction** decoys only. They capture the handshake, banners, credentials
@@ -214,6 +214,9 @@ credential taken from a breach list. Chimera's handling:
   - Password capture modes are `hmac_sha256` (the default: `key_file` + `key_id`, with the key from
     `chimera-sensor gen-key`), `none` (length only), and `plain` (opt-in: `password = "plain"` and
     `allow_plain = true`, which logs a warning at every start). Unkeyed `sha256` is deprecated and refused for writing.
+  - HTTP request bodies are never stored (the field stays in the schema but is never filled) and cookie values
+    are always withheld (#12, PR #113). The HTTP `target` keeps the path only, with secret query parameters
+    redacted.
 - **Retention.**
   - The local spool keeps identifiable raw events for `retention_days`, 30 by default. Daily files older than that
     are deleted automatically at start-up and at each UTC day rollover.
@@ -230,7 +233,7 @@ credential taken from a breach list. Chimera's handling:
 - **Security.**
   - Spool files are owner-only (0600 on Unix).
   - The signing key and sensor identity live in the state directory; that directory needs the same care as the
-    spool (owner-only on Unix; platform permission hardening is tracked in #80). A copied state directory copies the key,
+    spool (owner-only on Unix; permission hardening **Done (#80 and #21, PR #116)**). A copied state directory copies the key,
     so each sensor must have its own. The written threat model is #36.
   - Transport to the collector uses mTLS (phase 2).
   - Real captures are never committed to this repository or used in tests.
@@ -241,9 +244,10 @@ credential taken from a breach list. Chimera's handling:
 
 ## 7. Deployment guidance (initial)
 
-The reference guidance is in [`DEPLOYMENT.md`](DEPLOYMENT.md), with hardened units in
-[`packaging/systemd/`](../packaging/systemd/) and the sandboxing decision in
-[ADR 0003](adr/0003-process-sandboxing.md).
+The reference guidance is in [`DEPLOYMENT.md`](DEPLOYMENT.md), with packaging files in
+[`packaging/`](../packaging/), the sandboxing decision in
+[ADR 0003](adr/0003-process-sandboxing.md), and shipper revocation checking in
+[ADR 0004](adr/0004-shipper-revocation.md).
 
 - The sensor refuses to run as root (or Administrator) by default; `--allow-root` overrides this for short
   lab diagnosis only.
@@ -260,6 +264,8 @@ The reference guidance is in [`DEPLOYMENT.md`](DEPLOYMENT.md), with hardened uni
 - Set `environment = "production"` only on real deployments. Enrol the sensor's signing key before production
   ingest (see [`SIGNING.md`](SIGNING.md)). Production ingest still waits on SIEM-side verification, key store and
   tenant binding.
+- Optional `[siem] crl_file` is checked on every connection and fails closed; an expired CRL stops shipping
+  until it is refreshed ([ADR 0004](adr/0004-shipper-revocation.md)).
 
 ## 8. Phases
 
