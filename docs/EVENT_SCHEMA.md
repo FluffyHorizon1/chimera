@@ -399,13 +399,22 @@ One request received by the HTTP decoy, emitted before any `auth.attempt` it car
 
 **Redaction when the password mode is not `plain`:**
 
-- `Authorization` and `Proxy-Authorization` header values are withheld: `value.text` is empty and `redacted` is `true`.
-- A body that carried, or may carry, a password is withheld: `b64` and `sha256` are empty, `captured_bytes` is 0,
-  and `redacted` is `true`. That is any body with a form password field, and any body (JSON, XML, multipart, ...)
-  that contains `pass`, `pwd` or `psw` anywhere, case-insensitively. The rule is deliberately broad: a false positive
-  only withholds a body.
-- Values of password-like query parameters (the names above, or any name containing `pass`, `pwd` or `psw`) are
-  replaced with `REDACTED` in `target`.
+The rules are fail-safe: whenever a part of a request carries, may carry, or cannot be checked for a password, it
+is withheld. A false positive only withholds data. A name "mentions a password" when it contains `pass`, `pwd` or
+`psw`, or is the word `pw`, case-insensitively, as written or after undoing common encodings (percent,
+quoted-printable, `\x`, `\u00`, HTML numeric entities, UTF-16, and base64 or hex runs), applied repeatedly.
+
+- Header values are withheld (`value.text` empty, `redacted: true`) for `Authorization`, `Proxy-Authorization`, any
+  header whose name is password-like, and any header whose value mentions a password (`Cookie: pass=...`).
+- A body is withheld (`b64` and `sha256` empty, `captured_bytes` 0, `redacted: true`, `truncated` as received) when it
+  has a form password field, mentions a password anywhere (forms, JSON, XML, multipart part headers and encoded
+  part bodies alike), has a `Content-Encoding` other than `identity`, contains compressed or archived data, declares
+  a charset that is not ASCII-compatible (UTF-16, UTF-32, UTF-7), or was cut short while reading and ends in what
+  could be the start of a name or an escape.
+- In `target`, the user information of an absolute-form target becomes `REDACTED`. In the query, fragment and path
+  parameters (after the first `?`, `#` or `;`, split at `&`, `;`, `#` and `?`), the value of any part whose name or
+  value mentions a password becomes `REDACTED`, and a bare part that mentions one is replaced whole. The path itself
+  is kept.
 - `session.end` keeps no raw input bytes and no unkeyed hash of them (see `raw_input`).
 
 **Handling captured HTTP data:** captured requests routinely contain exploit payloads aimed at web applications and

@@ -535,3 +535,51 @@ async fn shutdown_interrupts_the_failed_login_delay() {
     );
     assert_eq!(end(&events).reason, EndReason::SensorShutdown);
 }
+
+/// Outside `plain`, multipart parts, encoded values, fragments, path parameters, user information and
+/// uninspectable bodies are withheld or redacted.
+#[tokio::test]
+async fn non_plain_capture_redaction_is_fail_safe() {
+    for policy in non_plain() {
+        let h = start(fast(), policy.clone()).await;
+        let multipart = "--b\r\nContent-Disposition: form-data; name=\"=?utf-8?b?cGFzc3dvcmQ=?=\"\r\n\
+                         Content-Transfer-Encoding: base64\r\n\r\nTXAtU2VjcmV0LTk=\r\n--b--\r\n";
+        // A zip archive header: its contents cannot be inspected.
+        let gz = "PK\u{3}\u{4}opaque";
+        let req = format!(
+            "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Type: multipart/form-data; boundary=b\r\n\
+             Content-Length: {}\r\n\r\n{multipart}\
+             GET /a?x=1#user=a&pass=Frag-Secret-10 HTTP/1.1\r\nHost: x\r\n\r\n\
+             GET /a;pwd=Param-Secret-11 HTTP/1.1\r\nHost: x\r\n\r\n\
+             GET http://u:Userinfo-Secret-12@example.test/ HTTP/1.1\r\nHost: x\r\n\r\n\
+             GET / HTTP/1.1\r\nHost: x\r\nCookie: sid=1; pass=Cookie-Secret-13\r\n\r\n\
+             POST /data HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{gz}",
+            multipart.len(),
+            gz.len()
+        );
+        exchange(h.addr, req.as_bytes()).await;
+        let events = h.stop().await;
+        Validator::new().check_all(&events);
+        let all = json_lines(&events);
+        for secret in [
+            "TXAtU2VjcmV0LTk",
+            "Frag-Secret-10",
+            "Param-Secret-11",
+            "Userinfo-Secret-12",
+            "Cookie-Secret-13",
+        ] {
+            assert!(!all.contains(secret), "{policy:?}: {secret} leaked");
+        }
+        let r = requests(&events);
+        assert_eq!(r.len(), 6);
+        assert!(r[0].body.as_ref().unwrap().redacted);
+        assert_eq!(r[1].target.text, "/a?x=1#user=a&pass=REDACTED");
+        assert_eq!(r[2].target.text, "/a;pwd=REDACTED");
+        assert_eq!(r[3].target.text, "http://REDACTED@example.test/");
+        assert!(r[4].headers.iter().any(|h| h.redacted));
+        assert!(
+            r[5].body.as_ref().unwrap().redacted,
+            "compressed body withheld"
+        );
+    }
+}

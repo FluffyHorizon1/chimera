@@ -27,6 +27,7 @@ use uuid::Uuid;
 use crate::admission::Admission;
 use crate::capture::{self, PasswordPolicy, RawRecorder};
 use crate::config::HttpConfig;
+use crate::redact;
 use crate::server::{self, Common, Decoy, io_end_reason, pause_until, stopped, write_bounded};
 use crate::sink::EventSink;
 
@@ -68,7 +69,6 @@ const USER_KEYS: &[&str] = &[
     "account",
 ];
 const PASS_KEYS: &[&str] = &["password", "pass", "passwd", "pwd", "pw", "psw"];
-const REDACTED: &[u8] = b"REDACTED";
 
 // ---------------------------------------------------------------------------------------------------------------
 // Request parsing (pure, bounded)
@@ -309,64 +309,6 @@ pub fn form_credential(s: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
         }
     }
     Some((user.unwrap_or_default(), pass?))
-}
-
-/// Substrings that mark a field name as password-like for redaction (broader than [`PASS_KEYS`], which selects the
-/// credential that is recorded): `passwd`, `user_password`, `pwd1`, `PassPhrase`, ...
-const PASS_MARKERS: &[&[u8]] = &[b"pass", b"pwd", b"psw"];
-
-/// Whether a field name should have its value withheld when passwords are not stored in the clear.
-fn is_password_like_key(key: &[u8]) -> bool {
-    key_in(key, PASS_KEYS) || PASS_MARKERS.iter().any(|m| contains_ignore_case(key, m))
-}
-
-/// Whether a body mentions a password-like name anywhere (case-insensitive). Deliberately broad: a false positive
-/// only withholds a body from the event, a false negative would store a password in the clear.
-fn mentions_password(body: &[u8]) -> bool {
-    PASS_MARKERS.iter().any(|m| contains_ignore_case(body, m))
-}
-
-/// Undo JSON `\u00XX` escapes of single bytes, leaving everything else as is, so that [`mentions_password`] sees
-/// field names written as `"\u0070assword"` (#20).
-fn json_unescape_ascii(s: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.len());
-    let mut i = 0;
-    while i < s.len() {
-        if let [b'\\', b'u' | b'U', b'0', b'0', h, l, ..] = s[i..]
-            && let (Some(h), Some(l)) = (hex_val(h), hex_val(l))
-        {
-            out.push(h << 4 | l);
-            i += 6;
-        } else {
-            out.push(s[i]);
-            i += 1;
-        }
-    }
-    out
-}
-
-/// Replace the values of password-like fields in a query string; `None` when there was none.
-fn redact_query_target(target: &[u8]) -> Option<Vec<u8>> {
-    let q = target.iter().position(|&b| b == b'?')?;
-    let (path, query) = (&target[..=q], &target[q + 1..]);
-    let mut changed = false;
-    let mut out = path.to_vec();
-    for (i, pair) in query.split(|&b| b == b'&').enumerate() {
-        if i > 0 {
-            out.push(b'&');
-        }
-        let eq = pair.iter().position(|&b| b == b'=');
-        let key = &pair[..eq.unwrap_or(pair.len())];
-        if eq.is_some() && is_password_like_key(&form_decode(key)) {
-            out.extend_from_slice(key);
-            out.push(b'=');
-            out.extend_from_slice(REDACTED);
-            changed = true;
-        } else {
-            out.extend_from_slice(pair);
-        }
-    }
-    changed.then_some(out)
 }
 
 /// Credentials from an `Authorization: Basic` header value.
@@ -875,16 +817,19 @@ impl<'a> Session<'a> {
         status: u16,
     ) {
         let redact = !self.decoy.policy.is_plain();
-        // Withhold any body that carries, or may carry, a password: a form with a password field (whatever the
-        // method), or any body (JSON, XML, multipart, ...) that mentions a password-like name.
+        // Withhold any body that carries, may carry, or cannot be checked for a password (see `redact`).
         let body_has_password = creds.iter().any(|c| c.method == "http_form")
             || form_credential(body).is_some()
-            || mentions_password(body)
-            // Field names may be percent-encoded (`%70ass=`), and a form may have more fields than
-            // `form_credential` looks at (#20).
-            || mentions_password(&form_decode(body))
-            || mentions_password(&json_unescape_ascii(body));
-        let target = match redact.then(|| redact_query_target(&head.target)).flatten() {
+            || redact::withhold_body(
+                head.header("content-type"),
+                head.header("content-encoding"),
+                body,
+                body_truncated,
+            );
+        let target = match redact
+            .then(|| redact::redact_target(&head.target))
+            .flatten()
+        {
             Some(t) => capture::text_within(&t, false, MAX_TARGET_JSON),
             None => capture::text_within(&head.target, false, MAX_TARGET_JSON),
         };
@@ -892,9 +837,7 @@ impl<'a> Session<'a> {
             .headers
             .iter()
             .map(|(name, value)| {
-                let sensitive = name.eq_ignore_ascii_case(b"authorization")
-                    || name.eq_ignore_ascii_case(b"proxy-authorization");
-                if redact && sensitive {
+                if redact && redact::withhold_header(name, value) {
                     HttpHeader {
                         name: capture::text(name, false),
                         value: CapturedText {
@@ -1056,31 +999,6 @@ mod tests {
     }
 
     #[test]
-    fn percent_encoded_password_names_are_detected() {
-        // #20: `mentions_password` on the decoded form catches what the raw bytes hide.
-        let body = b"user=root&%70assphrase=x";
-        assert!(!mentions_password(body));
-        assert!(mentions_password(&form_decode(body)));
-    }
-
-    #[test]
-    fn json_escaped_password_names_are_detected() {
-        let body = br#"{"user":"root","\u0070ass\u0077ord":"x"}"#;
-        assert!(!mentions_password(body));
-        assert_eq!(
-            json_unescape_ascii(body),
-            br#"{"user":"root","password":"x"}"#.to_vec()
-        );
-        assert!(mentions_password(&json_unescape_ascii(body)));
-        // Incomplete or non-ASCII escapes are kept literally; nothing panics at the end of the input.
-        assert_eq!(json_unescape_ascii(br"\u00"), br"\u00".to_vec());
-        assert_eq!(
-            json_unescape_ascii(br"\u00zz\u2603"),
-            br"\u00zz\u2603".to_vec()
-        );
-    }
-
-    #[test]
     fn parses_request_head() {
         let h = parse_head(
             b"\r\nPOST /login?x=1 HTTP/1.1\r\nHost: 203.0.113.5\r\nUser-Agent:  curl/8 \r\nContent-Length: 5",
@@ -1194,16 +1112,6 @@ mod tests {
         );
         assert_eq!(basic_credential(b"Bearer abc"), None);
         assert_eq!(basic_credential(b"Basic !!!"), None);
-    }
-
-    #[test]
-    fn redacts_password_values_in_query() {
-        assert_eq!(
-            redact_query_target(b"/login?user=a&pass=secret&x=1").unwrap(),
-            b"/login?user=a&pass=REDACTED&x=1"
-        );
-        assert_eq!(redact_query_target(b"/login?user=a"), None);
-        assert_eq!(redact_query_target(b"/login"), None);
     }
 
     #[test]
