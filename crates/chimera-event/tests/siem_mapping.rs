@@ -1,5 +1,6 @@
 //! The SIEM `CorrEvent` mapping (#12): the published table and examples (`schemas/siem-mapping.v1.json`) match the
-//! reference implementation (`chimera_event::siem_mapping`), every kind is mapped, and nothing maps to `critical`.
+//! reference implementation (`chimera_event::siem_mapping`), every kind is mapped, no single event maps above
+//! `medium` (so never to `high` or `critical`), and the repeat rules' thresholds and windows are in the table.
 //!
 //! Regenerate the table with `CHIMERA_BLESS_SCHEMA=1 cargo test -p chimera-event --test siem_mapping`.
 #![allow(clippy::unwrap_used)]
@@ -7,8 +8,10 @@
 use std::path::{Path, PathBuf};
 
 use chimera_event::siem_mapping::{
-    CorrEvent, MAX_DETAIL_BYTES, MAX_EVENT_SEVERITY, MAX_TARGET_USER_BYTES, SOURCE, Severity,
-    category, feeds_correlation, mapping_table, suggested_severity, to_corr_event,
+    CATEGORY_CREDENTIAL, CRITICAL_MIN_DISTINCT_DEVICES, CorrEvent, INDICATOR_PREFIX_LEN,
+    MAX_DETAIL_BYTES, MAX_EVENT_SEVERITY, MAX_REPEAT_SEVERITY, MAX_TARGET_USER_BYTES, REPEAT_RULES,
+    SOURCE, Severity, category, feeds_correlation, mapping_table, suggested_severity,
+    to_corr_event,
 };
 use chimera_event::{Environment, Event, EventBody, KINDS, PasswordMode, json_schema};
 use serde_json::{Value, json};
@@ -100,7 +103,8 @@ fn severity_serialises_to_exactly_the_siem_strings() {
             "{bad}"
         );
     }
-    assert_eq!(MAX_EVENT_SEVERITY, Severity::High);
+    assert_eq!(MAX_EVENT_SEVERITY, Severity::Medium);
+    assert_eq!(MAX_REPEAT_SEVERITY, Severity::High);
 }
 
 #[test]
@@ -120,7 +124,7 @@ fn every_kind_has_a_mapping_in_the_table() {
         assert!(KINDS.contains(&k["kind"].as_str().unwrap()), "{k}");
         assert_ne!(k["severity"], "critical", "{k}");
         assert!(
-            ["low", "medium", "high"].contains(&k["severity"].as_str().unwrap()),
+            ["low", "medium"].contains(&k["severity"].as_str().unwrap()),
             "{k}"
         );
     }
@@ -154,6 +158,7 @@ fn nothing_maps_to_critical_and_the_table_agrees() {
         assert_ne!(severity, Severity::Critical);
         let ce = to_corr_event(event, DEVICE_ID);
         assert_ne!(serde_json::to_value(&ce).unwrap()["severity"], "critical");
+        assert_ne!(serde_json::to_value(&ce).unwrap()["severity"], "high");
         let entry = table["kinds"]
             .as_array()
             .unwrap()
@@ -182,14 +187,86 @@ fn sensors_send_no_severity() {
     }
 }
 
+/// Owner decision (#12): a single event never maps to `high`; only the SIEM's repeat rules raise repeated activity.
 #[test]
-fn credential_submission_is_high_and_a_bare_attempt_medium() {
+fn no_single_event_maps_to_high() {
+    let table: Value = serde_json::from_str(&read(&table_path())).unwrap();
+    for event in golden_events()
+        .into_iter()
+        .chain(examples().into_iter().map(|(_, e)| e))
+    {
+        assert!(
+            suggested_severity(&event) < Severity::High,
+            "{}",
+            event.kind()
+        );
+        assert!(to_corr_event(&event, DEVICE_ID).severity.rank() <= Severity::Medium.rank());
+    }
+    for k in table["kinds"].as_array().unwrap() {
+        assert!(
+            !["high", "critical"].contains(&k["severity"].as_str().unwrap()),
+            "{k}"
+        );
+    }
+    for ex in table["examples"].as_array().unwrap() {
+        let sev = ex["corr_event"]["severity"].as_str().unwrap();
+        assert!(["low", "medium"].contains(&sev), "{ex}");
+    }
+    assert_eq!(table["max_event_severity"], "medium");
+}
+
+/// The repeat rules (decided by the SIEM, not the sensor) are in the table with their thresholds and windows.
+#[test]
+fn repeat_rules_are_in_the_table() {
+    let table: Value = serde_json::from_str(&read(&table_path())).unwrap();
+    let c = &table["correlation"];
+    assert_eq!(c["repeated_decided_by"], "siem");
+    assert_eq!(c["max_repeat_severity"], "high");
+    assert_eq!(c["indicator_prefix_len"]["ipv4"], INDICATOR_PREFIX_LEN.0);
+    assert_eq!(c["indicator_prefix_len"]["ipv6"], INDICATOR_PREFIX_LEN.1);
+    assert_eq!(INDICATOR_PREFIX_LEN, (32, 64));
+    let rules = c["repeat_rules"].as_array().unwrap();
+    assert_eq!(rules.len(), REPEAT_RULES.len());
+    for (r, t) in REPEAT_RULES.iter().zip(rules) {
+        assert_eq!(t["name"], r.name);
+        assert_eq!(t["threshold"], r.threshold);
+        assert_eq!(t["window_secs"], r.window_secs);
+        assert_eq!(t["category"], CATEGORY_CREDENTIAL);
+        assert_eq!(
+            r.severity,
+            Severity::High,
+            "repeat rules never raise critical"
+        );
+        assert_eq!(t["severity"], "high");
+    }
+    // Rule 1: 3 password-bearing attempts from one source in 10 minutes. Rule 2: one fingerprint in 2 sessions or
+    // on 2 decoys in 24 hours (key_id + hmac only).
+    assert_eq!(
+        (REPEAT_RULES[0].threshold, REPEAT_RULES[0].window_secs),
+        (3, 600)
+    );
+    assert_eq!(
+        (REPEAT_RULES[1].threshold, REPEAT_RULES[1].window_secs),
+        (2, 86_400)
+    );
+    assert!(REPEAT_RULES[1].group_by.contains("hmac_sha256"));
+    assert!(!REPEAT_RULES[1].group_by.contains("value\""));
+    assert_eq!(
+        c["critical"]["min_distinct_devices"],
+        CRITICAL_MIN_DISTINCT_DEVICES
+    );
+    const { assert!(CRITICAL_MIN_DISTINCT_DEVICES >= 2) };
+}
+
+#[test]
+fn credential_submission_and_a_bare_attempt_are_medium() {
     let mut event = examples()
         .into_iter()
         .find(|(_, e)| e.kind() == "auth.attempt")
         .unwrap()
         .1;
-    assert_eq!(suggested_severity(&event), Severity::High);
+    assert_eq!(suggested_severity(&event), Severity::Medium);
+    assert_eq!(category(&event), CATEGORY_CREDENTIAL);
     let EventBody::AuthAttempt(a) = &mut event.body else {
         unreachable!()
     };
