@@ -68,6 +68,28 @@ share_with_group = true   # state directory 0750, cursor 0640
 Without `share_with_group`, everything stays owner-only (`0700`/`0600`), which suits a single account running both
 programs.
 
+### Storage permissions on every platform (#80, #21)
+
+The sensor's state directory (`sensor-id`, `signing-key`), its spool and the shipper's state directory are set at
+every start, including when they already exist:
+
+| | Unix, default | Unix, `share_with_group = true` | Windows, default | Windows, `share_with_group = true` |
+|---|---|---|---|---|
+| Sensor `state_dir` | `0700`; `sensor-id` `0600` | `0750`; `sensor-id` `0640` | owner-only ACL (below) | left as the operator set it |
+| `signing-key` | `0600`, refused otherwise | `0600`, refused otherwise | inherits the state directory's ACL | as the directory |
+| Spool directory and `events-*.jsonl` | `0700` / `0600` | `0750` / `0640` | owner-only ACL, inherited by every file | left as the operator set it |
+| Shipper `state_dir` and cursor | `0700` / `0600` | `0750` / `0640` | owner-only ACL | left as the operator set it |
+
+- **Unix.** A directory or file other users can only read is tightened back to the configured mode; a
+  state directory other users can *write* is refused, never repaired, because its contents can no longer be
+  trusted.
+- **Windows.** "Owner-only ACL" means a protected access control list (no inheritance from the parent folder)
+  granting Full control to the account running the program, `SYSTEM` and `Administrators` only, inherited by every
+  file and subfolder; existing entries on files inside are reset to inherit it. It is applied with the system's
+  `icacls.exe` and checked afterwards; a failure stops the program. With separate sensor and shipper accounts, set
+  `share_with_group = true` in both configs and grant the access in [Windows](#windows) below by hand: the programs
+  then leave the ACLs alone.
+
 ### What the units restrict
 
 Both units:
@@ -109,9 +131,13 @@ place. The sensor still never runs as root.
   for example with a service wrapper, never as LocalSystem or an Administrator. The sensor refuses an elevated
   start.
 - Use high decoy ports and the Windows Firewall to forward or restrict traffic; nothing needs elevation.
-- Grant NTFS permissions to match the table above: the sensor account gets Modify on its state and spool folders;
-  the shipper account gets Read on the spool folder and on `sensor-id` only (not `signing-key`), and Modify on its
-  own state folder; the sensor account gets Read on the shipper's cursor. Remove inherited access for `Users`.
+- With one account for both programs, nothing is needed: the folders get owner-only ACLs at every start
+  ([Storage permissions](#storage-permissions-on-every-platform-80-21)).
+- With separate accounts, set `share_with_group = true` in `chimera.toml` (`[spool]`) and `chimera-ship.toml`
+  (`[ship]`), so the programs keep the ACLs you set, and grant NTFS permissions to match the table above: the sensor
+  account gets Modify on its state and spool folders; the shipper account gets Read on the spool folder and on
+  `sensor-id` only (not `signing-key`), and Modify on its own state folder; the sensor account gets Read on the
+  shipper's cursor. Disable inheritance and remove access for `Users`.
 - Keep the capture key and the TLS client key readable only by the account that uses them.
 
 ## Other platforms

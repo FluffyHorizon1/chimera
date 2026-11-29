@@ -15,8 +15,10 @@ against a key enrolled for that event's `sensor.sensor_id` and `tenant`.
   key from the operating system's random number generator and stores it in `<state_dir>/signing-key`
   (`[sensor] state_dir`, default `state`), next to `sensor-id`.
 - **Storage.** The file is created owner-only (`0600`, in a `0700` directory) with an atomic, no-clobber write. On
-  Unix a key file that any group or other user can read or write is refused (`chmod 600` fixes it). On Windows,
-  restrict the state directory's ACL to the service account. Run the sensor as an unprivileged user.
+  Unix a key file that any group or other user can read or write is refused (`chmod 600` fixes it). On Windows the
+  state directory gets an owner-only access control list at every start, which the key inherits (unless
+  `[spool] share_with_group = true`, when the operator's ACL is kept; see
+  [DEPLOYMENT.md](DEPLOYMENT.md#storage-permissions-on-every-platform-80-21)). Run the sensor as an unprivileged user.
 - **Binding.** The file records the `sensor_id` it belongs to. A key file from another sensor, or one left over after
   the identity was reset, stops the sensor; so does a corrupt file. Neither is ever replaced automatically.
 - **Handling.** The private key is never printed, logged or written to events. In memory it is held only by the

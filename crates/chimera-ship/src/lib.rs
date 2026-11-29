@@ -30,7 +30,7 @@ pub mod transport;
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use tokio::sync::watch;
 
 /// Run the shipper for a loaded configuration. Returns immediately, without any network activity (and without
@@ -48,6 +48,14 @@ pub async fn run(
     }
     let identity = identity::resolve(&config.ship)?;
     tracing::info!(sensor_id = %identity.sensor_id, device_id = identity.device_id, "shipping as this sensor");
+    state::secure_existing(&config.ship.state_dir, config.ship.share_with_group).with_context(
+        || {
+            format!(
+                "restricting access to ship.state_dir {}",
+                config.ship.state_dir.display()
+            )
+        },
+    )?;
     let connector = transport::SiemConnector::new(config, &identity)?;
     shipper::run(
         shipper::Settings::new(&config.ship, &identity),

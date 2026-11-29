@@ -328,6 +328,8 @@ async fn run(config: Config, policy: PasswordPolicy) -> Result<()> {
     let identity = identity::load_or_create(&config.sensor.state_dir)?;
     if config.spool.share_with_group {
         identity::share_with_group(&config.sensor.state_dir)?;
+    } else {
+        identity::enforce_owner_only(&config.sensor.state_dir)?;
     }
     let sensor = config.sensor_info(identity.sensor_id);
     if identity.created {

@@ -39,6 +39,7 @@ pub const SCHEMA: &str = SCHEMA_VERSION;
 pub const JSON_SCHEMA_ID: &str =
     "https://github.com/FluffyHorizon1/chimera/blob/main/schemas/chimera.event.v1.schema.json";
 
+pub mod fs_perm;
 pub mod identity;
 pub mod siem_mapping;
 pub mod signing;

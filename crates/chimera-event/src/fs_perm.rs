@@ -1,0 +1,231 @@
+//! Owner-only storage on every supported platform (#21 spool, #80 state directory).
+//!
+//! - **Unix:** callers set POSIX modes (`0700` directories, `0600` files; `0750`/`0640` with `share_with_group`).
+//! - **Windows:** [`restrict_dir`] gives a directory a protected access control list (inheritance from the parent
+//!   removed) that grants full control only to the current account, `SYSTEM` and `Administrators`, inherited by
+//!   everything created in it. Existing entries are reset to inherit that list. It uses the system's own `icacls`
+//!   and `whoami` tools (by absolute path under `%SystemRoot%\System32`), because the workspace forbids `unsafe`
+//!   code and so cannot call the Win32 security API directly.
+
+use std::io;
+use std::path::Path;
+
+/// Restrict `dir` to the current account (see the module documentation). A no-op off Windows, where callers set
+/// POSIX modes instead.
+pub fn restrict_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        windows::restrict_dir(dir)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
+/// The trustees (SIDs or SDDL aliases) of the allow entries in an SDDL string's DACL, and whether the DACL is
+/// protected (`D:P...`). Exposed for tests on every platform.
+pub fn sddl_allow_trustees(sddl: &str) -> (bool, Vec<String>) {
+    let Some(dacl) = sddl.split_once("D:").map(|(_, d)| d) else {
+        return (false, Vec::new());
+    };
+    let flags_end = dacl.find('(').unwrap_or(dacl.len());
+    let protected = dacl[..flags_end].contains('P');
+    let trustees = dacl
+        .split('(')
+        .skip(1)
+        .filter_map(|ace| ace.split_once(')').map(|(a, _)| a))
+        .filter(|ace| ace.starts_with("A;"))
+        .filter_map(|ace| ace.rsplit(';').next().map(str::to_owned))
+        .collect();
+    (protected, trustees)
+}
+
+/// Whether an SDDL DACL grants access to nobody but `owner_sid`, `SYSTEM` and `Administrators`, and is protected
+/// (does not inherit from the parent): the state of a directory after [`restrict_dir`].
+pub fn sddl_is_owner_only(sddl: &str, owner_sid: &str) -> bool {
+    sddl_allow_trustees(sddl).0 && sddl_grants_only_owner(sddl, owner_sid)
+}
+
+/// Whether an SDDL DACL grants access to nobody but `owner_sid`, `SYSTEM` and `Administrators` (inherited entries
+/// included): the state of a file inside a restricted directory.
+pub fn sddl_grants_only_owner(sddl: &str, owner_sid: &str) -> bool {
+    let (_, trustees) = sddl_allow_trustees(sddl);
+    !trustees.is_empty()
+        && trustees.iter().all(|t| {
+            is_owner(t, owner_sid) || ["SY", "S-1-5-18", "BA", "S-1-5-32-544"].contains(&t.as_str())
+        })
+}
+
+/// Whether an SDDL trustee is `owner_sid`. SDDL writes some account SIDs as aliases: `LA` is the machine's built-in
+/// Administrator account (`S-1-5-21-…-500`) and `LG` its Guest account (`…-501`).
+fn is_owner(trustee: &str, owner_sid: &str) -> bool {
+    let local_rid =
+        |rid: &str| owner_sid.starts_with("S-1-5-21-") && owner_sid.rsplit('-').next() == Some(rid);
+    trustee == owner_sid
+        || (trustee == "LA" && local_rid("500"))
+        || (trustee == "LG" && local_rid("501"))
+}
+
+#[cfg(windows)]
+pub mod windows {
+    //! The Windows implementation, using `icacls.exe` and `whoami.exe` from `%SystemRoot%\System32`.
+
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    fn system32(tool: &str) -> PathBuf {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        PathBuf::from(root).join("System32").join(tool)
+    }
+
+    fn run(tool: &str, args: &[&std::ffi::OsStr]) -> io::Result<String> {
+        let out = Command::new(system32(tool)).args(args).output()?;
+        if !out.status.success() {
+            return Err(io::Error::other(format!(
+                "{tool} failed ({}): {}{}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout).trim(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// The current account's SID (`S-1-...`), from `whoami /user`.
+    pub fn current_user_sid() -> io::Result<String> {
+        let out = run(
+            "whoami.exe",
+            &[
+                "/user".as_ref(),
+                "/fo".as_ref(),
+                "csv".as_ref(),
+                "/nh".as_ref(),
+            ],
+        )?;
+        out.split(',')
+            .map(|f| f.trim().trim_matches('"'))
+            .find(|f| f.starts_with("S-1-"))
+            .map(str::to_owned)
+            .ok_or_else(|| io::Error::other(format!("whoami printed no SID: {out}")))
+    }
+
+    pub fn restrict_dir(dir: &Path) -> io::Result<()> {
+        let sid = current_user_sid()?;
+        let d = dir.as_os_str();
+        // 1. Drop explicit entries below and on `dir`, so everything inherits from `dir` alone.
+        run(
+            "icacls.exe",
+            &[
+                d,
+                "/reset".as_ref(),
+                "/T".as_ref(),
+                "/C".as_ref(),
+                "/Q".as_ref(),
+            ],
+        )?;
+        // 2. Stop inheriting from the parent and grant only this account, SYSTEM and Administrators.
+        let me = format!("*{sid}:(OI)(CI)F");
+        run(
+            "icacls.exe",
+            &[
+                d,
+                "/inheritance:r".as_ref(),
+                "/grant:r".as_ref(),
+                me.as_ref(),
+                "*S-1-5-18:(OI)(CI)F".as_ref(),
+                "*S-1-5-32-544:(OI)(CI)F".as_ref(),
+                "/Q".as_ref(),
+            ],
+        )?;
+        let sddl = sddl(dir)?;
+        if !super::sddl_is_owner_only(&sddl, &sid) {
+            return Err(io::Error::other(format!(
+                "{} is still accessible to other accounts after restricting it: {sddl}",
+                dir.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// The SDDL of `path`'s security descriptor, via `icacls /save` (a UTF-16LE file: name line, SDDL line).
+    pub fn sddl(path: &Path) -> io::Result<String> {
+        let parent = path.parent().unwrap_or(Path::new("."));
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("path has no file name"))?;
+        let tmp_dir = std::env::temp_dir();
+        let unique = format!(
+            "chimera-acl-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        );
+        let out = tmp_dir.join(unique);
+        let pattern = parent.join(name);
+        let result = run(
+            "icacls.exe",
+            &[
+                pattern.as_os_str(),
+                "/save".as_ref(),
+                out.as_os_str(),
+                "/Q".as_ref(),
+            ],
+        )
+        .and_then(|_| std::fs::read(&out));
+        let _ = std::fs::remove_file(&out);
+        let bytes = result?;
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        let text = String::from_utf16_lossy(&units);
+        text.lines()
+            .map(|l| l.trim_start_matches('\u{feff}').trim())
+            .find(|l| l.contains("D:"))
+            .map(str::to_owned)
+            .ok_or_else(|| io::Error::other(format!("no DACL in icacls output: {text}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_sddl_dacls() {
+        let me = "S-1-5-21-1-2-3-1001";
+        let ok = format!("O:BAG:SYD:PAI(A;OICI;FA;;;{me})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+        assert!(sddl_is_owner_only(&ok, me));
+        let (protected, trustees) = sddl_allow_trustees(&ok);
+        assert!(protected);
+        assert_eq!(trustees, [me, "SY", "BA"]);
+        for bad in [
+            format!("D:AI(A;OICI;FA;;;{me})"), // not protected: inherits from the parent
+            format!("D:PAI(A;OICI;FA;;;{me})(A;OICI;0x1200a9;;;BU)"), // Users can read
+            format!("D:P(A;;FA;;;{me})(A;;FR;;;WD)"), // Everyone
+            format!("D:P(A;;FA;;;{me})(A;;FR;;;AU)"), // Authenticated Users
+            "D:P".to_owned(),                  // no entries at all
+            "O:BA".to_owned(),                 // no DACL
+        ] {
+            assert!(!sddl_is_owner_only(&bad, me), "{bad}");
+        }
+        // The built-in Administrator account appears as the `LA` alias, and only matches that account.
+        let admin = "S-1-5-21-1-2-3-500";
+        let la = "D:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;LA)";
+        assert!(sddl_is_owner_only(la, admin));
+        assert!(!sddl_is_owner_only(la, me));
+        assert!(!sddl_is_owner_only("D:P(A;;FA;;;LG)", admin));
+        // Deny entries do not grant anything.
+        assert!(sddl_is_owner_only(
+            &format!("D:P(D;;FA;;;WD)(A;;FA;;;{me})"),
+            me
+        ));
+    }
+}
