@@ -51,6 +51,13 @@ pub fn sensor_id_path(state_dir: &Path) -> PathBuf {
 /// file exists but is unreadable, unsafe or corrupt.
 pub fn load(state_dir: &Path) -> Result<Option<Uuid>> {
     let path = sensor_id_path(state_dir);
+    // Checked before opening too, because Windows refuses to open a directory as a file ("access denied").
+    if std::fs::metadata(&path).is_ok_and(|m| !m.is_file()) {
+        bail!(
+            "sensor identity file {} is not a regular file",
+            path.display()
+        );
+    }
     let mut file = match File::open(&path) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
