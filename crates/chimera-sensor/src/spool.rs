@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use chimera_event::spool::cursor;
 use chimera_event::timestamp::today_utc;
-use chimera_event::{Event, MAX_EVENT_BYTES};
+use chimera_event::{Event, EventBody, MAX_EVENT_BYTES};
 use time::Date;
 use tokio::fs::{File, OpenOptions};
 use tokio::io::AsyncWriteExt;
@@ -37,6 +37,9 @@ pub struct SpoolStats {
     /// (#71). Never truncated: that would break the signature. The decoys bound their inputs so that this stays 0;
     /// alert on any increase.
     pub dropped_oversized: AtomicU64,
+    /// Oversized drops that could not be reported on their session's `session.end` (#86): the `session.end` was
+    /// itself dropped (oversized, unsignable or over the daily cap), or more than [`MAX_TRACKED_SESSIONS`] sessions had unreported drops at once. Local only.
+    pub oversized_unreported: AtomicU64,
     /// Spool files deleted by retention (any reason).
     pub retention_deleted_files: AtomicU64,
     /// Spool files the shipper had not finished with that were deleted anyway by the hard ceiling
@@ -432,6 +435,38 @@ impl OversizedLog {
     }
 }
 
+/// Most sessions whose oversized drops (#86) the writer remembers until their `session.end`. Bounds memory when
+/// sessions never end (for example a sensor stopped hard); further drops are counted in
+/// [`SpoolStats::oversized_unreported`].
+pub const MAX_TRACKED_SESSIONS: usize = 4096;
+
+/// Oversized drops (#71) per session, reported on that session's `session.end` as `events_dropped_oversized` (#86,
+/// PROVISIONAL pending SIEM agreement).
+#[derive(Default)]
+struct OversizedBySession {
+    counts: std::collections::HashMap<uuid::Uuid, u64>,
+}
+
+impl OversizedBySession {
+    /// Record one dropped event of `session`. `false` if it could not be tracked (table full).
+    fn record(&mut self, session: uuid::Uuid) -> bool {
+        if let Some(n) = self.counts.get_mut(&session) {
+            *n += 1;
+            return true;
+        }
+        if self.counts.len() >= MAX_TRACKED_SESSIONS {
+            return false;
+        }
+        self.counts.insert(session, 1);
+        true
+    }
+
+    /// The drops of `session` not yet reported, forgetting them.
+    fn take(&mut self, session: uuid::Uuid) -> u64 {
+        self.counts.remove(&session).unwrap_or(0)
+    }
+}
+
 /// `true` if a signed spool line (without its newline) is within the per-event limit the SIEM and the shipper
 /// enforce (#71).
 pub fn within_event_limit(line: &[u8]) -> bool {
@@ -450,7 +485,8 @@ struct Day {
 /// Every event is signed with `signer` (#57) as it is serialised; an event that cannot be signed is dropped and
 /// counted in [`SpoolStats::dropped_error`], never written unsigned. A signed line longer than `MAX_EVENT_BYTES` is
 /// dropped and counted in [`SpoolStats::dropped_oversized`] (#71), so the spool never holds a record the SIEM would
-/// reject; the limit is measured on the final signed line, signature included.
+/// reject; the limit is measured on the final signed line, signature included. The session's later `session.end` then
+/// reports how many of its events were dropped this way (`events_dropped_oversized`, #86), signed with it.
 pub async fn run_writer(
     config: SpoolConfig,
     mut rx: mpsc::Receiver<Event>,
@@ -462,6 +498,7 @@ pub async fn run_writer(
     let mut day: Option<Day> = None;
     let mut batch = Vec::with_capacity(256);
     let mut oversized = OversizedLog::default();
+    let mut oversized_by_session = OversizedBySession::default();
     // Retention runs at start-up, hourly, and whenever the UTC day rolls over, so an idle sensor still expires data.
     let mut retention_tick = tokio::time::interval(Duration::from_secs(3600));
     retention_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -493,23 +530,48 @@ pub async fn run_writer(
         };
 
         let mut buf = Vec::with_capacity(batch.len() * 512);
-        for event in batch.drain(..) {
+        for mut event in batch.drain(..) {
+            // #86: report this session's oversized drops on its session.end, before it is signed.
+            let reported = match &mut event.body {
+                EventBody::SessionEnd(end) => {
+                    end.events_dropped_oversized = oversized_by_session.take(event.session_id);
+                    Some(end.events_dropped_oversized)
+                }
+                _ => None,
+            };
             let mut line = match signer.sign_line(&event) {
                 Ok(line) => line,
                 Err(e) => {
                     tracing::error!(error = %format!("{e:#}"), kind = event.kind(), "could not sign event; dropped");
                     stats.dropped_error.fetch_add(1, Ordering::Relaxed);
+                    stats
+                        .oversized_unreported
+                        .fetch_add(reported.unwrap_or(0), Ordering::Relaxed);
                     continue;
                 }
             };
             if !within_event_limit(&line) {
                 stats.dropped_oversized.fetch_add(1, Ordering::Relaxed);
                 oversized.dropped(event.kind(), event.session_id, line.len());
+                let unreported = match reported {
+                    // The session.end itself is lost, and with it the drops it would have reported.
+                    Some(n) => n + 1,
+                    None if oversized_by_session.record(event.session_id) => 0,
+                    None => 1,
+                };
+                if unreported > 0 {
+                    stats
+                        .oversized_unreported
+                        .fetch_add(unreported, Ordering::Relaxed);
+                }
                 continue;
             }
             line.push(b'\n');
             if d.len + buf.len() as u64 + line.len() as u64 > config.max_daily_bytes {
                 stats.dropped_cap.fetch_add(1, Ordering::Relaxed);
+                stats
+                    .oversized_unreported
+                    .fetch_add(reported.unwrap_or(0), Ordering::Relaxed);
                 if !d.cap_warned {
                     tracing::warn!(
                         max_daily_bytes = config.max_daily_bytes,
@@ -538,6 +600,22 @@ pub async fn run_writer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #86: per-session drop tracking is bounded; a session's count is reported once and then forgotten.
+    #[test]
+    fn oversized_tracking_is_bounded_and_reported_once() {
+        let mut t = OversizedBySession::default();
+        let first = uuid::Uuid::now_v7();
+        assert!(t.record(first) && t.record(first));
+        for _ in 1..MAX_TRACKED_SESSIONS {
+            assert!(t.record(uuid::Uuid::now_v7()));
+        }
+        assert!(!t.record(uuid::Uuid::now_v7()), "table full");
+        assert!(t.record(first), "a tracked session still counts");
+        assert_eq!(t.take(first), 3);
+        assert_eq!(t.take(first), 0);
+        assert!(t.record(uuid::Uuid::now_v7()), "room again");
+    }
 
     /// #21: the spool directory and the spool files already in it get the configured modes at start-up.
     #[cfg(unix)]

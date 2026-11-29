@@ -298,6 +298,29 @@ fn corr_event_fields_follow_the_spec() {
     }
 }
 
+/// #86 (PROVISIONAL): a session.end's oversized-drop count reaches `detail` when it is not 0, and only then.
+#[test]
+fn session_end_detail_carries_oversized_drops_when_present() {
+    let mut seen = (false, false);
+    for event in golden_events() {
+        let EventBody::SessionEnd(end) = &event.body else {
+            continue;
+        };
+        let detail: Value = serde_json::from_str(&to_corr_event(&event, DEVICE_ID).detail).unwrap();
+        if end.events_dropped_oversized > 0 {
+            assert_eq!(
+                detail["events_dropped_oversized"],
+                end.events_dropped_oversized
+            );
+            seen.0 = true;
+        } else {
+            assert!(detail.get("events_dropped_oversized").is_none(), "{detail}");
+            seen.1 = true;
+        }
+    }
+    assert_eq!(seen, (true, true), "the golden records cover both cases");
+}
+
 #[test]
 fn lab_events_do_not_feed_correlation() {
     for (_, mut event) in examples() {

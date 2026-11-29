@@ -112,6 +112,7 @@ fn session_end(reason: EndReason, full: bool) -> SessionEnd {
             options_truncated: true,
         }),
         http: full.then_some(HttpSummary { requests: 2 }),
+        events_dropped_oversized: 0,
     }
 }
 
@@ -207,10 +208,17 @@ fn cases() -> Vec<(&'static str, Event)> {
         body: None,
         status: 404,
     }));
+    // Records added after the first release go last, so every earlier record keeps its event_id, seq and bytes;
+    // they are grouped with their kind below.
+    // #86 (PROVISIONAL, additive): a session.end reporting oversized drops.
+    bodies.push(EventBody::SessionEnd(SessionEnd {
+        events_dropped_oversized: 2,
+        ..session_end(EndReason::ClientClosed, false)
+    }));
 
     let ts = parse_rfc3339("2026-11-28T18:45:26.014Z").unwrap();
     let session = Uuid::parse_str("01a22379-f95c-710a-8918-45bbf10579c0").unwrap();
-    bodies
+    let mut out = bodies
         .into_iter()
         .enumerate()
         .map(|(i, body)| {
@@ -254,7 +262,10 @@ fn cases() -> Vec<(&'static str, Event)> {
             let kind = KINDS.iter().copied().find(|k| *k == event.kind()).unwrap();
             (kind, event)
         })
-        .collect()
+        .collect::<Vec<_>>();
+    // Stable: within a kind, records keep their order, so appended records come last in their file.
+    out.sort_by_key(|(kind, _)| KINDS.iter().position(|k| k == kind));
+    out
 }
 
 fn generated() -> BTreeMap<&'static str, String> {

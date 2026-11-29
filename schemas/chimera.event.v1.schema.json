@@ -574,6 +574,12 @@
           "minimum": 0,
           "type": "integer"
         },
+        "events_dropped_oversized": {
+          "description": "PROVISIONAL (#86, pending SIEM agreement): events of this session the sensor dropped because their signed\nline exceeded the 64 KiB per-event limit (#71). Omitted when 0. Set by the spool writer, which drops oversized\nevents whole (never truncated), so the SIEM sees the loss without the record.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "http": {
           "$ref": "#/$defs/HttpSummary",
           "description": "Present for HTTP sessions."
