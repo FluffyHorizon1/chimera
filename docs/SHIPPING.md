@@ -96,7 +96,10 @@ The shipper carries no severity: the SIEM assigns severity when it maps an event
 - **Retention.** Sensor retention does not consult the shipper's cursor. If shipping is down for longer than
   `retention_days`, unshipped files are deleted; the shipper logs and counts the gap.
 - **Sensor identity.** `device_id` is configured by hand; the mapping to `sensor_id` is #13.
-- **Planned schema fields.** A required `tenant` field and per-event signatures (#57) are planned in a separate
-  schema change. The shipper forwards records unchanged, so it needs no change to carry them.
+- **Schema fields `tenant` and `sig`.** The required `tenant` field and the per-event signature `sig` (specified in
+  [EVENT_SCHEMA.md](EVENT_SCHEMA.md#signatures-sig); signing itself is #57) pass through unchanged, because the
+  shipper forwards records as written; a test ships the signed test vectors and checks them byte for byte. The one
+  rewrite the shipper makes, legacy `omit` to `none`, would invalidate a signature, but it applies only to records
+  from builds that predate signing: signing sensors write `none`.
 - **TLS options not mirrored.** The SIEM agent's CRL and OCSP-stapling options are not implemented; certificate
   pinning (`cert_pin_sha256`) and server-name checking are.

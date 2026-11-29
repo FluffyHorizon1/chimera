@@ -20,6 +20,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 const T: Duration = Duration::from_secs(10);
+const TENANT: &str = "test-tenant";
 
 struct Harness {
     addr: std::net::SocketAddr,
@@ -51,7 +52,14 @@ async fn start(config: HttpConfig, mode: PasswordMode) -> Harness {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (sink, events) = EventSink::channel(1024);
-    let decoy = Arc::new(HttpDecoy::new(config, sensor(), mode, 4096, sink));
+    let decoy = Arc::new(HttpDecoy::new(
+        config,
+        TENANT.into(),
+        sensor(),
+        mode,
+        4096,
+        sink,
+    ));
     let (stop, stop_rx) = watch::channel(false);
     let server = tokio::spawn(decoy.serve(listener, stop_rx));
     Harness {

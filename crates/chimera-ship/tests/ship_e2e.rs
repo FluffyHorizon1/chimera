@@ -288,3 +288,40 @@ async fn batches_split_at_256_kib_with_64_kib_records() {
     );
     assert_eq!(siem.state.records(), lines);
 }
+
+#[tokio::test]
+async fn tenant_and_sig_pass_through_unchanged() {
+    // The signed records from the published test vectors, exactly as a signing sensor would spool them (#57).
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../schemas/test-vectors/chimera.event.v1.sig.json"
+    ))
+    .unwrap();
+    let vectors = vectors["vectors"].as_array().unwrap();
+    let mut lines: Vec<String> = vectors
+        .iter()
+        .map(|v| v["signed_event_line"].as_str().unwrap().to_owned())
+        .collect();
+    lines.push(event_line(9));
+    let pki = Pki::generate();
+    let siem = MockSiem::start(&pki).await;
+    let work = tempfile::tempdir().unwrap();
+    let spool = work.path().join("spool");
+    append(&spool, DAY1, &lines);
+
+    let run = start(siem.config(&pki, spool, work.path().join("state")));
+    assert!(wait_until(10, || siem.state.records().len() >= lines.len()).await);
+    run.stop().await;
+
+    let got = siem.state.records();
+    assert_eq!(got, lines, "records must reach the SIEM byte for byte");
+    for (record, vector) in got.iter().zip(vectors) {
+        let v: serde_json::Value = serde_json::from_str(record).unwrap();
+        assert_eq!(v["tenant"], vector["signed_event"]["tenant"]);
+        assert_eq!(v["sig"], vector["signed_event"]["sig"]);
+        // What the SIEM would verify is still exactly what was signed.
+        assert_eq!(
+            chimera_event::canonical::signing_input_str(record).unwrap(),
+            vector["canonical"].as_str().unwrap().as_bytes()
+        );
+    }
+}

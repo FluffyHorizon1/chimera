@@ -317,6 +317,8 @@ pub fn event_line(seq: u32) -> String {
     ))
     .unwrap();
     v["event_id"] = uuid::Uuid::now_v7().to_string().into();
+    // The example is signed; changing event_id would leave a stale signature, so send it unsigned.
+    v.as_object_mut().unwrap().remove("sig");
     v["seq"] = seq.into();
     serde_json::to_string(&v).unwrap()
 }

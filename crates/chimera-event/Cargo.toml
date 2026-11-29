@@ -18,4 +18,8 @@ serde_json = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+base64 = { workspace = true }
 boon = { workspace = true }
+# Test-only: produces and checks the signature test vectors. Signing in the sensor is #57.
+ed25519-dalek = { workspace = true }
+sha2 = { workspace = true }

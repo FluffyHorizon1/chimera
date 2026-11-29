@@ -258,6 +258,7 @@ fn built_events() -> Vec<Event> {
         .enumerate()
         .map(|(seq, body)| {
             Event::new(
+                "scs".into(),
                 sensor(),
                 session,
                 seq as u32,
@@ -373,6 +374,55 @@ fn schema_rejects_what_the_encoding_forbids() {
             "bad sensor_id",
             Box::new(|v| v["sensor"]["sensor_id"] = "has space".into()),
         ),
+        (
+            "missing tenant",
+            Box::new(|v| {
+                v.as_object_mut().unwrap().remove("tenant");
+            }),
+        ),
+        ("empty tenant", Box::new(|v| v["tenant"] = "".into())),
+        ("uppercase tenant", Box::new(|v| v["tenant"] = "SCS".into())),
+        (
+            "tenant with dot",
+            Box::new(|v| v["tenant"] = "scs.lab".into()),
+        ),
+        (
+            "tenant ends in hyphen",
+            Box::new(|v| v["tenant"] = "scs-".into()),
+        ),
+        (
+            "tenant too long",
+            Box::new(|v| v["tenant"] = "a".repeat(64).into()),
+        ),
+        (
+            "production without sig",
+            Box::new(|v| {
+                v["sensor"]["environment"] = "production".into();
+                v.as_object_mut().unwrap().remove("sig");
+            }),
+        ),
+        (
+            "unknown sig alg",
+            Box::new(|v| v["sig"]["alg"] = "rsa".into()),
+        ),
+        (
+            "padded sig value",
+            Box::new(|v| {
+                let value = v["sig"]["value"].as_str().unwrap()[..84].to_owned() + "==";
+                v["sig"]["value"] = value.into();
+            }),
+        ),
+        (
+            "standard-alphabet sig value",
+            Box::new(|v| v["sig"]["value"] = "+".repeat(86).into()),
+        ),
+        (
+            "sig without key_id",
+            Box::new(|v| {
+                v["sig"].as_object_mut().unwrap().remove("key_id");
+            }),
+        ),
+        ("null sig", Box::new(|v| v["sig"] = Value::Null)),
     ];
     for (name, mutate) in cases {
         let mut v = auth_example();
@@ -434,4 +484,36 @@ fn legacy_omit_mode_is_read_as_none() {
 #[test]
 fn siem_message_type_is_0x0d() {
     assert_eq!(MSG_DECEPTION, 0x0D);
+}
+
+#[test]
+fn sig_is_required_for_production_events_only() {
+    let validator = Validator::new();
+    // Lab events may be unsigned (the sensor does not sign until #57) or signed.
+    let mut lab = auth_example();
+    validator.check(&lab).unwrap();
+    lab.as_object_mut().unwrap().remove("sig");
+    validator.check(&lab).unwrap();
+    // Production events must carry a well-formed sig.
+    let mut production = auth_example();
+    production["sensor"]["environment"] = "production".into();
+    validator.check(&production).unwrap();
+    production.as_object_mut().unwrap().remove("sig");
+    assert!(validator.check(&production).is_err());
+}
+
+#[test]
+fn signature_test_vectors_validate() {
+    let validator = Validator::new();
+    let file = read_json(&schemas_dir().join("test-vectors/chimera.event.v1.sig.json"));
+    for v in file["vectors"].as_array().unwrap() {
+        let name = v["name"].as_str().unwrap();
+        validator
+            .check(&v["signed_event"])
+            .unwrap_or_else(|e| panic!("vector {name}: {e}"));
+        let line = v["signed_event_line"].as_str().unwrap();
+        validator
+            .check(&serde_json::from_str(line).unwrap())
+            .unwrap_or_else(|e| panic!("vector {name}: {e}"));
+    }
 }

@@ -598,6 +598,44 @@
       ],
       "type": "object"
     },
+    "Signature": {
+      "description": "Per-event signature (`sig`) by the sensor's own key, on top of the transport's mutual TLS and HMAC.\n\n`value` is the signature over the *signing input*: the RFC 8785 (JCS) canonical JSON of the whole event object\nwith its top-level `sig` member removed, unknown fields included ([`canonical::signing_input`]). Verifiers compute\nit from the received JSON text, never from a re-serialised typed [`Event`] (which drops unknown fields).\n`alg` and `key_id` are not covered: the verifier looks the public key up by `key_id`, and must reject the event if\nthat key is not enrolled for `sensor.sensor_id`. The full rules are in `docs/EVENT_SCHEMA.md`. Signing and key\nlifecycle are #57. PROVISIONAL.",
+      "properties": {
+        "alg": {
+          "$ref": "#/$defs/SignatureAlg"
+        },
+        "key_id": {
+          "description": "Identifier of the sensor's signing key, assigned at enrolment (#57). An opaque label, never key material.\nThe SIEM's key registry binds each `key_id` to exactly one `sensor_id` (#13).",
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9._:-]+$",
+          "type": "string"
+        },
+        "value": {
+          "description": "The 64-byte Ed25519 signature, base64url without padding (RFC 4648 section 5): exactly 86 characters.",
+          "maxLength": 86,
+          "minLength": 86,
+          "pattern": "^[A-Za-z0-9_-]{86}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "alg",
+        "key_id",
+        "value"
+      ],
+      "type": "object"
+    },
+    "SignatureAlg": {
+      "description": "Signature algorithm of a [`Signature`]. New values are additive. PROVISIONAL.",
+      "oneOf": [
+        {
+          "const": "ed25519",
+          "description": "Ed25519 (RFC 8032), pure: the signing input is signed directly, with no pre-hash and no context.",
+          "type": "string"
+        }
+      ]
+    },
     "TelnetCommand": {
       "description": "PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
       "enum": [
@@ -661,6 +699,32 @@
   },
   "$id": "https://github.com/FluffyHorizon1/chimera/blob/main/schemas/chimera.event.v1.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "sensor": {
+            "properties": {
+              "environment": {
+                "const": "production"
+              }
+            },
+            "required": [
+              "environment"
+            ]
+          }
+        },
+        "required": [
+          "sensor"
+        ]
+      },
+      "then": {
+        "required": [
+          "sig"
+        ]
+      }
+    }
+  ],
   "description": "One Chimera decoy event (PROVISIONAL).",
   "oneOf": [
     {
@@ -778,9 +842,20 @@
       "format": "uuid",
       "type": "string"
     },
+    "sig": {
+      "$ref": "#/$defs/Signature",
+      "description": "Per-event, per-sensor signature ([`Signature`]). Required for `production` events before production ingest\n(the JSON Schema enforces this); optional for `lab` events. The sensor does not sign yet (#57), so it emits\nnone. PROVISIONAL."
+    },
     "src": {
       "$ref": "#/$defs/Endpoint",
       "description": "The remote peer (the attacker, as seen by the sensor). Personal data."
+    },
+    "tenant": {
+      "description": "SIEM tenant the event belongs to (operator-assigned). Required. A lowercase slug: see [`TENANT_PATTERN`] and\n[`is_valid_tenant`]. PROVISIONAL.",
+      "maxLength": 63,
+      "minLength": 1,
+      "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+      "type": "string"
     },
     "ts": {
       "description": "When the sensor observed the event: RFC 3339, UTC (`Z`). Producers write millisecond precision; readers\naccept any fractional precision.",
@@ -793,6 +868,7 @@
     "schema",
     "event_id",
     "ts",
+    "tenant",
     "sensor",
     "session_id",
     "seq",

@@ -1,11 +1,15 @@
 # Example chimera-sensor configuration. Copy to chimera.toml (git-ignored) and edit.
-# Every setting below except sensor_id and deployment_id is optional and shows its default.
+# Every setting below except sensor_id, deployment_id and tenant is optional and shows its default.
 
 [sensor]
 sensor_id = "lab-sensor-01"
 deployment_id = "scs-lab"
+# Required. SIEM tenant written into every event: 1-63 characters of a-z, 0-9 and "-",
+# starting and ending with a letter or digit (docs/EVENT_SCHEMA.md).
+tenant = "scs"
 # "lab" (default) or "production". Only production events are eligible as training data,
-# so leave this as "lab" for development, tests and demonstrations.
+# so leave this as "lab" for development, tests and demonstrations. "production" is refused
+# until the sensor signs events (issue #57): the SIEM requires signed production events.
 environment = "lab"
 queue_capacity = 4096
 

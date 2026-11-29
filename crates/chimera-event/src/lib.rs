@@ -63,6 +63,34 @@ pub const MSG_DECEPTION: u8 = 0x0D;
 /// records.
 pub const MAX_EVENT_BYTES: usize = 64 * 1024;
 
+/// Maximum length of [`Event::tenant`], in bytes (the length of a DNS label). PROVISIONAL.
+pub const TENANT_MAX_LEN: usize = 63;
+
+/// Pattern of [`Event::tenant`]: a lowercase slug of ASCII letters, digits and hyphens, 1 to [`TENANT_MAX_LEN`]
+/// characters, starting and ending with a letter or digit. PROVISIONAL.
+pub const TENANT_PATTERN: &str = r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$";
+
+/// Whether `tenant` matches [`TENANT_PATTERN`]. Producers must only emit tenants for which this is `true`.
+pub fn is_valid_tenant(tenant: &str) -> bool {
+    let bytes = tenant.as_bytes();
+    let edge = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    match (bytes.first(), bytes.last()) {
+        (Some(first), Some(last)) => {
+            bytes.len() <= TENANT_MAX_LEN
+                && edge(first)
+                && edge(last)
+                && bytes.iter().all(|b| edge(b) || *b == b'-')
+        }
+        _ => false,
+    }
+}
+
+/// Value of [`Signature::alg`] for Ed25519 (RFC 8032, pure Ed25519, no pre-hash, no context).
+pub const SIG_ALG_ED25519: &str = "ed25519";
+
+/// Length of [`Signature::value`]: a 64-byte Ed25519 signature in unpadded base64url is 86 characters.
+pub const SIG_VALUE_LEN: usize = 86;
+
 /// Naming of the sensor's local JSON Lines spool files, shared by the spool writer (`chimera-sensor`) and the shipper
 /// (`chimera-ship`) so neither depends on the other. Pure functions, no I/O.
 pub mod spool {
@@ -186,7 +214,14 @@ impl From<SocketAddr> for Endpoint {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[schemars(
     title = "chimera.event/1",
-    description = "One Chimera decoy event (PROVISIONAL)."
+    description = "One Chimera decoy event (PROVISIONAL).",
+    extend("allOf" = [{
+        "if": {
+            "properties": {"sensor": {"properties": {"environment": {"const": "production"}}, "required": ["environment"]}},
+            "required": ["sensor"]
+        },
+        "then": {"required": ["sig"]}
+    }])
 )]
 pub struct Event {
     /// Always [`SCHEMA_VERSION`] for events produced by this version.
@@ -199,6 +234,13 @@ pub struct Event {
     #[serde(serialize_with = "ts_ser", deserialize_with = "ts_de")]
     #[schemars(schema_with = "ts_schema")]
     pub ts: DateTime<Utc>,
+    /// SIEM tenant the event belongs to (operator-assigned). Required. A lowercase slug: see [`TENANT_PATTERN`] and
+    /// [`is_valid_tenant`]. PROVISIONAL.
+    #[schemars(
+        length(min = 1, max = 63),
+        regex(pattern = r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+    )]
+    pub tenant: String,
     pub sensor: SensorInfo,
     /// Groups all events of one connection (UUIDv7).
     pub session_id: Uuid,
@@ -210,11 +252,17 @@ pub struct Event {
     pub dst: Endpoint,
     #[serde(flatten)]
     pub body: EventBody,
+    /// Per-event, per-sensor signature ([`Signature`]). Required for `production` events before production ingest
+    /// (the JSON Schema enforces this); optional for `lab` events. The sensor does not sign yet (#57), so it emits
+    /// none. PROVISIONAL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sig: Option<Signature>,
 }
 
 impl Event {
-    /// Build an event stamped with the current time (millisecond precision) and a fresh identifier.
+    /// Build an unsigned event stamped with the current time (millisecond precision) and a fresh identifier.
     pub fn new(
+        tenant: String,
         sensor: SensorInfo,
         session_id: Uuid,
         seq: u32,
@@ -226,12 +274,14 @@ impl Event {
             schema: SCHEMA_VERSION.to_owned(),
             event_id: Uuid::now_v7(),
             ts: Utc::now().trunc_subsecs(3),
+            tenant,
             sensor,
             session_id,
             seq,
             src,
             dst,
             body,
+            sig: None,
         }
     }
 
@@ -257,6 +307,246 @@ impl Event {
     /// The `kind` string of the body, as it appears on the wire.
     pub fn kind(&self) -> &'static str {
         self.body.kind()
+    }
+}
+
+/// Signature algorithm of a [`Signature`]. New values are additive. PROVISIONAL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SignatureAlg {
+    /// Ed25519 (RFC 8032), pure: the signing input is signed directly, with no pre-hash and no context.
+    Ed25519,
+}
+
+/// Per-event signature (`sig`) by the sensor's own key, on top of the transport's mutual TLS and HMAC.
+///
+/// `value` is the signature over the *signing input*: the RFC 8785 (JCS) canonical JSON of the whole event object
+/// with its top-level `sig` member removed, unknown fields included ([`canonical::signing_input`]). Verifiers compute
+/// it from the received JSON text, never from a re-serialised typed [`Event`] (which drops unknown fields).
+/// `alg` and `key_id` are not covered: the verifier looks the public key up by `key_id`, and must reject the event if
+/// that key is not enrolled for `sensor.sensor_id`. The full rules are in `docs/EVENT_SCHEMA.md`. Signing and key
+/// lifecycle are #57. PROVISIONAL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Signature {
+    pub alg: SignatureAlg,
+    /// Identifier of the sensor's signing key, assigned at enrolment (#57). An opaque label, never key material.
+    /// The SIEM's key registry binds each `key_id` to exactly one `sensor_id` (#13).
+    #[schemars(length(min = 1, max = 128), regex(pattern = r"^[A-Za-z0-9._:-]+$"))]
+    pub key_id: String,
+    /// The 64-byte Ed25519 signature, base64url without padding (RFC 4648 section 5): exactly 86 characters.
+    #[schemars(length(min = 86, max = 86), regex(pattern = r"^[A-Za-z0-9_-]{86}$"))]
+    pub value: String,
+}
+
+/// RFC 8785 JSON Canonicalization Scheme (JCS), restricted to the JSON that `chimera.event/1` uses, and the
+/// signing input of a [`Signature`]. Pure functions, no I/O and no cryptography. PROVISIONAL.
+///
+/// Restriction: every number must be an integer with magnitude at most 2^53 - 1 (the I-JSON safe range), written
+/// without fraction, exponent or minus zero. For such numbers RFC 8785's ECMAScript number formatting is the plain decimal
+/// integer, so this is exact JCS for every record it accepts. Records with any other number, or with duplicate
+/// member names, are refused ([`CanonicalError`]): they cannot be signed, and verifiers reject them.
+pub mod canonical {
+    use std::collections::BTreeMap;
+    use std::fmt;
+
+    use serde::Deserialize;
+    use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
+    use serde_json::{Map, Value};
+
+    /// Largest integer magnitude accepted (2^53 - 1).
+    pub const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+    /// Why a record cannot be canonicalised.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum CanonicalError {
+        /// Not valid JSON (with the parser's message).
+        Json(String),
+        /// The same member name appears twice in one object (I-JSON, RFC 7493).
+        DuplicateKey(String),
+        /// A number that is not an integer within +/-(2^53 - 1).
+        UnsupportedNumber(String),
+        /// The signing input of an event must be a JSON object.
+        NotAnObject,
+    }
+
+    impl fmt::Display for CanonicalError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::Json(e) => write!(f, "not valid JSON: {e}"),
+                Self::DuplicateKey(k) => write!(f, "duplicate member name {k:?}"),
+                Self::UnsupportedNumber(n) => {
+                    write!(f, "number {n} is not an integer within +/-(2^53 - 1)")
+                }
+                Self::NotAnObject => write!(f, "an event must be a JSON object"),
+            }
+        }
+    }
+
+    impl std::error::Error for CanonicalError {}
+
+    /// Parse JSON text, refusing duplicate member names (which [`serde_json::Value`] would silently collapse).
+    pub fn parse_strict(text: &str) -> Result<Value, CanonicalError> {
+        let mut de = serde_json::Deserializer::from_str(text);
+        let value = Strict::deserialize(&mut de).map_err(|e| {
+            let msg = e.to_string();
+            match msg.strip_prefix(DUPLICATE) {
+                Some(rest) => CanonicalError::DuplicateKey(
+                    rest.split(" at line ").next().unwrap_or(rest).to_owned(),
+                ),
+                None => CanonicalError::Json(msg),
+            }
+        })?;
+        de.end().map_err(|e| CanonicalError::Json(e.to_string()))?;
+        Ok(value.0)
+    }
+
+    /// The RFC 8785 canonical form of `value`, as UTF-8.
+    pub fn canonicalize(value: &Value) -> Result<String, CanonicalError> {
+        let mut out = String::new();
+        write_value(value, &mut out)?;
+        Ok(out)
+    }
+
+    /// The signing input of an event: the canonical form of the event object with its top-level `sig` removed.
+    pub fn signing_input(event: &Value) -> Result<Vec<u8>, CanonicalError> {
+        let Value::Object(map) = event else {
+            return Err(CanonicalError::NotAnObject);
+        };
+        let mut unsigned = map.clone();
+        unsigned.remove("sig");
+        Ok(canonicalize(&Value::Object(unsigned))?.into_bytes())
+    }
+
+    /// The signing input of an event given as JSON text (one JSON Lines record), parsed strictly.
+    pub fn signing_input_str(event: &str) -> Result<Vec<u8>, CanonicalError> {
+        signing_input(&parse_strict(event)?)
+    }
+
+    fn write_value(value: &Value, out: &mut String) -> Result<(), CanonicalError> {
+        match value {
+            Value::Null => out.push_str("null"),
+            Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Value::Number(n) => {
+                let ok = n.as_u64().is_some_and(|u| u <= MAX_SAFE_INTEGER)
+                    || n.as_i64()
+                        .is_some_and(|i| i.unsigned_abs() <= MAX_SAFE_INTEGER);
+                if !ok {
+                    return Err(CanonicalError::UnsupportedNumber(n.to_string()));
+                }
+                out.push_str(&n.to_string());
+            }
+            Value::String(s) => write_string(s, out),
+            Value::Array(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_value(item, out)?;
+                }
+                out.push(']');
+            }
+            Value::Object(map) => write_object(map, out)?,
+        }
+        Ok(())
+    }
+
+    fn write_object(map: &Map<String, Value>, out: &mut String) -> Result<(), CanonicalError> {
+        // RFC 8785 section 3.2.3: members sorted by their names as arrays of UTF-16 code units.
+        let mut members: Vec<(&String, &Value)> = map.iter().collect();
+        members.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+        out.push('{');
+        for (i, (key, value)) in members.into_iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            write_string(key, out);
+            out.push(':');
+            write_value(value, out)?;
+        }
+        out.push('}');
+        Ok(())
+    }
+
+    /// RFC 8785 section 3.2.2.2: escape `"`, `\\` and U+0000..U+001F only, using the short forms where JSON has them
+    /// and lowercase `\u00xx` otherwise; every other character is written as UTF-8.
+    fn write_string(s: &str, out: &mut String) {
+        out.push('"');
+        for c in s.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\u{08}' => out.push_str("\\b"),
+                '\t' => out.push_str("\\t"),
+                '\n' => out.push_str("\\n"),
+                '\u{0c}' => out.push_str("\\f"),
+                '\r' => out.push_str("\\r"),
+                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+
+    const DUPLICATE: &str = "duplicate member name ";
+
+    /// A [`Value`] deserialised with duplicate member names rejected.
+    struct Strict(Value);
+
+    impl<'de> Deserialize<'de> for Strict {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_any(StrictVisitor).map(Strict)
+        }
+    }
+
+    struct StrictVisitor;
+
+    impl<'de> Visitor<'de> for StrictVisitor {
+        type Value = Value;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a JSON value")
+        }
+        fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+            Ok(Value::Bool(v))
+        }
+        fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+            Ok(Value::from(v))
+        }
+        fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+            Ok(Value::from(v))
+        }
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<Value, E> {
+            serde_json::Number::from_f64(v)
+                .map(Value::Number)
+                .ok_or_else(|| E::custom("non-finite number"))
+        }
+        fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+            Ok(Value::String(v.to_owned()))
+        }
+        fn visit_string<E>(self, v: String) -> Result<Value, E> {
+            Ok(Value::String(v))
+        }
+        fn visit_unit<E>(self) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+            let mut items = Vec::new();
+            while let Some(Strict(item)) = seq.next_element()? {
+                items.push(item);
+            }
+            Ok(Value::Array(items))
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Value, A::Error> {
+            let mut seen = BTreeMap::new();
+            while let Some(key) = access.next_key::<String>()? {
+                let Strict(value) = access.next_value()?;
+                if seen.insert(key.clone(), value).is_some() {
+                    return Err(de::Error::custom(format!("{DUPLICATE}{key:?}")));
+                }
+            }
+            Ok(Value::Object(seen.into_iter().collect()))
+        }
     }
 }
 
@@ -691,6 +981,7 @@ mod tests {
 
     fn auth_event() -> Event {
         Event::new(
+            "test-tenant".into(),
             sensor(),
             Uuid::now_v7(),
             1,
@@ -770,6 +1061,7 @@ mod tests {
     #[test]
     fn session_end_round_trips() {
         let event = Event::new(
+            "test-tenant".into(),
             sensor(),
             Uuid::now_v7(),
             3,
@@ -803,5 +1095,123 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(v["data"]["reason"], "max_attempts");
         assert_eq!(v["data"]["telnet"]["options"][0]["command"], "will");
+    }
+
+    #[test]
+    fn tenant_validation_matches_the_pattern() {
+        for ok in [
+            "a",
+            "scs",
+            "scs-lab",
+            "client-01",
+            "0",
+            &"a".repeat(TENANT_MAX_LEN),
+        ] {
+            assert!(is_valid_tenant(ok), "{ok:?}");
+        }
+        for bad in [
+            "",
+            "-a",
+            "a-",
+            "Scs",
+            "scs_lab",
+            "scs.lab",
+            "scs lab",
+            "é",
+            &"a".repeat(TENANT_MAX_LEN + 1),
+        ] {
+            assert!(!is_valid_tenant(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn sig_is_omitted_when_absent_and_round_trips_when_present() {
+        let mut event = auth_event();
+        let v = serde_json::to_value(&event).unwrap();
+        assert_eq!(v["tenant"], "test-tenant");
+        assert!(v.get("sig").is_none());
+        event.sig = Some(Signature {
+            alg: SignatureAlg::Ed25519,
+            key_id: "test-only-k1".into(),
+            value: "A".repeat(SIG_VALUE_LEN),
+        });
+        let line = serde_json::to_string(&event).unwrap();
+        let back: Event = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, event);
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["sig"]["alg"], SIG_ALG_ED25519);
+    }
+
+    mod jcs {
+        use super::super::canonical::{
+            CanonicalError, canonicalize, parse_strict, signing_input_str,
+        };
+
+        fn canon(text: &str) -> Result<String, CanonicalError> {
+            canonicalize(&parse_strict(text)?)
+        }
+
+        #[test]
+        fn sorts_members_by_utf16_code_units_recursively() {
+            // U+20AC < U+1F600 (UTF-16 D83D DE00) < U+FB00 in UTF-16 order; UTF-8 byte order would differ.
+            let text = "{\"\u{fb00}\":3,\"\u{1f600}\":2,\"\u{20ac}\":1,\"b\":{\"z\":[{\"y\":1,\"x\":2}],\"a\":null},\"a\":true}";
+            assert_eq!(
+                canon(text).unwrap(),
+                "{\"a\":true,\"b\":{\"a\":null,\"z\":[{\"x\":2,\"y\":1}]},\"\u{20ac}\":1,\"\u{1f600}\":2,\"\u{fb00}\":3}"
+            );
+        }
+
+        #[test]
+        fn escapes_only_what_rfc_8785_escapes() {
+            let text = r#"["\u0000\u0008\u0009\u000a\u000c\u000d\u001f\u007f", "\"\\/", "\u00e9\u20ac\ud83d\ude00", "<script>"]"#;
+            assert_eq!(
+                canon(text).unwrap(),
+                "[\"\\u0000\\b\\t\\n\\f\\r\\u001f\u{7f}\",\"\\\"\\\\/\",\"\u{e9}\u{20ac}\u{1f600}\",\"<script>\"]"
+            );
+        }
+
+        #[test]
+        fn writes_integers_plainly_and_refuses_other_numbers() {
+            assert_eq!(
+                canon("[0,-1,9007199254740991,-9007199254740991]").unwrap(),
+                "[0,-1,9007199254740991,-9007199254740991]"
+            );
+            for bad in [
+                "[-0]",
+                "[9007199254740992]",
+                "[-9007199254740992]",
+                "[1.5]",
+                "[1.0]",
+                "[1e3]",
+                "[18446744073709551616]",
+            ] {
+                assert!(
+                    matches!(canon(bad), Err(CanonicalError::UnsupportedNumber(_))),
+                    "{bad}"
+                );
+            }
+        }
+
+        #[test]
+        fn refuses_duplicate_member_names_at_any_depth() {
+            for bad in [r#"{"a":1,"a":2}"#, r#"{"x":{"sig":1,"sig":2}}"#] {
+                assert!(
+                    matches!(parse_strict(bad), Err(CanonicalError::DuplicateKey(ref k)) if k.contains("\"")),
+                    "{bad}: {:?}",
+                    parse_strict(bad)
+                );
+            }
+            assert!(matches!(parse_strict("{} x"), Err(CanonicalError::Json(_))));
+        }
+
+        #[test]
+        fn signing_input_drops_only_the_top_level_sig() {
+            let text = r#"{"sig":{"value":"x"},"b":{"sig":1},"a":1}"#;
+            assert_eq!(
+                signing_input_str(text).unwrap(),
+                br#"{"a":1,"b":{"sig":1}}"#.to_vec()
+            );
+            assert_eq!(signing_input_str("[]"), Err(CanonicalError::NotAnObject));
+        }
     }
 }
