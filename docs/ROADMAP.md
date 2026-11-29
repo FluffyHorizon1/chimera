@@ -193,6 +193,8 @@ Goal: a published, machine-checkable schema and an agreed, authenticated path in
   **Done (#57, PR #76).** Production ingest now waits only on SIEM-side verification, key store and tenant binding.
 - Shipper design and first implementation (`chimera-ship`): batched, sequenced, resumable, mTLS (after the transport
   decision). **Done (#14, PR #87):** the shipper skips and counts unsigned or malformed-signature production records.
+- Read-level delivery confirmation for 0x0D is accepted (the SIEM has read the batch, not necessarily ingested it).
+  **Done (#64, PR #114).**
 - Shipping-aware spool retention: when `[spool] ship_state_dir` is set, expiry waits for the shipper cursor, with a
   hard disk-safety ceiling. **Done (#62, PR #66).**
 - 64 KiB per-event limit enforced on the signed line: oversized events are dropped and counted, never truncated.
@@ -215,7 +217,12 @@ Issues: #15–#24 (label `M2 Decoy hardening & isolation`).
   [Synthetic data only](../CONTRIBUTING.md#synthetic-data-only), a start-up persona check, and a repo-wide
   scan for secrets and real IPs/emails.
 - Review input validation and resource bounds in the Telnet and HTTP parsers. **Done (#20, PR #101).**
-- Review spool storage permissions and handling on all supported platforms.
+- Review spool storage permissions and handling on all supported platforms. **Done (#21, PR #116).**
+- Review state directory permissions on all supported platforms. **Done (#80, PR #116):** Unix repairs readable
+  state to 0700/0600 and refuses world-writable directories; Windows sets owner-only ACLs. Separate Windows
+  accounts need `share_with_group` and manual grants ([DEPLOYMENT.md](DEPLOYMENT.md)).
+- Shipper TLS: optional certificate revocation checking via `[siem] crl_file`, reloaded on each connect and
+  fail-closed. **Done (#63, PR #115):** [ADR 0004](adr/0004-shipper-revocation.md). An expired CRL stops shipping.
 - SSH auth-only decoy.
 - Decoy profiles and fingerprint resistance.
 - Default credential capture: keyed hash by default, `plain` only by explicit opt-in. **Done (#24, PR #68).**
