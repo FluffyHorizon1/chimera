@@ -36,3 +36,20 @@ max_sessions_per_source = 4
 max_line_bytes = 256
 max_session_bytes = 16384
 failure_delay_ms = 1000
+
+[http]
+# Loopback by default. Do not expose the decoy without following docs/DESIGN.md section 7.
+listen = "127.0.0.1:8080"
+profile = "generic-router-admin"
+server_header = "httpd"
+title = "Router Login"
+max_requests = 8
+idle_timeout_secs = 15
+session_timeout_secs = 60
+max_sessions = 256
+max_sessions_per_source = 8
+max_head_bytes = 8192
+max_headers = 64
+max_body_bytes = 8192
+max_session_bytes = 65536
+failure_delay_ms = 500
