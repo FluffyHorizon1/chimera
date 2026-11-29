@@ -1,0 +1,71 @@
+# Chimera shipper: hardened systemd unit (#17). See docs/DEPLOYMENT.md and docs/SHIPPING.md.
+#
+# Install: the binary at /usr/local/bin/chimera-ship, the configuration at /etc/chimera/chimera-ship.toml
+# (root:chimera-ship 0640), the TLS client key and certificate under /etc/chimera/ship/ (chimera-ship, key 0600),
+# and the accounts from chimera.sysusers.conf. In chimera-ship.toml set:
+#   [ship] spool_dir = "/var/lib/chimera-sensor/spool", sensor_state_dir = "/var/lib/chimera-sensor/state",
+#          state_dir = "/var/lib/chimera-ship", share_with_group = true
+# The shipper reads the spool and sensor-id through its membership of chimera-sensor (the sensor sets
+# [spool] share_with_group = true); the sensor's signing key and capture key stay unreadable to it.
+
+[Unit]
+Description=Chimera shipper (spool to SIEM, outbound only)
+Documentation=https://github.com/FluffyHorizon1/chimera/blob/main/docs/DEPLOYMENT.md
+Wants=network-online.target
+After=network-online.target chimera-sensor.service
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/chimera-ship run --config /etc/chimera/chimera-ship.toml
+Restart=on-failure
+RestartSec=10s
+
+User=chimera-ship
+Group=chimera-ship
+SupplementaryGroups=chimera-sensor
+
+# The only writable path: /var/lib/chimera-ship (the cursor). The spool and sensor state are read-only here.
+StateDirectory=chimera-ship
+StateDirectoryMode=0750
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+DevicePolicy=closed
+RemoveIPC=yes
+KeyringMode=private
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+
+# AF_UNIX for host name resolution through the local resolver; the shipper only connects out to the SIEM.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @debug @cpu-emulation @obsolete @raw-io @reboot @swap @clock @module
+SystemCallErrorNumber=EPERM
+
+LimitNOFILE=1024
+TasksMax=64
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

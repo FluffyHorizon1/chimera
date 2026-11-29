@@ -269,22 +269,45 @@ fn delete(report: &mut PruneReport, f: SpoolFile, reason: DeleteReason, unshippe
     true
 }
 
-fn create_dir(dir: &Path) -> io::Result<()> {
+/// Spool directory and file modes: owner-only, or readable by the group with `share_with_group` (#17).
+pub fn modes(share_with_group: bool) -> (u32, u32) {
+    if share_with_group {
+        (0o750, 0o640)
+    } else {
+        (0o700, 0o600)
+    }
+}
+
+fn create_dir(dir: &Path, share_with_group: bool) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(
+            dir,
+            std::fs::Permissions::from_mode(modes(share_with_group).0),
+        )?;
     }
+    #[cfg(not(unix))]
+    let _ = share_with_group;
     Ok(())
 }
 
-async fn open_day(dir: &Path, date: Date) -> io::Result<(File, u64)> {
+async fn open_day(dir: &Path, date: Date, share_with_group: bool) -> io::Result<(File, u64)> {
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
-    opts.mode(0o600);
+    opts.mode(modes(share_with_group).1);
     let file = opts.open(dir.join(file_name(date))).await?;
+    // A file created before the setting changed gets the configured mode too.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(modes(share_with_group).1))
+            .await?;
+    }
+    #[cfg(not(unix))]
+    let _ = share_with_group;
     let len = file.metadata().await?.len();
     Ok((file, len))
 }
@@ -416,7 +439,7 @@ pub async fn run_writer(
     stats: Arc<SpoolStats>,
     signer: Arc<EventSigner>,
 ) -> io::Result<()> {
-    create_dir(&config.dir)?;
+    create_dir(&config.dir, config.share_with_group)?;
     let policy = RetentionPolicy::from_config(&config);
     let mut day: Option<Day> = None;
     let mut batch = Vec::with_capacity(256);
@@ -439,7 +462,7 @@ pub async fn run_writer(
                 old.file.flush().await?;
             }
             apply_retention(&config.dir, &policy, &stats);
-            let (file, len) = open_day(&config.dir, today).await?;
+            let (file, len) = open_day(&config.dir, today, config.share_with_group).await?;
             day = Some(Day {
                 date: today,
                 file,

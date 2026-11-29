@@ -27,8 +27,15 @@ pub fn load(state_dir: &Path) -> io::Result<ShipState> {
 }
 
 /// Persist the cursor atomically.
-pub fn store(state_dir: &Path, state: &ShipState) -> io::Result<()> {
-    create_dir(state_dir)?;
+pub fn store(state_dir: &Path, state: &ShipState, share_with_group: bool) -> io::Result<()> {
+    let (dir_mode, file_mode) = if share_with_group {
+        (0o750, 0o640)
+    } else {
+        (0o700, 0o600)
+    };
+    create_dir(state_dir, dir_mode)?;
+    #[cfg(not(unix))]
+    let _ = file_mode;
     let target = path(state_dir);
     let tmp = state_dir.join(format!("{STATE_FILE}.tmp"));
     {
@@ -37,9 +44,15 @@ pub fn store(state_dir: &Path, state: &ShipState) -> io::Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(file_mode);
         }
         let mut f = opts.open(&tmp)?;
+        // A leftover temporary file keeps its old mode through `open`; set it explicitly.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(file_mode))?;
+        }
         f.write_all(&serde_json::to_vec_pretty(state).map_err(io::Error::other)?)?;
         f.write_all(b"\n")?;
         f.sync_all()?;
@@ -67,13 +80,15 @@ fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-fn create_dir(dir: &Path) -> io::Result<()> {
+fn create_dir(dir: &Path, mode: u32) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode))?;
     }
+    #[cfg(not(unix))]
+    let _ = mode;
     Ok(())
 }
 
@@ -100,12 +115,28 @@ mod tests {
             next_batch_seq: 7,
             ..ShipState::default()
         };
-        store(&dir, &s).unwrap();
+        store(&dir, &s, false).unwrap();
         assert_eq!(load(&dir).unwrap(), s);
         s.next_batch_seq = 8;
-        store(&dir, &s).unwrap();
+        store(&dir, &s, false).unwrap();
         assert_eq!(load(&dir).unwrap(), s);
         assert!(!dir.join(format!("{STATE_FILE}.tmp")).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn modes_are_owner_only_unless_shared_with_the_group() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("state");
+        let s = ShipState::default();
+        store(&dir, &s, false).unwrap();
+        assert_eq!((mode(&dir), mode(&path(&dir))), (0o700, 0o600));
+        store(&dir, &s, true).unwrap();
+        assert_eq!((mode(&dir), mode(&path(&dir))), (0o750, 0o640));
+        store(&dir, &s, false).unwrap();
+        assert_eq!((mode(&dir), mode(&path(&dir))), (0o700, 0o600));
     }
 
     #[test]
@@ -133,7 +164,7 @@ mod tests {
             next_batch_seq: 2,
             ..ShipState::default()
         };
-        store(d.path(), &s).unwrap();
+        store(d.path(), &s, false).unwrap();
         let read = cursor::read(d.path()).unwrap().unwrap();
         assert_eq!(read, s);
         assert_eq!(read.first_unshipped_file(), Some("events-2026-11-01.jsonl"));

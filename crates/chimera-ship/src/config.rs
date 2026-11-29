@@ -52,6 +52,10 @@ pub struct ShipConfig {
     pub idle_timeout_secs: u64,
     pub backoff_initial_ms: u64,
     pub backoff_max_ms: u64,
+    /// Give the shipper account's group read access to `state_dir` (`0750`) and the cursor (`0640`), so that a sensor
+    /// running as its own user in that group can read the cursor for shipping-aware retention (#17,
+    /// `packaging/`). Off by default: owner-only (`0700`/`0600`). Unix only.
+    pub share_with_group: bool,
 }
 
 impl Default for ShipConfig {
@@ -70,6 +74,7 @@ impl Default for ShipConfig {
             idle_timeout_secs: 60,
             backoff_initial_ms: 1000,
             backoff_max_ms: 60_000,
+            share_with_group: false,
         }
     }
 }

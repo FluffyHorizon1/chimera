@@ -40,6 +40,10 @@ max_daily_bytes = 268435456   # 256 MiB
 # unshipped files ARE deleted, logged at error level and counted (pruned_unshipped_files).
 unshipped_max_days = 60          # at least retention_days
 max_total_bytes = 4294967296     # 4 GiB, at least max_daily_bytes; today's file is never deleted
+# Give the sensor account's group read access to the spool (0750/0640) and to sensor-id (0640), for a shipper
+# running as its own account in that group (docs/DEPLOYMENT.md, packaging/systemd). The signing key and the capture
+# key always stay owner-only. Off: everything owner-only (0700/0600).
+share_with_group = false
 
 [limits]
 # Sensor-wide per-source limits (issue #16), shared by every decoy and applied before each decoy's own

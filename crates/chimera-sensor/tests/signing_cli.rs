@@ -217,7 +217,11 @@ fn a_key_file_from_another_sensor_stops_the_sensor() {
         )
         .unwrap();
     }
-    for args in [&["signing-key", "show"][..], &["check-config"], &["run"]] {
+    for args in [
+        &["signing-key", "show"][..],
+        &["check-config"],
+        &["run", "--allow-root"],
+    ] {
         let out = sensor(args, &cb);
         assert!(!out.status.success(), "{args:?} must fail");
         let err = String::from_utf8_lossy(&out.stderr);

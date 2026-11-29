@@ -61,8 +61,9 @@ and derives `device_id` from it, so a sensor has one identity and the SIEM enrol
   not shipped under this sensor's `device_id`: it is skipped, logged and counted (`skipped_foreign_sensor`). A spool
   directory should only ever hold one sensor's events; this guards against a copied or shared spool.
 - **Access.** The shipper's account needs read access to `sensor_state_dir` and `sensor-id`. Run the shipper under
-  the sensor's account, or give the shipper's group read access to the directory (mode `0750`) and to `sensor-id`
-  (`0640`). Do not loosen `signing-key`: it stays owner-only and the sensor refuses it otherwise.
+  the sensor's account, or (recommended, [DEPLOYMENT.md](DEPLOYMENT.md)) under its own account in the sensor
+  account's group with `[spool] share_with_group = true` in `chimera.toml`, which makes the directory `0750` and
+  `sensor-id` `0640`. Do not loosen `signing-key`: it stays owner-only and the sensor refuses it otherwise.
 - **Migration from `[ship] device_id`.** The key is deprecated. If it is still set, it must equal the derived value,
   otherwise the shipper (and `check-config` with shipping enabled) refuses to start with a message giving the
   derived value; `0` or a negative value is rejected outright. To migrate: run `chimera-ship check-config`, enrol the
@@ -212,8 +213,9 @@ cursor, read-only, and:
   counted; alert on `pruned_unshipped_files` increasing. The counters are reported in the sensor's `stopped` log
   line until the metrics endpoint (#25) exposes them.
 - **Access.** The sensor's account needs read access to the cursor file. The shipper creates its state directory
-  owner-only on Unix, as it does for the spool, so run both under the same service account or grant read access
-  explicitly. Without access, retention fails safe as above.
+  owner-only on Unix, as the sensor does for the spool, so run both under the same service account, or set
+  `[ship] share_with_group = true` (directory `0750`, cursor `0640`) and put the sensor's account in the shipper's
+  group, as `packaging/systemd` does ([DEPLOYMENT.md](DEPLOYMENT.md)). Without access, retention fails safe as above.
 - **Races.** The cursor is replaced atomically (temporary file and rename) and only moves forward, so a cursor read
   during a commit is either the old or the new one, and an older one only keeps more. Retention may delete a shipped
   file the shipper still has open: on Linux the open file stays readable, and on Windows Rust opens files with

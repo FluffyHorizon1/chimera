@@ -1,0 +1,6 @@
+# Optional drop-in for chimera-sensor.service when a decoy must listen on a port below 1024 and port forwarding is
+# not possible. Install as /etc/systemd/system/chimera-sensor.service.d/low-ports.conf. It grants exactly one
+# capability, CAP_NET_BIND_SERVICE; NoNewPrivileges and every other restriction stay in force.
+[Service]
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE

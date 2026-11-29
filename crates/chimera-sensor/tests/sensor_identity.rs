@@ -109,7 +109,11 @@ fn corrupt_identity_stops_the_sensor_and_is_kept() {
     std::fs::create_dir(&state).unwrap();
     let path = identity::sensor_id_path(&state);
     std::fs::write(&path, "not-a-uuid\n").unwrap();
-    for args in [&["sensor-id"][..], &["check-config"], &["run"]] {
+    for args in [
+        &["sensor-id"][..],
+        &["check-config"],
+        &["run", "--allow-root"],
+    ] {
         let out = sensor(args, &config);
         assert!(!out.status.success(), "{args:?} must fail");
         let err = String::from_utf8_lossy(&out.stderr);
