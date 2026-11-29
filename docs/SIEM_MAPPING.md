@@ -62,7 +62,8 @@ For each record of a `0x0D` batch, the SIEM:
 - `session.rejected`: `reason`, `suppressed`, `events_dropped`.
 - `auth.attempt`: `method`, `password_mode`, `password_length`, and `password_hmac_sha256` with `password_key_id`
   when the mode is `hmac_sha256`. Never a password value.
-- `session.end`: `reason`, `duration_ms`, `bytes_in`, `auth_attempts`.
+- `session.end`: `reason`, `duration_ms`, `bytes_in`, `auth_attempts`, and `events_dropped_oversized` when it is
+  not 0 (PROVISIONAL, #86: events of the session the sensor dropped for exceeding 64 KiB).
 - `http.request`: `method`, `target` and `status`. `target` is the path only (at most 256 bytes): user
   information, query, fragment and path parameters are removed, so no parameter value reaches correlation. Never
   header values or the body (which sensors no longer store).
@@ -165,7 +166,7 @@ The SIEM decides "repeated"; sensors stay stateless about severity. The values a
 
 `schema`, `event_id`, `ts`, `tenant`, `sensor.sensor_id`, `sensor.deployment_id`, `sensor.environment`,
 `sensor.decoy`, `sensor.profile`, `sensor.software`, `session_id`, `seq`, `src`, `dst`, `kind`, every `reason`,
-the counters (`suppressed`, `events_dropped`, `duration_ms`, `bytes_in`, `bytes_out`, `auth_attempts`,
+the counters (`suppressed`, `events_dropped`, `events_dropped_oversized`, `duration_ms`, `bytes_in`, `bytes_out`, `auth_attempts`,
 `captured_bytes`, `total_bytes`, `requests`), `auth.attempt` `attempt`, `method`, `username.text`,
 `password.mode`, `password.length`, `password.hmac_sha256`, `password.key_id`, `raw_input.hmac_sha256` and
 `raw_input.key_id`, `telnet.options`, `http.request` `method`, `target`, `version`, `status` and header **names**,

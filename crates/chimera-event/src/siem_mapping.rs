@@ -312,6 +312,12 @@ fn detail(event: &Event) -> String {
             d.insert("duration_ms".into(), e.duration_ms.into());
             d.insert("bytes_in".into(), e.bytes_in.into());
             d.insert("auth_attempts".into(), e.auth_attempts.into());
+            if e.events_dropped_oversized > 0 {
+                d.insert(
+                    "events_dropped_oversized".into(),
+                    e.events_dropped_oversized.into(),
+                );
+            }
         }
         EventBody::HttpRequest(h) => {
             d.insert("method".into(), prefix(&h.method.text, 16).into());

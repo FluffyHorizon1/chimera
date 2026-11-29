@@ -571,6 +571,8 @@ impl<'a> Session<'a> {
             http: Some(HttpSummary {
                 requests: self.requests,
             }),
+            // Filled in by the spool writer (#86).
+            events_dropped_oversized: 0,
         };
         self.emit(EventBody::SessionEnd(end));
     }

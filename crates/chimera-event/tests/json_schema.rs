@@ -225,6 +225,7 @@ fn built_events() -> Vec<Event> {
                 options_truncated: true,
             }),
             http: Some(HttpSummary { requests: 1 }),
+            events_dropped_oversized: 3,
         }),
         EventBody::HttpRequest(HttpRequest {
             request: 1,
@@ -269,6 +270,7 @@ fn built_events() -> Vec<Event> {
             },
             telnet: None,
             http: None,
+            events_dropped_oversized: 0,
         }));
     }
     for mode in [

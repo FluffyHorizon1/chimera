@@ -501,6 +501,7 @@ async fn run(config: Config, policy: PasswordPolicy) -> Result<()> {
         dropped_daily_cap = stats.dropped_cap.load(Ordering::Relaxed),
         dropped_error = stats.dropped_error.load(Ordering::Relaxed),
         dropped_oversized = stats.dropped_oversized.load(Ordering::Relaxed),
+        oversized_unreported = stats.oversized_unreported.load(Ordering::Relaxed),
         retention_deleted_files = stats.retention_deleted_files.load(Ordering::Relaxed),
         retention_held_files = stats.retention_held_files.load(Ordering::Relaxed),
         pruned_unshipped_files = stats.pruned_unshipped_files.load(Ordering::Relaxed),

@@ -49,8 +49,8 @@ Agreed with the SIEM side (#8) and enforced by the sensor since #71:
 - **Dropped, never truncated.** An event over the limit is dropped and counted (`dropped_oversized` in the sensor's
   `stopped` summary, for the metrics endpoint in #25), with a rate-limited warning (at most one a minute, with the
   number dropped) that names the kind, the session and the size, never the content. Cutting a signed line would
-  invalidate its signature, and there is no `chimera.event/1` field to report the drop in the event stream; see
-  the TODO below.
+  invalidate its signature. The session's `session.end` reports the drops in the event stream as
+  `events_dropped_oversized` (PROVISIONAL, #86).
 - **Bounded at capture, so drops should not happen.** Each decoy bounds what it puts in an event so that even
   hostile input stays within the limit, using the existing `truncated` flags:
   - `auth.attempt`: credentials are cut at the Telnet line limit (`telnet.max_line_bytes`, at most 4096) or 256
@@ -380,6 +380,7 @@ raises the alert for the attempt (SecureSeaHorseSIEM#28).
 | `telnet.options` | array of `{command, option}` | Negotiations the client sent, in order. `command` is one of `will`, `wont`, `do`, `dont` or `sb`; `option` is the code (0–255). At most 64 entries. |
 | `telnet.options_truncated` | `true`, optional | The client sent more than 64 negotiations |
 | `http.requests` | integer | HTTP sessions only: complete requests answered |
+| `events_dropped_oversized` | integer, optional | **PROVISIONAL (#86), pending SIEM agreement.** Events of this session the sensor dropped because their signed line exceeded the 64 KiB per-event limit (#71); dropped whole, never truncated. Omitted when 0. Set by the spool writer and covered by the signature. Drops that cannot be reported here (the `session.end` itself was dropped, or too many sessions had unreported drops at once) are only counted on the sensor (`oversized_unreported`). Additive within `chimera.event/1`: readers that ignore unknown members are unaffected. |
 
 ### `http.request`
 
@@ -471,9 +472,8 @@ capture), then the SIEM transport (SecureSeaHorseSIEM#28), then wire compatibili
 - **Training labels** (`malicious`, `synthetic`, scanner allowlists, reviewer). `environment` already separates lab
   traffic from production; analyst labels belong downstream of the sensor. Pseudonymising usernames for training is
   part of the data-protection work (#39).
-- **Reporting size-limit drops in the event stream.** Today an oversized event is only logged and counted on the
-  sensor (#71). Proposal for a later schema revision, to agree with the SIEM side first: a sensor health event, or a
-  `session.rejected`-style counter such as `events_dropped_oversized` on `session.end`, so the SIEM sees the loss.
+- **Reporting size-limit drops in the event stream** (#86): `session.end` `events_dropped_oversized`, PROVISIONAL
+  until the SIEM side agrees. A sensor-wide health event remains possible later (#25).
   **End-to-end validation of the sensor's own output against the JSON Schema**: #31.
 
 ## Example

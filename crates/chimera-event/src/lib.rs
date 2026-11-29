@@ -1025,6 +1025,11 @@ pub struct SessionEnd {
     /// Present for HTTP sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http: Option<HttpSummary>,
+    /// PROVISIONAL (#86, pending SIEM agreement): events of this session the sensor dropped because their signed
+    /// line exceeded the 64 KiB per-event limit (#71). Omitted when 0. Set by the spool writer, which drops oversized
+    /// events whole (never truncated), so the SIEM sees the loss without the record.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub events_dropped_oversized: u64,
 }
 
 /// HTTP part of a session summary.
@@ -1263,6 +1268,7 @@ mod tests {
                     options_truncated: false,
                 }),
                 http: None,
+                events_dropped_oversized: 0,
             }),
         );
         let line = serde_json::to_string(&event).unwrap();
