@@ -20,11 +20,11 @@ money. Contributors prepare options and evidence for those items; they do not ca
 | Event schema | `chimera.event/1`: Rust types, Markdown spec, JSON Schema and one example per kind (PR #56). Required `tenant` and per-event `sig` fields added (PR #65); persisted UUID `sensor_id` and `display_name` (#13, PR #72). `sensor_id` is a lowercase v4 UUID (#75, PR #88). Per-event signing landed (#57, PR #76). Schema and payload contract agreed with the SIEM ([#8 review](https://github.com/FluffyHorizon1/chimera/issues/8#issuecomment-7260864345); #10, PR #88). Production ingest now waits only on SIEM-side verification, key store and tenant binding. |
 | Storage | Local JSON Lines spool, one file per UTC day, owner-only permissions on Unix, daily size cap, retention pruning. Shipping-aware retention when `[spool] ship_state_dir` is set (#62, PR #66): expiry waits for the shipper cursor; a missing or corrupt cursor keeps everything; a disk-safety ceiling (`unshipped_max_days = 60`, `max_total_bytes = 4 GiB` by default) prunes oldest first. |
 | Config | TOML, validated at load (`check-config`), loopback defaults with per-listener `expose = true` opt-in for non-loopback binds (#15, PR #67), documented by example file only. |
-| Logging | `tracing` with `RUST_LOG` filter, human-readable format only. No metrics. |
-| Tests | Unit tests plus loopback end-to-end tests for the Telnet and HTTP decoys. No fuzzing, coverage or property tests. |
+| Logging | `tracing` with `RUST_LOG` filter, human-readable format only. Local Prometheus-text `/metrics` endpoints and periodic metric logs for the sensor and shipper, off by default (#25, PR #128). See [`METRICS.md`](METRICS.md). |
+| Tests | Unit tests plus loopback end-to-end tests for the Telnet and HTTP decoys. Eight cargo-fuzz targets with synthetic seeds, and a non-required CI workflow that builds them and replays those seeds only (#29, #78, PR #129). See [`FUZZING.md`](FUZZING.md). No coverage or property tests. |
 | CI | GitHub Actions: rustfmt, clippy (`-D warnings`), tests on Ubuntu and Windows, cargo-audit, cargo-deny (#50), and an `msrv` job that builds with `rust-version` 1.89 (#9, PR #91). All seven are required checks on `main`. |
-| Docs | README, CONTRIBUTING, DESIGN (safety model, GDPR, phases, open questions), EVENT_SCHEMA, [SIGNING.md](SIGNING.md), [ADR 0002](adr/0002-event-signing.md). |
-| Packaging | None: no release profile, container image, service unit, SBOM or release workflow. |
+| Docs | README, CONTRIBUTING, DESIGN (safety model, GDPR, phases, open questions), EVENT_SCHEMA, [SIGNING.md](SIGNING.md), [SIEM_MAPPING.md](SIEM_MAPPING.md), [METRICS.md](METRICS.md), [FUZZING.md](FUZZING.md), [RELEASING.md](RELEASING.md), [ADR 0002](adr/0002-event-signing.md). |
+| Packaging | Release workflow (PR #126) builds Linux and Windows binaries, CycloneDX 1.5 SBOMs and `SHA256SUMS`, and uploads them to an existing published release. **v0.1.0** is a GitHub pre-release at `03d40de`. No container image yet. Artefact signing (#45) and automated draft creation (#46) remain open. |
 | SIEM integration | `chimera-ship` sends batches over message type 0x0D within the agreed limits (PR #60). The 0x0D batch format is agreed and strict; unknown header keys are rejected (#10, PR #88). The shipper skips and counts unsigned or malformed-signature production records (#14, PR #87). The SIEM-side handler is not shipped yet. The SIEM reserved message type 0x0D (`MSG_DECEPTION`) for Chimera events ([FluffyHorizon1/SecureSeaHorseSIEM#28](https://github.com/FluffyHorizon1/SecureSeaHorseSIEM/issues/28)). |
 
 ## 2. Architecture (target)
@@ -204,7 +204,7 @@ Goal: a published, machine-checkable schema and an agreed, authenticated path in
   **Done (#86, PRs #120 and #121).** The SIEM indexes it as an informational sensor-health counter (shown when
   non-zero, never used to change severity). Valid only on `session.end`, as a JSON integer from 1 to 2^32−1;
   omitted when 0. Drops that cannot be tied to a `session.end` are counted locally as `oversized_unreported`;
-  a sensor-wide health event for those is later work under #25.
+  the sensor-wide `sensor.health` event reports those (**PROVISIONAL**, #123, PR #128; still off by default).
 - DESIGN §5 refreshed to match the SIEM's current protocol (done).
 
 ### M2 Decoy hardening & isolation
@@ -241,18 +241,25 @@ Issues: #15–#24 (label `M2 Decoy hardening & isolation`).
 
 Issues: #25–#28 (label `M3 Observability & config`).
 
-- Structured logging: optional JSON output, consistent field names, attacker data always escaped.
-- Metrics endpoint (loopback by default): sessions, rejections, events written and dropped, queue depth, spool bytes.
-- Health and heartbeat: liveness, sensor heartbeat events, tamper signals.
+- Structured logging: optional JSON output, consistent field names, attacker data always escaped. **Open (#26).**
+- Metrics endpoint (loopback by default). **Done (#25, PR #128):** local Prometheus-text `/metrics` for the sensor
+  and shipper, off by default, plus periodic logs. See [`METRICS.md`](METRICS.md). A shipper cursor-lag metric
+  remains open (#130).
+- Health and heartbeat: liveness and tamper signals remain **open (#27)**. The sensor-wide `sensor.health` event is
+  implemented (**PROVISIONAL**, #123, PR #128): the SIEM mapping is agreed (`low`, `deception.sensor.health`,
+  health view only); the kind stays provisional until a field-rev marker is added, and remains off by default.
 - Configuration: reject unknown keys, document every setting (`docs/CONFIG.md`), validate ranges, redact nothing
-  sensitive into `check-config` output.
+  sensitive into `check-config` output. **Open (#28).**
 
 ### M4 Testing & fuzzing
 
 Issues: #29–#34 (label `M4 Testing & fuzzing`).
 
-- `cargo-fuzz` targets: Telnet and HTTP parsers, config parsing, event deserialisation.
-- Scheduled fuzzing in CI with a stored corpus.
+- `cargo-fuzz` targets. **Done (#29, #78, PR #129):** eight targets with synthetic seeds, plus
+  [`FUZZING.md`](FUZZING.md). Public CI (`fuzz.yml`) is not required and only builds the targets and replays
+  committed seeds.
+- Scheduled fuzzing in CI with a stored corpus. **Open (#30):** an owner decision, because the repository is
+  public and scheduled or live fuzzing needs a private runner or private crash storage.
 - End-to-end test of the sensor binary: start, connect, check spool output against the JSON Schema.
 - Property tests for capture, limits and spool rotation.
 - Coverage reporting with an agreed floor.
@@ -286,8 +293,11 @@ Issues: #42–#49 (label `M6 Packaging & release-ready`).
   `chimera-ship`, writes CycloneDX 1.5 SBOMs and `SHA256SUMS`, and uploads them only to an existing release. It never
   creates a release or a tag. See [`RELEASING.md`](RELEASING.md). **Draft creation is not automated and remains open
   (#46).**
-- Changelog and versioning policy (crate semver and schema version).
-- **Owner decision:** first release, publishing channels and any registry or hosting costs.
+- Changelog and versioning policy (crate semver and schema version). Changelog started in
+  [`CHANGELOG.md`](../CHANGELOG.md); the versioning policy remains open.
+- **Owner decision:** first release, publishing channels and any registry or hosting costs. **Done (#48):**
+  v0.1.0 was published as a GitHub pre-release at `03d40de`, with binaries, CycloneDX 1.5 SBOMs and `SHA256SUMS`.
+  Nothing was published to crates.io or other registries.
 - **Owner decision:** first production or internet-facing deployment (pilot).
 
 ## 7. Owner decisions (approved by the project owner, 29 Nov 2026)
@@ -302,7 +312,7 @@ Issues: #42–#49 (label `M6 Packaging & release-ready`).
 | #24 Credential capture | Default is a keyed hash (HMAC-SHA256 with a per-deployment key, plus length). `none` is supported. `plain` needs explicit opt-in and logs a startup warning. |
 | #39 Data protection | Captured IPs and credentials are personal data. Default spool retention is 30 days for shipped data and when shipping is not configured, with data minimisation. Unshipped data may be kept for up to 60 days (`unshipped_max_days`, default 60), as decided by the project owner on 29 Nov 2026. A DPIA is completed before any pilot that touches third-party traffic. The project owner's organisation is controller for its own sensors and processor for customer-hosted ones. |
 | #40 Licence | Keep the existing Secured Cyber Solutions proprietary licence (closed). |
-| #48 First release | v0.1.0 as a GitHub pre-release only after M0–M2 close, with binaries, SBOM and checksums. No crates.io or other registries yet. The project owner publishes; automation creates drafts only (#46). |
+| #48 First release | v0.1.0 as a GitHub pre-release only after M0–M2 close, with binaries, SBOM and checksums. No crates.io or other registries yet. **Done:** v0.1.0 was published as a GitHub pre-release at `03d40de`. Automated draft creation remains open (#46). |
 | #49 Pilot and exposure | No internet exposure until M2 and M5 close. First pilot on an isolated lab server with outbound egress blocked, a non-root service account and a 2-week review; the project owner signs off before go-live. #49 stays open as the gate. |
 
 ## 8. Owner decisions: repository settings

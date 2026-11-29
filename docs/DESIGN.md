@@ -120,7 +120,8 @@ dropped and counted, never truncated (#71, PR #84). A session's `session.end` ma
 `events_dropped_oversized` (**agreed for 0.1.0, field rev 1**; #86, PR #121), an informational
 sensor-health counter. Pending signing keys expire after 7 days (#79, PR #118); see
 [`SIGNING.md`](SIGNING.md#pending-key-age-limit-79). Details are in [`EVENT_SCHEMA.md`](EVENT_SCHEMA.md) and
-[`SIGNING.md`](SIGNING.md).
+[`SIGNING.md`](SIGNING.md). Runtime metrics (local `/metrics` endpoint, off by default) are in
+[`METRICS.md`](METRICS.md). Fuzz targets are in [`FUZZING.md`](FUZZING.md).
 
 `sensor.sensor_id` is a random version 4 UUID, generated on first run and stored in
 `[sensor] state_dir/sensor-id` (default `state/`). A missing file is treated as a new sensor; a corrupt or unsafe
@@ -137,6 +138,10 @@ Kinds in v1:
 - `auth.attempt`
 - `session.end` (with duration, byte counts, end reason, client protocol fingerprint, a bounded raw-input capture
   with its hash, and optional `events_dropped_oversized`)
+- `http.request`
+- `sensor.health` (**PROVISIONAL**, #123, PR #128): sensor-wide dropped-event counts, off by default. The SIEM
+  mapping is agreed (`low`, `deception.sensor.health`, health view only); the kind stays provisional until a
+  field-rev marker is added. See [`EVENT_SCHEMA.md`](EVENT_SCHEMA.md) and [`METRICS.md`](METRICS.md).
 
 Design choices:
 
@@ -153,14 +158,17 @@ Design choices:
   [SIEM review of #12](https://github.com/FluffyHorizon1/chimera/issues/12#issuecomment-7263210154):
   - `source = "chimera"`
   - `category` is under `deception.*` (`deception.session.start`, `deception.session.rejected`,
-    `deception.session.end`, `deception.http.request`, `deception.auth.attempt`, and
-    `deception.auth.credential` for an `auth.attempt` that includes a password)
-  - Severity: `session.*`, `session.rejected` and `http.request` are `low`. A single event is at most
-    `medium`: an `auth.attempt`, including one with a password, is `medium`. `high` comes only from the
-    two SIEM repeat rules in [`SIEM_MAPPING.md`](SIEM_MAPPING.md) (`deception_credential_spray` and
-    `deception_credential_reuse`). `critical` needs a verified `high` from at least two enrolled sensors
-    of the same tenant within 300 s. Nothing from the sensor is `critical`. Lab events never feed
-    correlation. `events_dropped_oversized` is informational and never changes severity.
+    `deception.session.end`, `deception.http.request`, `deception.auth.attempt`,
+    `deception.auth.credential` for an `auth.attempt` that includes a password, and
+    `deception.sensor.health` for `sensor.health`)
+  - Severity: `session.*`, `session.rejected`, `http.request` and `sensor.health` are `low`. A single event
+    is at most `medium`: an `auth.attempt`, including one with a password, is `medium`. `high` comes only
+    from the two SIEM repeat rules in [`SIEM_MAPPING.md`](SIEM_MAPPING.md) (`deception_credential_spray`
+    and `deception_credential_reuse`). `critical` needs a verified `high` from at least two enrolled
+    sensors of the same tenant within 300 s. Nothing from the sensor is `critical`. Lab events never feed
+    correlation. `events_dropped_oversized` is informational and never changes severity. `sensor.health`
+    is a sensor-health signal: health view only, never correlation, alerts or response, and it stays
+    **PROVISIONAL** until a field-rev marker is added.
   - `machine_ip` is the decoy address (`dst.ip`), not the attacker (`src.ip` is `indicator`)
   - `target_user` is the username on `auth.attempt`, otherwise empty
   - `detail` is a bounded safe summary, not the full event

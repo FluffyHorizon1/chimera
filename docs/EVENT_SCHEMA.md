@@ -52,7 +52,8 @@ Agreed with the SIEM side (#8) and enforced by the sensor since #71:
   invalidate its signature. The session's `session.end` reports the drops in the event stream as
   `events_dropped_oversized` (**agreed for 0.1.0, field rev 1**; #86, PR #121). Sessions that never emit
   `session.end` do not report their drops there; those, and other unreportable drops, are counted locally
-  as `oversized_unreported`. A sensor-wide health event for that gap is later work under #25.
+  as `oversized_unreported`. The sensor-wide `sensor.health` event (**PROVISIONAL**, #123, PR #128) reports
+  those as `events_dropped_oversized_unreported`; it stays off by default until a field-rev marker is added.
 - **Bounded at capture, so drops should not happen.** Each decoy bounds what it puts in an event so that even
   hostile input stays within the limit, using the existing `truncated` flags:
   - `auth.attempt`: credentials are cut at the Telnet line limit (`telnet.max_line_bytes`, at most 4096) or 256
@@ -97,6 +98,10 @@ Readers are tolerant of unknown fields: an unrecognised field is ignored, not re
 optional field does not break older consumers of `chimera.event/1`. (`deny_unknown_fields` is deliberately not used;
 it is also incompatible with the flattened `kind`/`data` body.) The JSON Schema allows unknown fields for the same
 reason.
+
+SIEM v5.2 strict parse is tighter: unknown keys are rejected, except for provisional fields that have been
+whitelisted by a field-rev marker, as agreed for #120 (`events_dropped_oversized`, field rev 1). See
+[SIEM_MAPPING.md](SIEM_MAPPING.md).
 
 ### Severity and the SIEM
 
@@ -438,26 +443,42 @@ evaluate or interpolate them.
 
 ### `sensor.health`
 
-**PROVISIONAL** (#123, pending SIEM agreement; under #25). A sensor-wide report of events the sensor lost that no
-`session.end` can report, so that the loss is visible in the event stream and not only in local counters. It is a
-sensor-health signal, not a security one: it must never change severity or feed correlation, alerts or response
-(see SIEM_MAPPING.md). Off by default while provisional; enabled with `[health] event_interval_secs` (60 to 86400).
+**PROVISIONAL** (#123, PR #128). A sensor-wide report of events the sensor lost that no `session.end` can report, so
+that the loss is visible in the event stream and not only in local counters. The SIEM has agreed the kind and the
+mapping below; the kind stays provisional until a follow-up adds a field-rev marker for the counter set, so the SIEM
+can whitelist it by revision (as for `events_dropped_oversized`). Off by default while provisional; enabled with
+`[health] event_interval_secs` (60 to 86400). The SIEM recommends turning it on by default with
+`event_interval_secs = 300` once the provisional marker comes off, because reports are sent only when a counter is
+non-zero; that default is an owner decision.
 
-Envelope:
+It is a sensor-health signal, not a security one. The SIEM maps it as `low`, category `deception.sensor.health`. It
+updates only the per-sensor health view (lab and production, labelled by `environment`) and never feeds correlation,
+alerts, response, or the source-prefix and fingerprint stores. An enrolled-key verification is required to update
+that view, as for every other event (see [SIEM_MAPPING.md](SIEM_MAPPING.md)).
+
+Envelope (any other combination with `kind: sensor.health` fails SIEM v5.2 strict parse):
 
 - `session_id`: one per sensor run (a new UUIDv7 at every start), shared by all of the run's `sensor.health`
-  events. `seq` counts them from 0, so a gap shows a lost report.
-- `src` and `dst`: `0.0.0.0:0`, because no connection is involved.
-- `sensor.decoy` and `sensor.profile`: `sensor`.
+  events. `seq` counts them from 0. The SIEM tracks `seq` per (`tenant`, `sensor_id`, `session_id`): a gap is shown
+  as lost health report(s); a new `session_id` is shown as a sensor restart. Dedup is on `event_id` as usual.
+- `src` and `dst`: exactly `0.0.0.0:0`, because no connection is involved.
+- `sensor.decoy` and `sensor.profile`: exactly `sensor`.
 - Signed like every event (#57).
 
 When it is sent: at most once per `event_interval_secs`, only if at least one counter is non-zero, and once more at
 shutdown after the queue is drained. It is written even when the day's spool file has reached `max_daily_bytes`
-(it is small and at most one per interval), so that size-cap drops are reported too.
+(it is small and at most one per interval), so that size-cap drops are reported too. The SIEM stores at most one
+`sensor.health` per sensor per 60 s; excess reports are counted, flagged as a sensor-health anomaly, and not stored.
 
-`data` (at least one member). Each counter is the number of events lost **since the previous `sensor.health` of the
-same run** (or since the start), a JSON integer from 1 to 2^32−1. Absent means 0 (never sent as 0), and it
-saturates at 2^32−1 rather than wrapping:
+`data` must have at least one of the five known counters below. An empty `data`, or one with only unknown members,
+fails SIEM v5.2 strict parse. Unknown members alongside known ones are ignored and noted in the health view, never
+stored as values. Until the field-rev marker is added, the SIEM cannot whitelist the counter set by revision.
+
+Each counter is the number of events lost **since the previous `sensor.health` of the same run** (or since the
+start), a JSON integer from 1 to 2^32−1. Absent means 0 (never sent as 0). An explicit 0, a negative, a float, a
+string or an out-of-range value fails strict parse and is not coerced. The counter saturates at 2^32−1 rather than
+wrapping; the SIEM shows a value of exactly 2^32−1 as saturated (`>= 4294967295`), not as an exact count. Counts are
+summed as deltas, which matches the sensor's carry-forward rule for lost reports:
 
 | Field | Events dropped because |
 | --- | --- |
@@ -478,7 +499,7 @@ capture), then the SIEM transport (SecureSeaHorseSIEM#28), then wire compatibili
 
 | Draft proposal | Decision | Why |
 | --- | --- | --- |
-| `schema`, `event_id` (UUIDv7), JSON Lines, `snake_case`, unknown keys ignored, breaking change → `/2` | Already the case; kept | Same rules |
+| `schema`, `event_id` (UUIDv7), JSON Lines, `snake_case`, unknown keys ignored, breaking change → `/2` | Kept for the JSON Schema and the typed reader, which ignore unknown members. SIEM v5.2 strict parse rejects unknown keys, except for provisional fields whitelisted by field revision, as agreed for #120 (`events_dropped_oversized`, field rev 1). | The schema stays additive for older Chimera readers; the SIEM's strict parser is tighter. See [SIEM_MAPPING.md](SIEM_MAPPING.md). |
 | `ts` RFC 3339 UTC with milliseconds | Adopted: producers write milliseconds with `Z`; readers accept any precision | Compatible with existing records |
 | Max 64 KiB per event | Adopted (`MAX_EVENT_BYTES`), measured on the signed line. The sensor bounds captured input and drops (never truncates) anything still over the limit (#71); the shipper also counts and skips larger records | Truncating a signed record would break its signature |
 | `sensor.id` (operator string such as `chm-lab-01`) | `sensor.sensor_id` kept, defined as the persisted random UUID; `sensor.display_name` added | Owner decision #13 overrides the draft |
@@ -508,9 +529,9 @@ capture), then the SIEM transport (SecureSeaHorseSIEM#28), then wire compatibili
 - **Training labels** (`malicious`, `synthetic`, scanner allowlists, reviewer). `environment` already separates lab
   traffic from production; analyst labels belong downstream of the sensor. Pseudonymising usernames for training is
   part of the data-protection work (#39).
-- **Sensor-wide health event for drops that cannot be tied to a `session.end`** (under #25): covers
-  `oversized_unreported`, including sessions that never emit `session.end`.
-  **End-to-end validation of the sensor's own output against the JSON Schema**: #31.
+- **Default-on for `sensor.health`** once a field-rev marker lands and the provisional marker comes off: owner
+  decision. The SIEM recommends `event_interval_secs = 300`.
+- **End-to-end validation of the sensor's own output against the JSON Schema**: #31.
 
 ## Example
 
