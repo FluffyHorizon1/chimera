@@ -39,6 +39,30 @@ toolchain is pinned to stable in `rust-toolchain.toml`. Please run them before o
 
 ## Safety
 
-chimera's decoys face hostile traffic. Read the safety rules in [`docs/DESIGN.md`](docs/DESIGN.md) before changing a decoy. In short: never execute or forward attacker input, bound every resource, store captures only as inert data, and never commit real captured data. Tests use loopback and documentation address ranges only.
+chimera's decoys face hostile traffic. Read the safety rules in [`docs/DESIGN.md`](docs/DESIGN.md) before changing a decoy. In short: never execute or forward attacker input, bound every resource, store captures only as inert data, and never commit real captured data. Tests use loopback and documentation address ranges only (see below).
+
+## Synthetic data only
+
+Decoy personas, examples, tests and documentation must never contain a real credential, secret, key or address.
+This covers banners, hostnames, page titles, server headers, example configs, packaging, test fixtures and docs.
+
+- **No planted credentials.** Every login on a chimera decoy fails; there are no accounts to plant. Persona text
+  (`telnet.banner`, `telnet.hostname`, `http.title`, `http.server_header`) must not mention a password, secret,
+  token, API key or credential, contain a `user:password@` pair, or carry a key-like string. The sensor refuses
+  such a configuration at start-up (`crates/chimera-sensor/src/persona.rs`).
+- **Keys.** Never commit a private key, token or key file (`*.pem`, `*.key`, `*.p12`, `id_*`, `.env`, …). Keys are
+  generated per deployment (`chimera-sensor gen-key`, `signing-key rotate`). Tests use only the published TEST-ONLY
+  keys (bytes `0x00`–`0x1f`, `schemas/test-vectors/`). Label every hex key value, and any value derived from one, as
+  TEST-ONLY within the four lines before it. Example configs and packaging name key *files*, never key values.
+- **Placeholders.** Use obviously fake values: `example.test`, `example.com/.net/.org`, `.invalid` or `.example`
+  domains for names and e-mail; `lab-…`, `scs-lab`, `acme` style identifiers; `hunter2`-style passwords in tests.
+- **Addresses.** Use `127.0.0.0/8`, `::1` or `0.0.0.0`/`::` to listen and connect, and the documentation ranges
+  `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24` and `2001:db8::/32` for any other address. Private, link-local
+  and multicast addresses are allowed only in address-classification tests (`bind.rs`, `config.rs`); globally
+  routable addresses never.
+
+CI enforces these rules in the `test` jobs (`crates/chimera-sensor/tests/no_real_credentials.rs`): known secret
+formats, key files, unlabelled key material, e-mail domains and IP ranges. A failure names the file and line. If a
+new published test vector needs an exception, add it to that test with a comment and say why in the pull request.
 
 Licensing enquiries: https://securedcybersolutions.co.uk

@@ -962,6 +962,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pages_hint_at_no_credentials() {
+        // Issue #19: the decoy's pages carry only the fixed form labels: no comments, prefilled values or hints.
+        let pages = Pages::new("Router Login");
+        for page in [
+            &pages.login,
+            &pages.login_failed,
+            &pages.not_found,
+            &pages.unauthorized,
+            &pages.bad_request,
+            &pages.not_allowed,
+            &pages.too_large,
+        ] {
+            let text = String::from_utf8(page.clone()).unwrap();
+            assert!(!text.contains("<!--"), "{text}");
+            assert!(!text.contains("value="), "{text}");
+            assert!(!text.contains("placeholder="), "{text}");
+            let without_form_labels = text
+                .replace(
+                    "name=\"password\" type=\"password\" autocomplete=\"current-password\"",
+                    "",
+                )
+                .replace("Password <input", "<input")
+                .replace("username or password.", "username.");
+            assert_eq!(
+                crate::persona::credential_like(&without_form_labels),
+                None,
+                "{without_form_labels}"
+            );
+        }
+    }
+
+    #[test]
     fn finds_head_end_with_either_line_ending() {
         assert_eq!(find_head_end(b"GET / HTTP/1.1\r\n\r\nbody"), Some((14, 4)));
         assert_eq!(find_head_end(b"GET / HTTP/1.0\n\n"), Some((14, 2)));
