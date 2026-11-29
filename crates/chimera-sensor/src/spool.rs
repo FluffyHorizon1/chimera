@@ -440,30 +440,30 @@ impl OversizedLog {
 /// [`SpoolStats::oversized_unreported`].
 pub const MAX_TRACKED_SESSIONS: usize = 4096;
 
-/// Oversized drops (#71) per session, reported on that session's `session.end` as `events_dropped_oversized` (#86,
-/// PROVISIONAL pending SIEM agreement).
+/// Oversized drops (#71) per session, reported on that session's `session.end` as `events_dropped_oversized` (#86).
+/// Counts saturate at `u32::MAX`, the largest value the SIEM accepts; they never wrap.
 #[derive(Default)]
 struct OversizedBySession {
-    counts: std::collections::HashMap<uuid::Uuid, u64>,
+    counts: std::collections::HashMap<uuid::Uuid, std::num::NonZeroU32>,
 }
 
 impl OversizedBySession {
     /// Record one dropped event of `session`. `false` if it could not be tracked (table full).
     fn record(&mut self, session: uuid::Uuid) -> bool {
         if let Some(n) = self.counts.get_mut(&session) {
-            *n += 1;
+            *n = n.saturating_add(1);
             return true;
         }
         if self.counts.len() >= MAX_TRACKED_SESSIONS {
             return false;
         }
-        self.counts.insert(session, 1);
+        self.counts.insert(session, std::num::NonZeroU32::MIN);
         true
     }
 
-    /// The drops of `session` not yet reported, forgetting them.
-    fn take(&mut self, session: uuid::Uuid) -> u64 {
-        self.counts.remove(&session).unwrap_or(0)
+    /// The drops of `session` not yet reported, forgetting them. `None` (field absent) when there were none.
+    fn take(&mut self, session: uuid::Uuid) -> Option<std::num::NonZeroU32> {
+        self.counts.remove(&session)
     }
 }
 
@@ -531,11 +531,14 @@ pub async fn run_writer(
 
         let mut buf = Vec::with_capacity(batch.len() * 512);
         for mut event in batch.drain(..) {
-            // #86: report this session's oversized drops on its session.end, before it is signed.
+            // #86: report this session's oversized drops on its session.end (and only there), before it is signed.
             let reported = match &mut event.body {
                 EventBody::SessionEnd(end) => {
                     end.events_dropped_oversized = oversized_by_session.take(event.session_id);
-                    Some(end.events_dropped_oversized)
+                    Some(
+                        end.events_dropped_oversized
+                            .map_or(0, |n| u64::from(n.get())),
+                    )
                 }
                 _ => None,
             };
@@ -555,7 +558,7 @@ pub async fn run_writer(
                 oversized.dropped(event.kind(), event.session_id, line.len());
                 let unreported = match reported {
                     // The session.end itself is lost, and with it the drops it would have reported.
-                    Some(n) => n + 1,
+                    Some(n) => n.saturating_add(1),
                     None if oversized_by_session.record(event.session_id) => 0,
                     None => 1,
                 };
@@ -601,6 +604,22 @@ pub async fn run_writer(
 mod tests {
     use super::*;
 
+    /// #86 (SIEM rules): one drop reports 1; counts saturate at u32::MAX (2^32-1) and never wrap.
+    #[test]
+    fn oversized_counts_start_at_one_and_saturate_at_u32_max() {
+        let mut t = OversizedBySession::default();
+        let s = uuid::Uuid::now_v7();
+        assert_eq!(t.take(s), None);
+        assert!(t.record(s));
+        assert_eq!(t.take(s).map(|n| n.get()), Some(1));
+        t.counts
+            .insert(s, std::num::NonZeroU32::new(u32::MAX - 1).unwrap());
+        for _ in 0..3 {
+            assert!(t.record(s));
+        }
+        assert_eq!(t.take(s).map(|n| n.get()), Some(u32::MAX));
+    }
+
     /// #86: per-session drop tracking is bounded; a session's count is reported once and then forgotten.
     #[test]
     fn oversized_tracking_is_bounded_and_reported_once() {
@@ -612,8 +631,8 @@ mod tests {
         }
         assert!(!t.record(uuid::Uuid::now_v7()), "table full");
         assert!(t.record(first), "a tracked session still counts");
-        assert_eq!(t.take(first), 3);
-        assert_eq!(t.take(first), 0);
+        assert_eq!(t.take(first).map(|n| n.get()), Some(3));
+        assert_eq!(t.take(first), None, "0 means absent");
         assert!(t.record(uuid::Uuid::now_v7()), "room again");
     }
 

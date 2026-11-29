@@ -307,11 +307,8 @@ fn session_end_detail_carries_oversized_drops_when_present() {
             continue;
         };
         let detail: Value = serde_json::from_str(&to_corr_event(&event, DEVICE_ID).detail).unwrap();
-        if end.events_dropped_oversized > 0 {
-            assert_eq!(
-                detail["events_dropped_oversized"],
-                end.events_dropped_oversized
-            );
+        if let Some(n) = end.events_dropped_oversized {
+            assert_eq!(detail["events_dropped_oversized"], n.get());
             seen.0 = true;
         } else {
             assert!(detail.get("events_dropped_oversized").is_none(), "{detail}");

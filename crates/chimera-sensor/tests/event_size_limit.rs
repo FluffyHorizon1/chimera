@@ -160,7 +160,7 @@ fn small_end(base: &Event, session: Uuid) -> Event {
         raw_input: raw.finish(),
         telnet: None,
         http: None,
-        events_dropped_oversized: 0,
+        events_dropped_oversized: None,
     });
     e
 }
@@ -222,6 +222,12 @@ async fn oversized_drops_are_reported_on_the_session_end() {
     for line in text.lines() {
         chimera_event::signing::verify_record_with_key(line, &signer.verifying_key()).unwrap();
         let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        if v["kind"] != "session.end" {
+            assert!(
+                v["data"].get("events_dropped_oversized").is_none(),
+                "only on session.end: {line}"
+            );
+        }
         if v["kind"] == "session.end" {
             ends.push((
                 v["session_id"].as_str().unwrap().to_owned(),
@@ -297,7 +303,7 @@ fn worst_case_telnet_events_fit_when_signed() {
                 options_truncated: true,
             }),
             http: None,
-            events_dropped_oversized: MAX_SAFE,
+            events_dropped_oversized: std::num::NonZeroU32::new(u32::MAX),
         }),
     );
     for e in [&auth, &auth_invalid, &end] {

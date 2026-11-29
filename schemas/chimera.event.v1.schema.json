@@ -575,9 +575,10 @@
           "type": "integer"
         },
         "events_dropped_oversized": {
-          "description": "PROVISIONAL (#86, pending SIEM agreement): events of this session the sensor dropped because their signed\nline exceeded the 64 KiB per-event limit (#71). Omitted when 0. Set by the spool writer, which drops oversized\nevents whole (never truncated), so the SIEM sees the loss without the record.",
-          "format": "uint64",
-          "minimum": 0,
+          "description": "Events of this session the sensor dropped because their signed line exceeded the 64 KiB per-event limit\n(#71), agreed with the SIEM side (#86) as an informational counter with no severity effect. Only on\n`session.end`. An integer from 1 to 4294967295 (2^32-1): absent when no event was dropped (never 0), and\nsaturating at 2^32-1 (never wrapping). Set by the spool writer, which drops oversized events whole (never\ntruncated), so the SIEM sees the loss without the record.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 1,
           "type": "integer"
         },
         "http": {
