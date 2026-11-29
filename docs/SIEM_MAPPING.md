@@ -57,7 +57,9 @@ For each record of a `0x0D` batch, the SIEM:
 - `auth.attempt`: `method`, `password_mode`, `password_length`, and `password_hmac_sha256` with `password_key_id`
   when the mode is `hmac_sha256`. Never a password value.
 - `session.end`: `reason`, `duration_ms`, `bytes_in`, `auth_attempts`.
-- `http.request`: `method`, `target` (at most 256 bytes) and `status`. Never header values or the body.
+- `http.request`: `method`, `target` and `status`. `target` is the path only (at most 256 bytes): user
+  information, query, fragment and path parameters are removed, so no parameter value reaches correlation. Never
+  header values or the body (which sensors no longer store).
 
 ## Category and severity per kind
 
@@ -97,6 +99,9 @@ deduplicated by `event_id` only (not by session), and raise one `high` alert per
 - Rule 2 only applies in the default `hmac_sha256` password mode: `length_only` and `none` carry no fingerprint, and
   a `plain` value is stripped at ingest. Fingerprints only compare within one `key_id`, so a key rotation starts
   afresh.
+- **Recommendation: one capture HMAC key per tenant.** Cross-decoy credential matching (rule 2 and the spray rule)
+  only works between sensors that share a capture key and `key_id`. Give every sensor of a tenant the same key file
+  and `key_id`, and give each tenant its own key, so hashes never compare across tenants. Rotate per tenant.
 - Neither rule ever gives `critical`.
 
 ### Escalation to `critical`
@@ -115,8 +120,10 @@ deduplicated by `event_id` only (not by session), and raise one `high` alert per
   - `deception_credential_spray` (`high`, cross-device): `deception.auth.credential` from the same `indicator` on
     two or more decoys within 10 minutes. This needs grouping by `indicator`, which the SIEM's rules do not offer
     today. Rule 1 above covers the single-decoy case.
-  - `deception_probe_then_credential` (`medium`, single device): `deception.session.start` followed by
-    `deception.auth.credential` from the same `indicator` within 10 minutes.
+  - `deception_probe_then_credential` (`medium`, single device, as agreed in the SIEM review of #12):
+    `deception.session.start` followed by `deception.auth.credential` from the same `indicator` within 10 minutes.
+  - Both suggested rules are also in `schemas/siem-mapping.v1.json` (`correlation.suggested_rules`) and in
+    `chimera_event::siem_mapping::SUGGESTED_RULES`.
   - Per-event alerting: any `medium` production decoy event raises an alert at its own severity, subject to the
     alert deduplication below.
 

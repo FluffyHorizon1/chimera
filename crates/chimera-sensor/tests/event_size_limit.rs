@@ -17,7 +17,7 @@ use chimera_event::{
 };
 use chimera_sensor::capture::{self, PasswordPolicy};
 use chimera_sensor::config::{HttpConfig, MAX_RAW_INPUT_BYTES, SpoolConfig};
-use chimera_sensor::http::{HttpDecoy, MAX_EVENT_BODY_BYTES};
+use chimera_sensor::http::HttpDecoy;
 use chimera_sensor::signing::EventSigner;
 use chimera_sensor::sink::EventSink;
 use chimera_sensor::spool::{SpoolStats, run_writer, within_event_limit};
@@ -237,7 +237,6 @@ async fn worst_case_http_request_is_bounded_not_dropped() {
         LONG_TENANT.into(),
         big_sensor("http"),
         PasswordPolicy::Plain,
-        MAX_RAW_INPUT_BYTES,
         sink,
     ));
     let (stop, stop_rx) = watch::channel(false);
@@ -295,8 +294,10 @@ async fn worst_case_http_request_is_bounded_not_dropped() {
     assert!(r.headers_truncated);
     assert!(!r.headers.is_empty());
     let b = r.body.as_ref().unwrap();
-    assert!(b.truncated);
-    assert_eq!(b.captured_bytes, MAX_EVENT_BODY_BYTES as u64);
+    // Bodies are never stored (SIEM review of #12): only metadata.
+    assert!(b.redacted);
+    assert_eq!(b.captured_bytes, 0);
+    assert!(b.b64.is_empty() && b.sha256.is_empty());
     for e in &got {
         let n = signed_len(&signer, e);
         assert!(n <= MAX_EVENT_BYTES, "{} is {n} bytes signed", e.kind());

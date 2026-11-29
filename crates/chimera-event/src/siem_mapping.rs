@@ -98,6 +98,40 @@ pub const REPEAT_RULES: [RepeatRule; 2] = [
     },
 ];
 
+/// A further SIEM rule Chimera suggests (names for the SIEM to adopt or change; not on the wire).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SuggestedRule {
+    /// Suggested rule name.
+    pub name: &'static str,
+    /// What the rule matches.
+    pub matches: &'static str,
+    /// Sliding window, in seconds.
+    pub window_secs: u64,
+    /// Whether the rule spans several decoys (`device_id`s).
+    pub cross_device: bool,
+    /// Severity of the resulting alert.
+    pub severity: Severity,
+}
+
+/// Suggested rules beyond [`REPEAT_RULES`]. A probe followed by a credential is one actor's ordinary sequence on
+/// one decoy, so it stays `medium` (SIEM review of #12); only spraying across decoys is `high`.
+pub const SUGGESTED_RULES: [SuggestedRule; 2] = [
+    SuggestedRule {
+        name: "deception_probe_then_credential",
+        matches: "deception.session.start followed by deception.auth.credential from the same indicator",
+        window_secs: 600,
+        cross_device: false,
+        severity: Severity::Medium,
+    },
+    SuggestedRule {
+        name: "deception_credential_spray",
+        matches: "deception.auth.credential from the same indicator on two or more decoys",
+        window_secs: 600,
+        cross_device: true,
+        severity: Severity::High,
+    },
+];
+
 /// `CorrEvent.source` for every Chimera event.
 pub const SOURCE: &str = "chimera";
 
@@ -220,12 +254,33 @@ fn detail(event: &Event) -> String {
             d.insert("method".into(), prefix(&h.method.text, 16).into());
             d.insert(
                 "target".into(),
-                prefix(&h.target.text, MAX_DETAIL_TARGET_BYTES).into(),
+                prefix(&target_path(&h.target.text), MAX_DETAIL_TARGET_BYTES).into(),
             );
             d.insert("status".into(), h.status.into());
         }
     }
     fit(d)
+}
+
+/// The path of a request target for `detail`: user information, query, fragment and path parameters removed, so
+/// no parameter value (redacted or not) reaches correlation.
+pub fn target_path(target: &str) -> String {
+    let (head, rest) = match target.split_once("://") {
+        Some((scheme, rest))
+            if !scheme.is_empty()
+                && scheme
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b)) =>
+        {
+            let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            let authority = &rest[..end];
+            let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+            (format!("{scheme}://{host}"), &rest[end..])
+        }
+        _ => (String::new(), target),
+    };
+    let end = rest.find(['?', '#', ';']).unwrap_or(rest.len());
+    format!("{head}{}", &rest[..end])
 }
 
 /// Serialise `d`, shortening its free-text members (escaping can multiply their size) until it fits
@@ -306,6 +361,13 @@ pub fn mapping_table() -> Value {
                 "window_secs": r.window_secs,
                 "severity": r.severity.as_str(),
             })).collect::<Vec<_>>(),
+            "suggested_rules": SUGGESTED_RULES.iter().map(|r| json!({
+                "name": r.name,
+                "matches": r.matches,
+                "window_secs": r.window_secs,
+                "cross_device": r.cross_device,
+                "severity": r.severity.as_str(),
+            })).collect::<Vec<_>>(),
             "critical": {
                 "rule": "multi_device_campaign",
                 "requires": "high repeat-rule hits on at least min_distinct_devices distinct device_ids",
@@ -335,7 +397,7 @@ pub fn mapping_table() -> Value {
             {"kind": "session.end", "category": "deception.session.end", "severity": "low",
              "meaning": "session summary"},
             {"kind": "http.request", "category": "deception.http.request", "severity": "low",
-             "meaning": "HTTP request to a decoy (the SIEM's content rules may raise it, at most to medium)"},
+             "meaning": "HTTP request to a decoy (the SIEM's content rules may raise it, at most to medium); detail.target is the path only"},
         ],
     })
 }

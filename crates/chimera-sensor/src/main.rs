@@ -429,7 +429,6 @@ async fn run(config: Config, policy: PasswordPolicy) -> Result<()> {
                 config.sensor.tenant.clone(),
                 sensor.clone(),
                 policy.clone(),
-                config.capture.raw_input_max_bytes,
                 sink.clone(),
             )
             .with_admission(Arc::clone(&admission)),

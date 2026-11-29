@@ -297,13 +297,59 @@ fn tail_is_ambiguous(body: &[u8]) -> bool {
     })
 }
 
-/// Redact a request target outside `plain`; `None` when nothing changed.
+/// Parameter names that carry a secret other than a password (tokens, API keys, session identifiers, signatures).
+/// A name matches when, decoded and lowercased, it equals one of these or ends with one after `_`, `-` or `.`
+/// (`access_token`, `client_secret`, `x-api-key`).
+const SECRET_KEYS: &[&str] = &[
+    "token",
+    "secret",
+    "apikey",
+    "api_key",
+    "api-key",
+    "key",
+    "auth",
+    "authorization",
+    "credential",
+    "credentials",
+    "session",
+    "sessionid",
+    "session_id",
+    "sid",
+    "jsessionid",
+    "phpsessid",
+    "sig",
+    "signature",
+    "otp",
+    "code",
+];
+
+/// Whether a parameter name carries a secret other than a password ([`SECRET_KEYS`]).
+pub fn is_secret_like_key(key: &[u8]) -> bool {
+    let matches = |k: &[u8]| {
+        let k = String::from_utf8_lossy(k).to_ascii_lowercase();
+        let k = k.trim_end_matches("[]");
+        SECRET_KEYS.iter().any(|s| {
+            k == *s
+                || k.strip_suffix(s)
+                    .is_some_and(|head| head.ends_with(['_', '-', '.', '[']))
+                || k.strip_suffix(']')
+                    .and_then(|k| k.strip_suffix(s))
+                    .is_some_and(|head| head.ends_with('['))
+        })
+    };
+    matches(key) || matches(&decode_once(key))
+}
+
+/// Redact a request target; `None` when nothing changed.
 ///
 /// - The user information of an absolute-form target (`http://user:secret@host/`) is replaced.
 /// - In the query, fragment and path parameters (after the first `?`, `#` or `;`), every `name=value` part whose
-///   name or value may mention a password has its value replaced, and every bare part that may mention one is
-///   replaced whole. Parts are split at `&`, `;`, `#` and `?`.
-pub fn redact_target(target: &[u8]) -> Option<Vec<u8>> {
+///   name is secret-like ([`is_secret_like_key`]) has its value replaced, in every capture mode.
+/// - With `passwords` (every mode except `plain`), every `name=value` part whose name or value may mention a
+///   password has its value replaced, and every bare part that may mention one is replaced whole.
+///
+/// Parts are split at `&`, `;`, `#` and `?`.
+pub fn redact_target(target: &[u8], passwords: bool) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(target.len());
     let mut changed = false;
     let mut rest = target;
@@ -347,7 +393,9 @@ pub fn redact_target(target: &[u8]) -> Option<Vec<u8>> {
         match part.iter().position(|&b| b == b'=') {
             Some(eq) => {
                 let (key, value) = (&part[..eq], &part[eq + 1..]);
-                if is_password_like_key(key) || may_mention_password(value) {
+                if is_secret_like_key(key)
+                    || (passwords && (is_password_like_key(key) || may_mention_password(value)))
+                {
                     out.extend_from_slice(key);
                     out.push(b'=');
                     out.extend_from_slice(REDACTED);
@@ -356,7 +404,7 @@ pub fn redact_target(target: &[u8]) -> Option<Vec<u8>> {
                     out.extend_from_slice(part);
                 }
             }
-            None if !part.is_empty() && may_mention_password(part) => {
+            None if passwords && !part.is_empty() && may_mention_password(part) => {
                 out.extend_from_slice(REDACTED);
                 changed = true;
             }
@@ -492,7 +540,7 @@ Content-Transfer-Encoding: base64\r\n\r\naHVudGVyMg==\r\n--b--\r\n";
 
     #[test]
     fn targets() {
-        let r = |t: &[u8]| redact_target(t).map(|v| String::from_utf8(v).unwrap());
+        let r = |t: &[u8]| redact_target(t, true).map(|v| String::from_utf8(v).unwrap());
         assert_eq!(
             r(b"/login?user=a&pass=s&x=1").unwrap(),
             "/login?user=a&pass=REDACTED&x=1"
@@ -515,6 +563,45 @@ Content-Transfer-Encoding: base64\r\n\r\naHVudGVyMg==\r\n--b--\r\n";
         assert_eq!(r(b"http://example.test/x"), None);
         // The path itself is kept: it names a resource, not a value.
         assert_eq!(r(b"/password/reset"), None);
+    }
+
+    #[test]
+    fn secret_parameters_are_redacted_in_every_mode() {
+        for passwords in [true, false] {
+            let r = |t: &[u8]| redact_target(t, passwords).map(|v| String::from_utf8(v).unwrap());
+            for (input, want) in [
+                ("/a?token=abc&x=1", "/a?token=REDACTED&x=1"),
+                ("/a?access_token=abc", "/a?access_token=REDACTED"),
+                ("/a?client_secret=abc", "/a?client_secret=REDACTED"),
+                ("/a?API_KEY=abc", "/a?API_KEY=REDACTED"),
+                ("/a?x-api-key=abc", "/a?x-api-key=REDACTED"),
+                ("/a?apikey=abc", "/a?apikey=REDACTED"),
+                ("/a;jsessionid=abc", "/a;jsessionid=REDACTED"),
+                ("/a?PHPSESSID=abc", "/a?PHPSESSID=REDACTED"),
+                ("/a?sig=abc&q=1", "/a?sig=REDACTED&q=1"),
+                ("/a#auth=abc", "/a#auth=REDACTED"),
+                ("/a?user[token]=abc", "/a?user[token]=REDACTED"),
+                ("/a?%74oken=abc", "/a?%74oken=REDACTED"),
+                ("http://u:p@example.test/", "http://REDACTED@example.test/"),
+            ] {
+                assert_eq!(
+                    r(input.as_bytes()).as_deref(),
+                    Some(want),
+                    "{input} ({passwords})"
+                );
+            }
+            for keep in [
+                "/a?q=tokens",
+                "/a?monkey=1",
+                "/a?oauth_version=1",
+                "/a?page=2",
+            ] {
+                assert_eq!(r(keep.as_bytes()), None, "{keep}");
+            }
+        }
+        // Password parameters are left alone only in `plain`.
+        assert_eq!(redact_target(b"/a?pass=s", false), None);
+        assert!(redact_target(b"/a?pass=s", true).is_some());
     }
 
     #[test]

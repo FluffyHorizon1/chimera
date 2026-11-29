@@ -38,9 +38,6 @@ pub const ENVELOPE_RESERVE: usize = 2048;
 pub const MAX_REQUEST_DATA_JSON: usize = chimera_event::MAX_EVENT_BYTES - ENVELOPE_RESERVE;
 /// Most bytes the request target may take as JSON in an event; a longer one is cut and marked truncated.
 pub const MAX_TARGET_JSON: usize = 16 * 1024;
-/// Most body bytes carried in an event (16 KiB as base64). `http.max_body_bytes` bounds what is read, and may be
-/// larger; the rest is marked truncated.
-pub const MAX_EVENT_BODY_BYTES: usize = 12 * 1024;
 
 /// Credentials longer than this are cut (and marked truncated) in `auth.attempt` events.
 const MAX_CREDENTIAL_BYTES: usize = 256;
@@ -416,7 +413,6 @@ fn render(resp: &Response<'_>, server_header: &str, head_only: bool, keep_alive:
 pub struct HttpDecoy {
     pub config: HttpConfig,
     pub policy: PasswordPolicy,
-    raw_input_max_bytes: usize,
     common: Common,
     pages: Pages,
 }
@@ -427,7 +423,6 @@ impl HttpDecoy {
         tenant: String,
         mut sensor: SensorInfo,
         policy: PasswordPolicy,
-        raw_input_max_bytes: usize,
         sink: EventSink,
     ) -> Self {
         sensor.decoy = "http".into();
@@ -443,7 +438,6 @@ impl HttpDecoy {
         Self {
             config,
             policy,
-            raw_input_max_bytes,
             common,
             pages,
         }
@@ -552,8 +546,9 @@ impl<'a> Session<'a> {
         self.emit(EventBody::SessionStart(SessionStart {
             transport: Transport::Tcp,
         }));
-        // Raw input contains any password submitted: raw bytes are kept only under `plain` (see the policy).
-        let mut raw = decoy.policy.raw_recorder(decoy.raw_input_max_bytes);
+        // Raw HTTP input carries bodies and cookies, which are never stored (SIEM review of #12): only its length,
+        // and its keyed hash under `hmac_sha256`, whatever the password mode.
+        let mut raw = decoy.policy.raw_recorder_without_bytes();
         let mut buf = Vec::new();
         let reason = self
             .converse(&mut stream, &mut shutdown, deadline, &mut raw, &mut buf)
@@ -699,7 +694,7 @@ impl<'a> Session<'a> {
 
             self.requests += 1;
             let (resp, creds) = self.route(&head, &body);
-            self.record_request(&head, declared, &body, body_truncated, &creds, resp.status);
+            self.record_request(&head, declared, &body, body_truncated, resp.status);
             for cred in &creds {
                 self.record_attempt(cred);
             }
@@ -813,23 +808,11 @@ impl<'a> Session<'a> {
         declared: Option<u64>,
         body: &[u8],
         body_truncated: bool,
-        creds: &[Credential],
         status: u16,
     ) {
         let redact = !self.decoy.policy.is_plain();
-        // Withhold any body that carries, may carry, or cannot be checked for a password (see `redact`).
-        let body_has_password = creds.iter().any(|c| c.method == "http_form")
-            || form_credential(body).is_some()
-            || redact::withhold_body(
-                head.header("content-type"),
-                head.header("content-encoding"),
-                body,
-                body_truncated,
-            );
-        let target = match redact
-            .then(|| redact::redact_target(&head.target))
-            .flatten()
-        {
+        // Secret-like parameters are redacted in every mode; password parameters outside `plain`.
+        let target = match redact::redact_target(&head.target, redact) {
             Some(t) => capture::text_within(&t, false, MAX_TARGET_JSON),
             None => capture::text_within(&head.target, false, MAX_TARGET_JSON),
         };
@@ -837,7 +820,10 @@ impl<'a> Session<'a> {
             .headers
             .iter()
             .map(|(name, value)| {
-                if redact && redact::withhold_header(name, value) {
+                // Cookies are session secrets: only their presence is recorded, in every mode.
+                if name.eq_ignore_ascii_case(b"cookie")
+                    || (redact && redact::withhold_header(name, value))
+                {
                     HttpHeader {
                         name: capture::text(name, false),
                         value: CapturedText {
@@ -856,27 +842,15 @@ impl<'a> Session<'a> {
                 }
             })
             .collect();
-        let body = (declared.is_some() || !body.is_empty()).then(|| {
-            if redact && body_has_password {
-                HttpBody {
-                    declared_length: declared,
-                    b64: String::new(),
-                    captured_bytes: 0,
-                    sha256: String::new(),
-                    truncated: body_truncated,
-                    redacted: true,
-                }
-            } else {
-                let kept = &body[..body.len().min(MAX_EVENT_BODY_BYTES)];
-                HttpBody {
-                    declared_length: declared,
-                    b64: B64.encode(kept),
-                    captured_bytes: kept.len() as u64,
-                    sha256: capture::sha256_hex(kept),
-                    truncated: body_truncated || kept.len() < body.len(),
-                    redacted: false,
-                }
-            }
+        // Request bodies are never stored (#12 review): only the declared length and whether the body was cut
+        // short. Credentials in a login form are recorded separately, as an `auth.attempt`.
+        let body = (declared.is_some() || !body.is_empty()).then(|| HttpBody {
+            declared_length: declared,
+            b64: String::new(),
+            captured_bytes: 0,
+            sha256: String::new(),
+            truncated: body_truncated,
+            redacted: true,
         });
         tracing::info!(
             src = %self.src.ip, session = %self.id, request = self.requests,

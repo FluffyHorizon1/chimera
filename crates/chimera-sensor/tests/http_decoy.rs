@@ -63,7 +63,6 @@ async fn start(config: HttpConfig, policy: PasswordPolicy) -> Harness {
         TENANT.into(),
         sensor(),
         policy,
-        4096,
         sink,
     ));
     let (stop, stop_rx) = watch::channel(false);
@@ -198,7 +197,9 @@ async fn records_form_login_attempts() {
     let r = requests(&events)[0];
     let b = r.body.as_ref().unwrap();
     assert_eq!(b.declared_length, Some(body.len() as u64));
-    assert_eq!(b.captured_bytes, body.len() as u64);
+    // Bodies are never stored, even in `plain` (SIEM review of #12); the credentials are in the auth.attempt.
+    assert_eq!(b.captured_bytes, 0);
+    assert!(b.redacted && b.b64.is_empty() && b.sha256.is_empty());
     // The http.request event precedes the attempt it carried.
     let kinds: Vec<_> = events.iter().map(Event::kind).collect();
     assert_eq!(
@@ -325,11 +326,12 @@ async fn default_keyed_mode_records_known_hmacs_and_bodies_without_passwords() {
         p.hmac_sha256.as_deref(),
         Some("8629d712da366318588317f3f98c728c71d4819f843d95db8803c019c561c1e7")
     );
-    // A body without any password-like name is still captured.
+    // A body without any password-like name is not stored either: only its metadata.
     let r = requests(&events);
     let body = r[1].body.as_ref().unwrap();
-    assert!(!body.redacted);
-    assert_eq!(body.captured_bytes, 5);
+    assert!(body.redacted);
+    assert_eq!(body.captured_bytes, 0);
+    assert_eq!(body.declared_length, Some(5));
 }
 
 #[tokio::test]
@@ -343,8 +345,11 @@ async fn plain_mode_events_validate() {
     exchange(h.addr, req.as_bytes()).await;
     let events = h.stop().await;
     Validator::new().check_all(&events);
+    // HTTP raw input carries bodies and cookies, so not even `plain` keeps its bytes or an unkeyed hash.
     let raw = &end(&events).raw_input;
-    assert!(raw.captured_bytes > 0 && raw.sha256.len() == 64 && raw.hmac_sha256.is_none());
+    assert!(raw.captured_bytes == 0 && raw.b64.is_empty() && raw.sha256.is_empty());
+    assert!(raw.hmac_sha256.is_none());
+    assert_eq!(raw.total_bytes, end(&events).bytes_in);
 }
 
 #[tokio::test]
@@ -424,7 +429,8 @@ async fn long_bodies_are_truncated_and_close_the_connection() {
     assert!(reply.contains("Connection: close"));
     let events = h.stop().await;
     let body = requests(&events)[0].body.clone().unwrap();
-    assert_eq!(body.captured_bytes, 16);
+    assert_eq!(body.captured_bytes, 0);
+    assert!(body.redacted && body.b64.is_empty());
     assert!(body.truncated);
     assert_eq!(body.declared_length, Some(1000));
     assert_eq!(end(&events).reason, EndReason::ByteLimit);
@@ -583,5 +589,41 @@ async fn non_plain_capture_redaction_is_fail_safe() {
             r[5].body.as_ref().unwrap().redacted,
             "compressed body withheld"
         );
+    }
+}
+
+/// SIEM review of #12: in every password mode, bodies are never stored, `Cookie` values are withheld, and
+/// secret-like target parameters are redacted.
+#[tokio::test]
+async fn bodies_cookies_and_secret_parameters_are_never_stored() {
+    for policy in [PasswordPolicy::Plain, PasswordPolicy::LengthOnly] {
+        let h = start(fast(), policy).await;
+        let body = "comment=hello";
+        let req = format!(
+            "POST /search?q=router&access_token=SYNTHETIC1&x-api-key=SYNTHETIC2 HTTP/1.1\r\nHost: x\r\n\
+             Cookie: sid=SYNTHETIC3; theme=dark\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        exchange(h.addr, req.as_bytes()).await;
+        let events = h.stop().await;
+        let r = requests(&events)[0];
+        let b = r.body.as_ref().unwrap();
+        assert!(b.redacted && b.b64.is_empty() && b.sha256.is_empty() && b.captured_bytes == 0);
+        assert_eq!(b.declared_length, Some(body.len() as u64));
+        let cookie = r
+            .headers
+            .iter()
+            .find(|h| h.name.text.eq_ignore_ascii_case("cookie"))
+            .unwrap();
+        assert!(cookie.redacted && cookie.value.text.is_empty());
+        assert_eq!(
+            r.target.text,
+            "/search?q=router&access_token=REDACTED&x-api-key=REDACTED"
+        );
+        let line = serde_json::to_string(&events).unwrap();
+        for secret in ["SYNTHETIC1", "SYNTHETIC2", "SYNTHETIC3", "hello", "aGVsbG8"] {
+            assert!(!line.contains(secret), "{secret} stored");
+        }
+        Validator::new().check_all(&events);
     }
 }

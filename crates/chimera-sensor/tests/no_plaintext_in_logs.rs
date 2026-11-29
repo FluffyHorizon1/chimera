@@ -64,7 +64,6 @@ async fn exercise(policy: &PasswordPolicy) -> Vec<Event> {
         "test-tenant".into(),
         sensor(),
         policy.clone(),
-        4096,
         sink,
     ));
     let servers = [
