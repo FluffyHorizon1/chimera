@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::admission::Admission;
 use crate::capture::{self, PasswordPolicy, RawRecorder};
 use crate::config::TelnetConfig;
-use crate::server::{self, Common, Decoy, io_end_reason, stopped};
+use crate::server::{self, Common, Decoy, io_end_reason, pause_until, stopped, write_bounded};
 use crate::sink::EventSink;
 
 /// Maximum option negotiations recorded per session for the fingerprint.
@@ -132,6 +132,9 @@ impl TelnetDecoder {
                 }
                 DecodeState::SubnegIac { len } => match b {
                     SE => DecodeState::Data,
+                    // `IAC IAC` and stray `IAC x` pairs count towards the bound too (#20): otherwise a stream of them
+                    // would be swallowed as framing for the whole session.
+                    _ if len >= MAX_SUBNEG_BYTES => DecodeState::Data,
                     _ => DecodeState::Subneg { len: len + 1 },
                 },
             };
@@ -271,7 +274,9 @@ impl Decoy for TelnetDecoy {
         dst: Endpoint,
         shutdown: watch::Receiver<bool>,
     ) {
-        Session::new(&self, src, dst).run(stream, shutdown).await;
+        Session::new(&self, src, dst, shutdown.clone())
+            .run(stream, shutdown)
+            .await;
     }
 }
 
@@ -283,6 +288,10 @@ enum Prompt {
 
 struct Session<'a> {
     decoy: &'a TelnetDecoy,
+    /// End of the session's time budget; also bounds every write.
+    deadline: Instant,
+    /// Shutdown signal for writes and delays (reads use the one passed down).
+    shutdown: watch::Receiver<bool>,
     id: Uuid,
     seq: u32,
     src: Endpoint,
@@ -295,9 +304,16 @@ struct Session<'a> {
 type Step = Result<(), EndReason>;
 
 impl<'a> Session<'a> {
-    fn new(decoy: &'a TelnetDecoy, src: Endpoint, dst: Endpoint) -> Self {
+    fn new(
+        decoy: &'a TelnetDecoy,
+        src: Endpoint,
+        dst: Endpoint,
+        shutdown: watch::Receiver<bool>,
+    ) -> Self {
         Self {
             decoy,
+            deadline: Instant::now() + decoy.config.session_timeout(),
+            shutdown,
             id: Uuid::now_v7(),
             seq: 0,
             src,
@@ -322,10 +338,8 @@ impl<'a> Session<'a> {
     }
 
     async fn send(&mut self, stream: &mut TcpStream, bytes: &[u8]) -> Step {
-        stream
-            .write_all(bytes)
-            .await
-            .map_err(|e| io_end_reason(&e))?;
+        let idle = self.decoy.config.idle_timeout();
+        write_bounded(stream, bytes, idle, self.deadline, &mut self.shutdown).await?;
         self.bytes_out += bytes.len() as u64;
         Ok(())
     }
@@ -339,7 +353,7 @@ impl<'a> Session<'a> {
         let decoy: &'a TelnetDecoy = self.decoy;
         let cfg = &decoy.config;
         let started = Instant::now();
-        let deadline = started + cfg.session_timeout();
+        let deadline = self.deadline;
         tracing::info!(src = %self.src.ip, port = self.src.port, session = %self.id, "telnet: session start");
         self.emit(EventBody::SessionStart(SessionStart {
             transport: Transport::Tcp,
@@ -450,10 +464,11 @@ impl<'a> Session<'a> {
                             truncated: false,
                         });
                         self.record_attempt(&user, &line);
-                        tokio::time::sleep_until(
+                        pause_until(
                             (Instant::now() + cfg.failure_delay()).min(deadline),
+                            shutdown,
                         )
-                        .await;
+                        .await?;
                         self.send(stream, b"\r\nLogin incorrect\r\n").await?;
                         if self.attempts >= cfg.max_attempts {
                             return Err(EndReason::MaxAttempts);
@@ -551,6 +566,39 @@ mod tests {
             !data.is_empty(),
             "decoder must fall back to data after the bound"
         );
+    }
+
+    #[test]
+    fn escaped_iac_pairs_in_subnegotiation_are_bounded() {
+        // #20: `IAC IAC` pairs inside a subnegotiation count towards the bound like any other byte.
+        let mut input = vec![IAC, SB, 24];
+        for _ in 0..MAX_SUBNEG_BYTES + 50 {
+            input.extend_from_slice(&[IAC, IAC]);
+        }
+        input.extend_from_slice(b"root");
+        let (data, _) = decode(&input);
+        assert!(
+            data.ends_with(b"root"),
+            "decoder must fall back to data after the bound"
+        );
+        assert!(data.len() < 100, "{} bytes", data.len());
+    }
+
+    #[test]
+    fn decoder_completes_every_state_on_every_byte() {
+        // Every byte value from every state: no panic, and data always resumes once framing is closed.
+        for first in 0..=255u8 {
+            for second in 0..=255u8 {
+                let mut d = TelnetDecoder::new();
+                let mut out = Vec::new();
+                d.decode(&[IAC, first, second, IAC, SE], &mut out);
+                d.decode(&[IAC, SE], &mut out);
+                out.clear();
+                d.decode(b"ok", &mut out);
+                // After `IAC SB opt ... IAC SE` or any command, plain bytes are data again.
+                assert_eq!(out, b"ok", "IAC {first} {second}");
+            }
+        }
     }
 
     #[test]
