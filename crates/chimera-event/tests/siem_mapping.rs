@@ -8,10 +8,11 @@
 use std::path::{Path, PathBuf};
 
 use chimera_event::siem_mapping::{
-    CATEGORY_CREDENTIAL, CRITICAL_MIN_DISTINCT_DEVICES, CorrEvent, INDICATOR_PREFIX_LEN,
-    MAX_DETAIL_BYTES, MAX_EVENT_SEVERITY, MAX_REPEAT_SEVERITY, MAX_TARGET_USER_BYTES, REPEAT_RULES,
-    SOURCE, SUGGESTED_RULES, Severity, category, feeds_correlation, mapping_table,
-    suggested_severity, target_path, to_corr_event,
+    CATEGORY_CREDENTIAL, CORRELATION_STATUS, CRITICAL_MIN_DISTINCT_DEVICES, CRITICAL_WINDOW_SECS,
+    CorrEvent, DEDUP_KEYS, DROP_AT_INGEST, INDICATOR_PREFIX_LEN, MAX_DETAIL_BYTES,
+    MAX_EVENT_SEVERITY, MAX_REPEAT_SEVERITY, MAX_TARGET_USER_BYTES, REPEAT_RULES, SOURCE,
+    SUGGESTED_RULES, Severity, category, feeds_correlation, mapping_table, suggested_severity,
+    target_path, to_corr_event,
 };
 use chimera_event::{Environment, Event, EventBody, KINDS, PasswordMode, json_schema};
 use serde_json::{Value, json};
@@ -239,8 +240,8 @@ fn repeat_rules_are_in_the_table() {
         );
         assert_eq!(t["severity"], "high");
     }
-    // Rule 1: 3 password-bearing attempts from one source in 10 minutes. Rule 2: one fingerprint in 2 sessions or
-    // on 2 decoys in 24 hours (key_id + hmac only).
+    // HIGH 1: 3 credential events from one (tenant, source) in 10 minutes. HIGH 2: one fingerprint on 2 enrolled
+    // sensors in 24 hours (tenant + key_id + hmac only).
     assert_eq!(
         (REPEAT_RULES[0].threshold, REPEAT_RULES[0].window_secs),
         (3, 600)
@@ -371,6 +372,118 @@ fn documented_example_is_current() {
         doc.contains(&text),
         "docs/SIEM_MAPPING.md must contain the generated auth.attempt CorrEvent:\n{text}"
     );
+}
+
+/// The SIEM review of #12 (issue comment 7263210154), value by value: the code, the committed table and
+/// SIEM_MAPPING.md say exactly what the review agreed, and nothing is left "to confirm".
+#[test]
+fn siem_review_values_match_code_table_and_doc() {
+    let table: Value = serde_json::from_str(&read(&table_path())).unwrap();
+    let doc = read(&root().join("docs/SIEM_MAPPING.md"));
+    let c = &table["correlation"];
+
+    // (1) A single credential attempt is medium.
+    let row = table["kinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["category"] == CATEGORY_CREDENTIAL)
+        .unwrap();
+    assert_eq!(row["severity"], "medium");
+
+    // (2) HIGH 1, HIGH 2 and CRITICAL exactly as defined.
+    let [h1, h2] = REPEAT_RULES;
+    assert_eq!(
+        (h1.id, h1.name, h1.threshold, h1.window_secs),
+        ("HIGH 1", "deception_credential_spray", 3, 600)
+    );
+    assert!(h1.group_by.starts_with("(tenant, source)"));
+    assert!(h1.count.contains("distinct event_ids"));
+    assert_eq!(INDICATOR_PREFIX_LEN, (32, 64));
+    assert_eq!(
+        (h2.id, h2.name, h2.threshold, h2.window_secs),
+        ("HIGH 2", "deception_credential_reuse", 2, 86_400)
+    );
+    assert_eq!(
+        h2.group_by,
+        "(tenant, password.key_id, password.hmac_sha256); never the value"
+    );
+    assert_eq!(h2.count, "distinct enrolled sensor_ids");
+    for (r, t) in REPEAT_RULES
+        .iter()
+        .zip(c["repeat_rules"].as_array().unwrap())
+    {
+        assert_eq!(t["id"], r.id);
+        assert_eq!(t["group_by"], r.group_by);
+        assert_eq!(t["count"], r.count);
+        assert_eq!(t["result_category"], r.result_category);
+        assert_eq!(t["alert_once_per"], r.alert_once_per);
+    }
+    assert_eq!(
+        (CRITICAL_MIN_DISTINCT_DEVICES, CRITICAL_WINDOW_SECS),
+        (2, 300)
+    );
+    assert_eq!(c["critical"]["window_secs"], 300);
+    assert_eq!(c["critical"]["min_distinct_devices"], 2);
+    let requires = c["critical"]["requires"].as_str().unwrap();
+    assert!(requires.contains("distinct enrolled sensor_ids") && requires.contains("same tenant"));
+    assert!(requires.contains("verified high"));
+    for line in [
+        "| HIGH 1: `deception_credential_spray` | (`tenant`, source), source aggregated to IPv4 `/32` or IPv6 `/64` | 3 or more distinct `event_id`s",
+        "| HIGH 2: `deception_credential_reuse` | (`tenant`, `password.key_id`, `password.hmac_sha256`), never the value | the same fingerprint on 2 or more distinct enrolled sensors (`sensor_id`s) | 86400 s (24 h)",
+        "2 or more distinct enrolled sensors (`sensor_id`s, equivalently bound `device_id`s) of the same tenant, each contributing a verified `high`, within 300 s",
+    ] {
+        assert!(doc.contains(line), "SIEM_MAPPING.md must say: {line}");
+    }
+
+    // (3) tenant is in every grouping and dedup key.
+    assert_eq!(
+        c["scope"],
+        "per tenant; nothing is ever counted or matched across tenants"
+    );
+    for r in REPEAT_RULES {
+        assert!(r.group_by.contains("tenant"), "{}", r.name);
+        assert!(r.alert_once_per.contains("tenant"), "{}", r.name);
+    }
+    for (purpose, key) in DEDUP_KEYS {
+        assert!(key.starts_with("(tenant, "), "{purpose}: {key}");
+        assert_eq!(c["dedup_keys"][purpose], key);
+        let doc_key = key
+            .trim_start_matches('(')
+            .split(") ")
+            .next()
+            .unwrap()
+            .trim_end_matches(')')
+            .split(", ")
+            .map(|f| format!("`{f}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert!(
+            doc.contains(&format!("({doc_key})")),
+            "SIEM_MAPPING.md lacks the {purpose} key ({doc_key})"
+        );
+    }
+
+    // (4) Query-string redaction of the http target is in the drop list, with bodies and Cookie values.
+    let drops = table["drop_at_ingest"].as_array().unwrap();
+    assert_eq!(drops.len(), DROP_AT_INGEST.len());
+    let has = |field: &str, rule: &str| {
+        drops.iter().any(|d| {
+            d["field"].as_str().unwrap().contains(field)
+                && d["rule"].as_str().unwrap().contains(rule)
+        })
+    };
+    assert!(has("data.target", "query-string redaction"));
+    assert!(has("data.body.b64, data.body.sha256", "always"));
+    assert!(has("Cookie", "always"));
+    assert!(doc.contains("re-applies the sensor's query-string redaction"));
+
+    // Nothing is left to confirm.
+    assert_eq!(c["status"], CORRELATION_STATUS);
+    let text = read(&table_path()) + &doc;
+    for marker in ["to confirm", "To confirm", "for the SIEM side to confirm"] {
+        assert!(!text.contains(marker), "still marked {marker:?}");
+    }
 }
 
 /// SIEM review of #12: a probe followed by a credential on one decoy is `medium`; no single-decoy suggested rule is
