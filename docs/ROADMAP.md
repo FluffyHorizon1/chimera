@@ -1,0 +1,243 @@
+# Chimera production-readiness roadmap
+
+Status: draft for review. Owner: Chimera PM. Last updated 2026-11-29.
+
+This roadmap takes Chimera (codename Lure) from its current Phase 0 foundation to a release-ready sensor. It
+complements [`DESIGN.md`](DESIGN.md), which stays the source of truth for architecture, the safety model and data
+protection, and [`EVENT_SCHEMA.md`](EVENT_SCHEMA.md), which specifies the wire format. Each item below is tracked as a
+GitHub issue under the matching milestone.
+
+Items marked **Owner decision** need a decision from the repository owner (Finnian Bond) before anyone acts on them:
+releases, deployments, repository settings or visibility, exposing decoys to the internet, and anything that costs
+money. Contributors prepare options and evidence for those items; they do not carry them out.
+
+## 1. Where we are
+
+| Area | State on `main` |
+| --- | --- |
+| Crates | `chimera-event` (schema types, no I/O) and `chimera-sensor` (decoys, spool, config, binary). Rust 2024, `unsafe_code` forbidden. |
+| Decoys | Low-interaction **Telnet** decoy. An **HTTP admin-panel** decoy and a shared decoy server were reviewed in PR #3 but merged into the stacked `feat/telnet-decoy` branch after that branch had already landed, so they are **not yet on `main`**. |
+| Event schema | `chimera.event/1`: Rust types, Markdown spec and one example. No machine-readable JSON Schema yet. |
+| Storage | Local JSON Lines spool, one file per UTC day, owner-only permissions on Unix, daily size cap, retention pruning. |
+| Config | TOML, validated at load (`check-config`), loopback defaults, documented by example file only. |
+| Logging | `tracing` with `RUST_LOG` filter, human-readable format only. No metrics. |
+| Tests | Unit tests plus loopback end-to-end tests for the Telnet decoy (and HTTP on the stacked branch). No fuzzing, coverage or property tests. |
+| CI | GitHub Actions: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test` on Ubuntu and Windows. No `cargo audit` or `cargo deny`. |
+| Docs | README, CONTRIBUTING, DESIGN (safety model, GDPR, phases, open questions), EVENT_SCHEMA. |
+| Packaging | None: no release profile, container image, service unit, SBOM or release workflow. |
+| SIEM integration | Designed, not built. The SIEM's agent protocol has moved on since the design was written (see M1). |
+
+## 2. Architecture (target)
+
+```
+ hostile traffic ─► decoy listeners (telnet, http, ssh-auth, …)   bounded state machines, never execute input
+                         │ chimera.event/1, bounded queue (drop + count)
+                         ▼
+                    spool writer (JSONL, 0600, cap, retention)     source of truth on the sensor
+                         │
+                         ▼ shipper (batched, sequenced, signed, resumable, mTLS)
+                    collector (SCS) ─► pseudonymise ─► training store
+                         │ per-client routing
+                         ▼
+                    SecureSeaHorse SIEM (client) ◄── model outputs
+```
+
+Target crate layout (agreed in the M0 crate-layout issue):
+
+| Crate | Role |
+| --- | --- |
+| `chimera-event` | Schema types, JSON Schema, validation helpers. No I/O. Shared by every component. |
+| `chimera-sensor` | Binary: config, decoy server, spool, metrics, logging. |
+| decoy modules (`telnet`, `http`, later `ssh`) | Protocol state machines, kept I/O-light so they can be fuzzed directly. Split into their own crate(s) if the layout issue decides so. |
+| `chimera-ship` (later) | Shipper and collector protocol. |
+| `chimera-siem` (later) | Adapter to the SecureSeaHorse ingest path. |
+
+## 3. Decoy types
+
+| Decoy | Status | Target milestone |
+| --- | --- | --- |
+| Telnet (login prompt, option negotiation, always refuses) | On `main` | Hardening in M2 |
+| HTTP admin panel (login form, Basic auth, always refuses) | Reviewed, stranded on `feat/telnet-decoy` | Re-land in M0, harden in M2 |
+| SSH auth-only (version, KEX fingerprint, credentials, always refuses) | Planned (DESIGN Phase 1) | M2 |
+| Decoy profiles / personas | Partial (`profile` field) | M2 |
+
+All decoys stay **low-interaction**. A medium-interaction emulated shell is out of scope until the owner decides
+otherwise (DESIGN Q6).
+
+## 4. Event schema `chimera.event/1`
+
+The schema is versioned by the `schema` field. Additive, optional changes keep `/1`; removing or renaming a field or
+changing its meaning bumps the major version, and consumers reject majors they do not know. The exact compatibility
+rule for new `kind` values must be settled before the HTTP decoy lands (the stacked branch relaxes it so that new kinds
+stay `/1` and consumers skip unknown kinds).
+
+The final shape is **to be agreed with the SecureSeaHorse SIEM team**; their spec is pending. Deliverables:
+
+- Rust types in `chimera-event` (source of truth).
+- `schemas/chimera.event.v1.schema.json` (JSON Schema 2020-12), generated or hand-written, checked in CI against the
+  Rust types and against every example.
+- One example per `kind` under `schemas/examples/`, using synthetic values and documentation address ranges only.
+- A mapping table to the SIEM's normalised event (`CorrEvent`) and, later, OCSF.
+
+Envelope sketch (draft, not normative until the schema issue is closed):
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/FluffyHorizon1/chimera/schemas/chimera.event.v1.schema.json",
+  "title": "chimera.event/1",
+  "type": "object",
+  "required": ["schema", "event_id", "ts", "sensor", "session_id", "seq", "src", "dst", "kind", "data"],
+  "properties": {
+    "schema": { "const": "chimera.event/1" },
+    "event_id": { "type": "string", "format": "uuid" },
+    "ts": { "type": "string", "format": "date-time" },
+    "sensor": {
+      "type": "object",
+      "required": ["sensor_id", "deployment_id", "environment", "decoy", "profile", "software"],
+      "properties": {
+        "sensor_id": { "type": "string", "pattern": "^[A-Za-z0-9._:-]{1,128}$" },
+        "deployment_id": { "type": "string", "pattern": "^[A-Za-z0-9._:-]{1,128}$" },
+        "environment": { "enum": ["lab", "production"] },
+        "decoy": { "type": "string" },
+        "profile": { "type": "string" },
+        "software": { "type": "string" }
+      }
+    },
+    "session_id": { "type": "string", "format": "uuid" },
+    "seq": { "type": "integer", "minimum": 0 },
+    "src": { "$ref": "#/$defs/endpoint" },
+    "dst": { "$ref": "#/$defs/endpoint" },
+    "kind": { "enum": ["session.start", "session.rejected", "auth.attempt", "session.end"] },
+    "data": { "type": "object" }
+  },
+  "$defs": {
+    "endpoint": {
+      "type": "object",
+      "required": ["ip", "port"],
+      "properties": {
+        "ip": { "type": "string", "anyOf": [{ "format": "ipv4" }, { "format": "ipv6" }] },
+        "port": { "type": "integer", "minimum": 0, "maximum": 65535 }
+      }
+    }
+  }
+}
+```
+
+Example (synthetic, RFC 5737 addresses):
+
+```json
+{"schema":"chimera.event/1","event_id":"01a22379-f97e-70d0-aba1-66dd2431755d","ts":"2026-11-28T18:45:26.014Z","sensor":{"sensor_id":"lab-sensor-01","deployment_id":"scs-lab","environment":"lab","decoy":"telnet","profile":"generic-router","software":"chimera-sensor 0.1.0"},"session_id":"01a22379-f95c-710a-8918-45bbf10579c0","seq":1,"src":{"ip":"203.0.113.7","port":51234},"dst":{"ip":"198.51.100.2","port":2323},"kind":"auth.attempt","data":{"attempt":1,"method":"telnet_login","username":{"text":"root"},"password":{"mode":"sha256","length":6,"sha256":"<hex>"},"success":false}}
+```
+
+## 5. Safe isolation of decoys
+
+Decoys face hostile traffic on purpose. In addition to the binding rules in DESIGN §2:
+
+- **Least privilege.** Run as a dedicated unprivileged user; never as root/Administrator. Use port forwarding for low
+  ports. Ship a hardened service unit (no new privileges, read-only system, private temp, restricted address families,
+  minimal capabilities) and a non-root, read-only container image.
+- **Sandboxing.** Evaluate OS sandboxing for the sensor process (for example seccomp or Landlock on Linux) once the
+  syscall surface is stable.
+- **No real credentials.** Decoy personas, banners and any planted credentials are synthetic. Nothing in the repo or a
+  decoy profile may be a working credential for any real system. Secret scanning runs in CI.
+- **Egress control.** The sensor makes no outbound connections until the shipper exists, then only to the collector.
+  Deployment guidance ships default-deny egress rules, and a test asserts the decoys never connect out.
+- **Bind defaults.** Listeners default to loopback. Binding to a non-loopback address must be an explicit,
+  validated choice in config, and the sensor logs a prominent warning when it does. Exposing a decoy to the public
+  internet is an **Owner decision**.
+- **Resource bounds.** Every limit has a default and an upper bound validated at load, including event volume per
+  source, so that a noisy peer cannot exhaust the queue or the daily spool budget.
+- **Input handling.** Protocol parsers are reviewed for input validation and bounded allocation, and fuzzed (M4).
+
+## 6. Milestones
+
+### M0 Foundations & CI
+
+Goal: one coherent `main`, a gating CI pipeline, and the agreed crate layout and schema types to build on.
+
+- Re-land the HTTP admin-panel decoy and shared decoy server (PR #3) on `main`, without dropping `docs/DESIGN.md`.
+- CI: add `cargo audit` and `cargo deny` (advisories, licences, bans, sources) with a checked-in `deny.toml`; keep
+  `fmt --check`, `clippy -D warnings`, `test`.
+- CI hardening: pin actions by commit SHA, pin the toolchain (`rust-toolchain.toml`) and an MSRV, cache builds,
+  least-privilege workflow permissions, Dependabot for Cargo and Actions.
+- Crate layout: decide and implement the workspace structure (section 2).
+- `chimera.event/1` schema types in `chimera-event`, agreed with the SIEM team (spec pending).
+- **Owner decision:** branch protection and required status checks on `main` (repository settings).
+
+### M1 Event schema & SIEM integration
+
+Goal: a published, machine-checkable schema and an agreed, authenticated path into the SIEM.
+
+- JSON Schema for `chimera.event/1` plus one example per kind; CI validates examples and emitted events.
+- Schema compatibility tests: round-trip, golden files, rejection of unknown major versions, handling of unknown
+  kinds.
+- **Owner decision (with SIEM team):** SIEM ingest transport. The agent protocol's message type 0x0C, proposed for
+  deception events in DESIGN §5, is now used by the SIEM for log batches, and the SIEM plans a protocol v3. Options:
+  a new message type, the planned syslog ingestor, or an authenticated JSON ingest route.
+- `CorrEvent` mapping and severity specification, reviewed with the SIEM team.
+- **Owner decision:** sensor identity and `device_id` provisioning.
+- Shipper design and first implementation (`chimera-ship`): batched, sequenced, resumable, mTLS (after the transport
+  decision).
+- Refresh DESIGN §5 to match the SIEM's current protocol.
+
+### M2 Decoy hardening & isolation
+
+- Explicit opt-in and validation for non-loopback binds.
+- Per-source event-rate limits and event-volume budgets.
+- Hardened service unit and sandboxing evaluation for the sensor process.
+- Egress control: reference firewall rules and a no-outbound-connections test.
+- No-real-credentials policy and secret scanning in CI.
+- Review input validation and resource bounds in the Telnet and HTTP parsers.
+- Review spool storage permissions and handling on all supported platforms.
+- SSH auth-only decoy.
+- Decoy profiles and fingerprint resistance.
+- **Owner decision:** default password capture mode (DESIGN Q5).
+
+### M3 Observability & configuration
+
+- Structured logging: optional JSON output, consistent field names, attacker data always escaped.
+- Metrics endpoint (loopback by default): sessions, rejections, events written and dropped, queue depth, spool bytes.
+- Health and heartbeat: liveness, sensor heartbeat events, tamper signals.
+- Configuration: reject unknown keys, document every setting (`docs/CONFIG.md`), validate ranges, redact nothing
+  sensitive into `check-config` output.
+
+### M4 Testing & fuzzing
+
+- `cargo-fuzz` targets: Telnet and HTTP parsers, config parsing, event deserialisation.
+- Scheduled fuzzing in CI with a stored corpus.
+- End-to-end test of the sensor binary: start, connect, check spool output against the JSON Schema.
+- Property tests for capture, limits and spool rotation.
+- Coverage reporting with an agreed floor.
+- Load and soak tests for the session and event limits.
+
+### M5 Security review & docs
+
+- Threat model (STRIDE) for sensor, spool, shipper and SIEM path.
+- Internal security review checklist, run before each release candidate. (This is an internal review, not an
+  external audit or certification.)
+- `SECURITY.md` with a private reporting route. **Owner decision:** enabling GitHub private vulnerability reporting.
+- Operator documentation: deployment guide, configuration reference, runbook.
+- **Owner decision:** data protection (DPIA, Legitimate Interests Assessment, controller/processor roles, internal
+  decoy data, DESIGN Q4 and Q7).
+- **Owner decision:** licence wording (DESIGN Q9).
+- Architecture decision records for major choices.
+
+### M6 Packaging & release-ready
+
+- Release build profile, version stamping, reproducible builds.
+- Container image: minimal, non-root, read-only root filesystem.
+- Linux packaging with the hardened service unit.
+- SBOM generation and artefact signing.
+- Release workflow that builds draft artefacts only.
+- Changelog and versioning policy (crate semver and schema version).
+- **Owner decision:** first release, publishing channels and any registry or hosting costs.
+- **Owner decision:** first production or internet-facing deployment (pilot).
+
+## 7. Definition of production-ready
+
+- `main` builds; CI (fmt, clippy, test, audit, deny) is required and green.
+- Schema published with JSON Schema, examples and compatibility tests; SIEM path agreed and demonstrated in a lab.
+- Every decoy passes fuzzing, the isolation checklist and the internal security review.
+- Logs, metrics and health are documented and usable by an operator.
+- Signed artefacts, SBOM and operator docs exist; release and deployment approved by the owner.
