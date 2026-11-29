@@ -37,6 +37,7 @@ are binding on every decoy:
 | **Safe logs.** | Operator logs print attacker strings with `Debug` escaping, so control characters cannot forge log lines or terminal escapes. |
 | **Safe defaults.** | Decoys bind to loopback unless a listener sets `expose = true`. A non-loopback listen logs a `DECOY EXPOSED` warning at startup. The default `environment` is `lab`. |
 | **Signing keys stay on the host.** | The per-sensor signing key lives in the sensor state directory, next to the persisted identity. Protect that directory: a copy of it copies the key. A full threat model is tracked in #36; platform permission hardening for the state directory is tracked in #80. |
+| **No real credentials.** Decoy personas, banners and planted material are synthetic. | Policy and checks are in [CONTRIBUTING.md, Synthetic data only](../CONTRIBUTING.md#synthetic-data-only). The sensor refuses persona text that looks like a real credential at start-up. |
 
 Interaction level: this phase builds **low-interaction** decoys only. They capture the handshake, banners, credentials
 and pre-authentication input, and authentication always fails. A medium-interaction "emulated shell" (fake responses,
@@ -145,14 +146,16 @@ Design choices:
   unknown major versions.
 - **Mapping to the SIEM.** The SIEM's normalised bus is `CorrEvent {device_id, timestamp_ms, source, category,
   severity, machine_ip, target_user, indicator, detail}`. The Chimera-side proposal is in
-  [`SIEM_MAPPING.md`](SIEM_MAPPING.md) (#12, PR #95), awaiting SIEM review:
+  [`SIEM_MAPPING.md`](SIEM_MAPPING.md) (#12, PRs #95 and #105), awaiting SIEM review:
   - `source = "chimera"`
   - `category` is under `deception.*` (`deception.session.start`, `deception.session.rejected`,
     `deception.session.end`, `deception.http.request`, `deception.auth.attempt`, and
     `deception.auth.credential` for an `auth.attempt` that includes a password)
-  - Severity: `session.*`, `session.rejected` and `http.request` are `low`. An `auth.attempt` is `medium`,
-    including a single attempt with a password; only repeated or spray attempts are `high`. Nothing from
-    the sensor is `critical`. Lab events never feed correlation.
+  - Severity: `session.*`, `session.rejected` and `http.request` are `low`. A single event is at most
+    `medium`: an `auth.attempt`, including one with a password, is `medium`. `high` comes only from the
+    two SIEM repeat rules (marked to confirm in [`SIEM_MAPPING.md`](SIEM_MAPPING.md), #12, PR #105).
+    `critical` needs at least two distinct devices. Nothing from the sensor is `critical`. Lab events
+    never feed correlation.
   - `machine_ip` is the decoy address (`dst.ip`), not the attacker (`src.ip` is `indicator`)
   - `target_user` is the username on `auth.attempt`, otherwise empty
   - `detail` is a bounded safe summary, not the full event
@@ -238,8 +241,15 @@ credential taken from a breach list. Chimera's handling:
 
 ## 7. Deployment guidance (initial)
 
+The reference guidance is in [`DEPLOYMENT.md`](DEPLOYMENT.md), with hardened units in
+[`packaging/systemd/`](../packaging/systemd/) and the sandboxing decision in
+[ADR 0003](adr/0003-process-sandboxing.md).
+
+- The sensor refuses to run as root (or Administrator) by default; `--allow-root` overrides this for short
+  lab diagnosis only.
 - Run the sensor as an unprivileged user in a dedicated VM or container with nothing else on it.
-- Bind to a high port and forward 23→2323 with the host firewall, rather than running as root.
+- Bind to a high port and forward 23→2323 with the host firewall, rather than running as root or using
+  `--allow-root`.
 - `listen` must be an IP literal (hostnames are rejected). Multicast and broadcast addresses are always refused.
   A non-loopback listen requires `expose = true` on that listener and logs a `DECOY EXPOSED` warning at startup.
   Exposing one decoy does not expose another.

@@ -185,7 +185,9 @@ Goal: a published, machine-checkable schema and an agreed, authenticated path in
   only on HMAC-verified v2 sessions over the mTLS agent port ([FluffyHorizon1/SecureSeaHorseSIEM#28](https://github.com/FluffyHorizon1/SecureSeaHorseSIEM/issues/28)). Document the payload contract (#10).
   **Done (#10, PR #88):** the 0x0D batch format is agreed and strict; unknown header keys are rejected.
 - `CorrEvent` mapping and severity specification, using the SIEM's fixed scale `low`/`medium`/`high`/`critical` (#12).
-  **In progress (#12, PR #95):** Chimera-side spec in [`SIEM_MAPPING.md`](SIEM_MAPPING.md), awaiting SIEM review.
+  **In progress (#12, PRs #95 and #105):** Chimera-side spec in [`SIEM_MAPPING.md`](SIEM_MAPPING.md), awaiting SIEM review.
+  A single credential attempt is `medium`; `high` comes only from the two SIEM repeat rules (marked to confirm);
+  `critical` needs at least two distinct devices. Sensors never emit `critical`.
 - Sensor identity: persistent random UUID `sensor_id` mapped to the SIEM `device_id` at enrolment. **Done (#13, PR #72).** The SIEM `device_id` is now derived from `sensor_id`. **Done (#74, PR #82).** SIEM identity binding confirmed and the `sensor_id` pattern narrowed to a v4 UUID. **Done (#75, PR #88).**
 - Per-event, per-sensor signatures (Ed25519, key tied to `sensor_id`), required before production ingest.
   **Done (#57, PR #76).** Production ingest now waits only on SIEM-side verification, key store and tenant binding.
@@ -203,9 +205,15 @@ Issues: #15–#24 (label `M2 Decoy hardening & isolation`).
 
 - Explicit opt-in and validation for non-loopback binds. **Done (#15, PR #67):** per-listener `expose = true`.
 - Per-source event-rate limits and event-volume budgets. **Done (#16, PR #69).**
-- Hardened service unit and sandboxing evaluation for the sensor process.
-- Egress control: reference firewall rules and a no-outbound-connections test.
-- No-real-credentials policy and checks for decoy personas.
+- Hardened service unit and sandboxing evaluation for the sensor process. **Done (#17, PR #106):** hardened
+  systemd units in [`packaging/systemd/`](../packaging/systemd/), default refusal to run as root
+  (`--allow-root` overrides), and [ADR 0003](adr/0003-process-sandboxing.md).
+- Egress control: reference firewall rules and a no-outbound-connections test. **Done (#18, PR #107):** a
+  clippy ban on outbound and DNS calls in the sensor, `tests/no_outbound.rs`, and egress rules in
+  [`DEPLOYMENT.md`](DEPLOYMENT.md).
+- No-real-credentials policy and checks for decoy personas. **Done (#19, PR #108):** CONTRIBUTING
+  [Synthetic data only](../CONTRIBUTING.md#synthetic-data-only), a start-up persona check, and a repo-wide
+  scan for secrets and real IPs/emails.
 - Review input validation and resource bounds in the Telnet and HTTP parsers. **Done (#20, PR #101).**
 - Review spool storage permissions and handling on all supported platforms.
 - SSH auth-only decoy.
@@ -264,7 +272,7 @@ Issues: #42–#49 (label `M6 Packaging & release-ready`).
 
 | Issue | Decision |
 | --- | --- |
-| #12 Severity escalation | `high` events from several decoys escalate to a `critical` incident through the SIEM's coordinated-attack rule. Sensors never emit `critical` themselves. |
+| #12 Severity escalation | A single credential attempt is `medium`. `high` comes only from the two SIEM repeat rules (marked to confirm, #12, PR #105). `high` events from at least two distinct decoys escalate to `critical`. Sensors never emit `critical` themselves. |
 | #8 SIEM contract | Field set accepted (including `http.request`). No severity on the wire; the SIEM assigns it on mapping. Limits: 64 KiB per event, 256 KiB and 32 records per batch. 64 KiB per event is enforced on the signed line, dropped and counted, never truncated (#71, PR #84). No application ACK; a corrupt envelope drops the batch, bad or unknown records in a valid batch are skipped. Producers write credential mode `none`, never `omit`. A **required** `tenant` field is added to the schema. Schema contract agreed with the SIEM ([review comment](https://github.com/FluffyHorizon1/chimera/issues/8#issuecomment-7260864345)), including `tenant`, `sig`, keyed `raw_input`, and `session.rejected` reasons. Per-event signing landed (#57, PR #76). Production ingest now waits only on SIEM-side verification, key store and tenant binding. |
 | #57 Event signatures | **Required** per-event, per-sensor signatures (Ed25519, key tied to `sensor_id`) before production ingest, on top of mTLS and HMAC. **Done (#57, PR #76).** Production ingest now waits only on SIEM-side verification, key store and tenant binding. |
 | SIEM plaintext handling | The SIEM strips plaintext password fields at ingest and still raises the alert. |
