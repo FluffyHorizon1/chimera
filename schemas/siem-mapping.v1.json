@@ -1,11 +1,43 @@
 {
   "correlation": {
+    "critical": {
+      "min_distinct_devices": 2,
+      "requires": "high repeat-rule hits on at least min_distinct_devices distinct device_ids",
+      "rule": "multi_device_campaign"
+    },
     "environments": [
       "production"
     ],
-    "requires_verified_signature": true
+    "indicator_prefix_len": {
+      "ipv4": 32,
+      "ipv6": 64
+    },
+    "max_repeat_severity": "high",
+    "repeat_rules": [
+      {
+        "category": "deception.auth.credential",
+        "count": "events",
+        "group_by": "indicator aggregated to the prefix lengths in indicator_prefix_len",
+        "name": "deception_credential_repeat_source",
+        "severity": "high",
+        "threshold": 3,
+        "window_secs": 600
+      },
+      {
+        "category": "deception.auth.credential",
+        "count": "distinct session_ids, or distinct decoys (device_id, sensor.decoy)",
+        "group_by": "credential fingerprint (password.key_id, password.hmac_sha256); never the value",
+        "name": "deception_credential_reuse",
+        "severity": "high",
+        "threshold": 2,
+        "window_secs": 86400
+      }
+    ],
+    "repeated_decided_by": "siem",
+    "requires_verified_signature": true,
+    "status": "proposed; to confirm with the SIEM PM"
   },
-  "description": "chimera.event/1 to SecureSeaHorse SIEM CorrEvent mapping (#12). Proposed by Chimera; see docs/SIEM_MAPPING.md. Severity is assigned by the SIEM, never sent by sensors, and is at most high for a single event.",
+  "description": "chimera.event/1 to SecureSeaHorse SIEM CorrEvent mapping (#12). Proposed by Chimera; see docs/SIEM_MAPPING.md. Severity is assigned by the SIEM, never sent by sensors. A single event is at most medium; high comes only from the SIEM's repeat rules, and critical only from escalating high hits on several decoys.",
   "examples": [
     {
       "corr_event": {
@@ -44,7 +76,7 @@
         "device_id": 1988090721,
         "indicator": "203.0.113.7",
         "machine_ip": "198.51.100.2",
-        "severity": "high",
+        "severity": "medium",
         "source": "chimera",
         "target_user": "root",
         "timestamp_ms": 1795891526014
@@ -117,8 +149,8 @@
     {
       "category": "deception.auth.credential",
       "kind": "auth.attempt",
-      "meaning": "credential submission",
-      "severity": "high",
+      "meaning": "credential submission (high only through the repeat rules)",
+      "severity": "medium",
       "when": "data.password.length > 0"
     },
     {
@@ -130,11 +162,11 @@
     {
       "category": "deception.http.request",
       "kind": "http.request",
-      "meaning": "HTTP request to a decoy (the SIEM's content rules may raise it, at most to high)",
+      "meaning": "HTTP request to a decoy (the SIEM's content rules may raise it, at most to medium)",
       "severity": "low"
     }
   ],
-  "max_event_severity": "high",
+  "max_event_severity": "medium",
   "schema": "chimera.event/1",
   "severity_scale": [
     "low",

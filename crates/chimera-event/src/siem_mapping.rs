@@ -3,8 +3,9 @@
 //!
 //! **Nothing here is on the wire.** Sensors send no severity (owner decision): the SIEM assigns it when it maps an
 //! event. This module exists so that the mapping is precise, testable and identical to the published table and
-//! examples. [`Severity`] is the SIEM's fixed scale; [`suggested_severity`] never returns
-//! [`Severity::Critical`], which only the SIEM's own cross-decoy correlation may raise.
+//! examples. [`Severity`] is the SIEM's fixed scale; [`suggested_severity`] is at most [`Severity::Medium`] for any
+//! single event. `high` comes only from the SIEM's repeat rules ([`REPEAT_RULES`]), which see across sensors and
+//! sessions, and `critical` only from its cross-decoy escalation. Sensors stay stateless about severity.
 
 use std::net::IpAddr;
 
@@ -42,8 +43,60 @@ impl Severity {
     }
 }
 
-/// The highest severity a single decoy event may be given (owner decision).
-pub const MAX_EVENT_SEVERITY: Severity = Severity::High;
+/// The highest severity a single decoy event may be given (owner decision, #12): `medium`.
+pub const MAX_EVENT_SEVERITY: Severity = Severity::Medium;
+
+/// The highest severity the SIEM's repeat rules may give ([`REPEAT_RULES`]): `high`. `critical` is only the SIEM's
+/// escalation of repeat-rule hits on at least [`CRITICAL_MIN_DISTINCT_DEVICES`] distinct decoys.
+pub const MAX_REPEAT_SEVERITY: Severity = Severity::High;
+
+/// Distinct decoys (`device_id`s) whose `high` hits the SIEM needs before it may escalate to `critical`.
+pub const CRITICAL_MIN_DISTINCT_DEVICES: u32 = 2;
+
+/// IPv4 and IPv6 prefix lengths at which the repeat rules aggregate `indicator`: the sensor's default per-source
+/// aggregation (#16), so one host with a routed IPv6 prefix counts once.
+pub const INDICATOR_PREFIX_LEN: (u8, u8) = (32, 64);
+
+/// A SIEM correlation rule that raises repeated activity to `high` (proposed; to confirm with the SIEM PM).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RepeatRule {
+    /// Suggested rule name.
+    pub name: &'static str,
+    /// Category counted (individual events, deduplicated by `event_id` only).
+    pub category: &'static str,
+    /// What the events are grouped by.
+    pub group_by: &'static str,
+    /// What is counted within a group.
+    pub count: &'static str,
+    /// Least count that fires the rule.
+    pub threshold: u32,
+    /// Sliding window, in seconds.
+    pub window_secs: u64,
+    /// Severity of the resulting alert.
+    pub severity: Severity,
+}
+
+/// The SIEM decides "repeated": these rules, not the sensor.
+pub const REPEAT_RULES: [RepeatRule; 2] = [
+    RepeatRule {
+        name: "deception_credential_repeat_source",
+        category: CATEGORY_CREDENTIAL,
+        group_by: "indicator aggregated to the prefix lengths in indicator_prefix_len",
+        count: "events",
+        threshold: 3,
+        window_secs: 600,
+        severity: Severity::High,
+    },
+    RepeatRule {
+        name: "deception_credential_reuse",
+        category: CATEGORY_CREDENTIAL,
+        group_by: "credential fingerprint (password.key_id, password.hmac_sha256); never the value",
+        count: "distinct session_ids, or distinct decoys (device_id, sensor.decoy)",
+        threshold: 2,
+        window_secs: 86_400,
+        severity: Severity::High,
+    },
+];
 
 /// `CorrEvent.source` for every Chimera event.
 pub const SOURCE: &str = "chimera";
@@ -71,7 +124,8 @@ pub fn category(event: &Event) -> &'static str {
     }
 }
 
-/// The severity the SIEM should assign to one event. At most [`MAX_EVENT_SEVERITY`]; never `critical`.
+/// The severity the SIEM should assign to one event on its own. At most [`MAX_EVENT_SEVERITY`] (`medium`): never
+/// `high` or `critical`, which only the SIEM's correlation of several events may raise.
 pub fn suggested_severity(event: &Event) -> Severity {
     match &event.body {
         // Connection or banner probe, a refused connection, a request, a summary.
@@ -79,9 +133,8 @@ pub fn suggested_severity(event: &Event) -> Severity {
         | EventBody::SessionRejected(_)
         | EventBody::SessionEnd(_)
         | EventBody::HttpRequest(_) => Severity::Low,
-        // Credential submission.
-        EventBody::AuthAttempt(a) if a.password.length > 0 => Severity::High,
-        // Authentication attempt without a password (for example a user name only).
+        // Credential submission, or an attempt without a password (for example a user name only). Repeated
+        // submissions are `high` only through the SIEM's repeat rules.
         EventBody::AuthAttempt(_) => Severity::Medium,
     }
 }
@@ -232,7 +285,7 @@ pub fn to_corr_event(event: &Event, device_id: i32) -> CorrEvent {
 /// The machine-readable mapping table (`schemas/siem-mapping.v1.json` holds exactly this).
 pub fn mapping_table() -> Value {
     json!({
-        "description": "chimera.event/1 to SecureSeaHorse SIEM CorrEvent mapping (#12). Proposed by Chimera; see docs/SIEM_MAPPING.md. Severity is assigned by the SIEM, never sent by sensors, and is at most high for a single event.",
+        "description": "chimera.event/1 to SecureSeaHorse SIEM CorrEvent mapping (#12). Proposed by Chimera; see docs/SIEM_MAPPING.md. Severity is assigned by the SIEM, never sent by sensors. A single event is at most medium; high comes only from the SIEM's repeat rules, and critical only from escalating high hits on several decoys.",
         "schema": crate::SCHEMA_VERSION,
         "source": SOURCE,
         "severity_scale": ["low", "medium", "high", "critical"],
@@ -240,6 +293,24 @@ pub fn mapping_table() -> Value {
         "correlation": {
             "environments": ["production"],
             "requires_verified_signature": true,
+            "status": "proposed; to confirm with the SIEM PM",
+            "repeated_decided_by": "siem",
+            "indicator_prefix_len": {"ipv4": INDICATOR_PREFIX_LEN.0, "ipv6": INDICATOR_PREFIX_LEN.1},
+            "max_repeat_severity": MAX_REPEAT_SEVERITY.as_str(),
+            "repeat_rules": REPEAT_RULES.iter().map(|r| json!({
+                "name": r.name,
+                "category": r.category,
+                "group_by": r.group_by,
+                "count": r.count,
+                "threshold": r.threshold,
+                "window_secs": r.window_secs,
+                "severity": r.severity.as_str(),
+            })).collect::<Vec<_>>(),
+            "critical": {
+                "rule": "multi_device_campaign",
+                "requires": "high repeat-rule hits on at least min_distinct_devices distinct device_ids",
+                "min_distinct_devices": CRITICAL_MIN_DISTINCT_DEVICES,
+            },
         },
         "fields": {
             "device_id": "device_id of the 0x0D batch (bound to the connection)",
@@ -260,11 +331,11 @@ pub fn mapping_table() -> Value {
             {"kind": "auth.attempt", "when": "data.password.length == 0", "category": "deception.auth.attempt",
              "severity": "medium", "meaning": "authentication attempt without a password"},
             {"kind": "auth.attempt", "when": "data.password.length > 0", "category": CATEGORY_CREDENTIAL,
-             "severity": "high", "meaning": "credential submission"},
+             "severity": "medium", "meaning": "credential submission (high only through the repeat rules)"},
             {"kind": "session.end", "category": "deception.session.end", "severity": "low",
              "meaning": "session summary"},
             {"kind": "http.request", "category": "deception.http.request", "severity": "low",
-             "meaning": "HTTP request to a decoy (the SIEM's content rules may raise it, at most to high)"},
+             "meaning": "HTTP request to a decoy (the SIEM's content rules may raise it, at most to medium)"},
         ],
     })
 }
