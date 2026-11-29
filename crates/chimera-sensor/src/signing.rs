@@ -13,6 +13,7 @@
 //! chimera.signing-key/1
 //! sensor_id=<the sensor's sensor_id>
 //! ed25519_seed=<64 lowercase hex digits>
+//! created_at=<RFC 3339 UTC>     (pending keys created since #79; optional when reading)
 //! ```
 //!
 //! The `sensor_id` line binds the key to the persisted identity ([`crate::identity`]): a key file whose `sensor_id`
@@ -31,6 +32,11 @@
 //! rename) and the sensor uses it from its next start. Events already in the spool keep the old `key_id`, so the SIEM
 //! keeps the old key for verification until the backlog has shipped (see `docs/EVENT_SCHEMA.md`).
 //!
+//! **Pending-key age limit (#79).** A pending key older than [`PENDING_KEY_MAX_AGE`] (7 days) is stale: `activate`
+//! refuses it, `rotate` replaces it with a new key, and the sensor warns at start. Its age comes from the
+//! `created_at` line written into new pending key files, or, for a file written before #79, from its modification
+//! time. A `created_at` more than [`CLOCK_SKEW_ALLOWANCE`] in the future also counts as stale (fail closed).
+//!
 //! **Handling.** The seed is read and written through zeroizing buffers and lives only inside [`EventSigner`]
 //! (zeroized on drop by `ed25519-dalek`, redacted in `Debug`). It is never logged, printed or written to events;
 //! error messages name the file, never its content.
@@ -38,10 +44,12 @@
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use chimera_event::Event;
 use chimera_event::signing::{SigningKey, VerifyingKey, encode_public_key, key_id_for, sign_value};
+use chimera_event::timestamp::{Timestamp, format_rfc3339_millis, parse_rfc3339};
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -52,6 +60,11 @@ use crate::identity;
 pub const SIGNING_KEY_FILE: &str = "signing-key";
 /// File name of a key created by [`rotate`] and not yet activated.
 pub const PENDING_KEY_FILE: &str = "signing-key.next";
+
+/// Largest age of a pending key before `activate` refuses it and `rotate` replaces it (#79): 7 days.
+pub const PENDING_KEY_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// How far in the future a pending key's `created_at` may be (clock differences) before it counts as stale.
+pub const CLOCK_SKEW_ALLOWANCE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// First line of a key file.
 const HEADER: &str = "chimera.signing-key/1";
@@ -146,6 +159,53 @@ pub struct LoadedKey {
     pub signer: EventSigner,
     /// `true` on first run: the key must be enrolled in the SIEM before production events are ingested.
     pub created: bool,
+    /// [`rotate`] only: the `key_id` of a stale pending key (#79) this call replaced. Remove it from the SIEM.
+    pub replaced_key_id: Option<String>,
+}
+
+/// Where a pending key's age comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreatedAtSource {
+    /// The `created_at` line in the file (pending keys created since #79).
+    File,
+    /// The file's modification time (pending keys created before #79).
+    Mtime,
+}
+
+/// A pending key with its age (#79).
+#[derive(Debug)]
+pub struct PendingKey {
+    pub signer: EventSigner,
+    /// When the key was created, in UTC.
+    pub created_at: Timestamp,
+    pub created_at_source: CreatedAtSource,
+    /// Age at the time of the check; zero when `created_at` is in the future.
+    pub age: Duration,
+    /// Older than [`PENDING_KEY_MAX_AGE`], or `created_at` more than [`CLOCK_SKEW_ALLOWANCE`] in the future.
+    pub stale: bool,
+}
+
+impl PendingKey {
+    /// A one-line explanation of why the key is stale, for errors and logs (names the file, never its content).
+    pub fn stale_reason(&self, path: &Path) -> String {
+        let days = PENDING_KEY_MAX_AGE.as_secs() / 86_400;
+        let source = match self.created_at_source {
+            CreatedAtSource::File => "created_at",
+            CreatedAtSource::Mtime => "file modification time",
+        };
+        format!(
+            "pending signing key {} (key_id {}) was created at {} ({source}), {}; pending keys expire after {days} \
+             days",
+            path.display(),
+            self.signer.key_id(),
+            format_rfc3339_millis(self.created_at),
+            if self.age.is_zero() {
+                "which is in the future".to_owned()
+            } else {
+                format!("{} days ago", self.age.as_secs() / 86_400)
+            },
+        )
+    }
 }
 
 /// Read the active key without creating anything. `Ok(None)` if there is none yet.
@@ -153,9 +213,44 @@ pub fn load(state_dir: &Path, sensor_id: Uuid) -> Result<Option<EventSigner>> {
     read_key_file(&key_path(state_dir), sensor_id)
 }
 
-/// Read the pending key (created by [`rotate`]) without creating anything. `Ok(None)` if there is none.
+/// Read the pending key (created by [`rotate`]) without creating anything. `Ok(None)` if there is none. Does not
+/// check its age; see [`check_pending`].
 pub fn load_pending(state_dir: &Path, sensor_id: Uuid) -> Result<Option<EventSigner>> {
     read_key_file(&pending_key_path(state_dir), sensor_id)
+}
+
+/// Read the pending key with its age (#79). `Ok(None)` if there is none.
+pub fn check_pending(state_dir: &Path, sensor_id: Uuid) -> Result<Option<PendingKey>> {
+    check_pending_at(state_dir, sensor_id, Timestamp::now_utc())
+}
+
+fn check_pending_at(
+    state_dir: &Path,
+    sensor_id: Uuid,
+    now: Timestamp,
+) -> Result<Option<PendingKey>> {
+    let path = pending_key_path(state_dir);
+    let Some(file) = read_key_file_full(&path, sensor_id)? else {
+        return Ok(None);
+    };
+    let (created_at, created_at_source) = match file.created_at {
+        Some(t) => (t, CreatedAtSource::File),
+        None => (Timestamp::from(file.modified), CreatedAtSource::Mtime),
+    };
+    let ahead = created_at - now;
+    let age = now - created_at;
+    let stale = if ahead.is_positive() {
+        ahead > CLOCK_SKEW_ALLOWANCE
+    } else {
+        age > PENDING_KEY_MAX_AGE
+    };
+    Ok(Some(PendingKey {
+        signer: file.signer,
+        created_at,
+        created_at_source,
+        age: Duration::try_from(age).unwrap_or(Duration::ZERO),
+        stale,
+    }))
 }
 
 /// Load the active key, generating and storing one on first run. Never replaces an existing key file.
@@ -166,16 +261,21 @@ pub fn load_or_create(state_dir: &Path, sensor_id: Uuid) -> Result<LoadedKey> {
         return Ok(LoadedKey {
             signer,
             created: false,
+            replaced_key_id: None,
         });
     }
-    let created = create_key_file(state_dir, SIGNING_KEY_FILE, sensor_id)?;
+    let created = create_key_file(state_dir, SIGNING_KEY_FILE, sensor_id, None)?;
     let signer = read_key_file(&path, sensor_id)?.with_context(|| {
         format!(
             "signing key file {} vanished while it was being created",
             path.display()
         )
     })?;
-    Ok(LoadedKey { signer, created })
+    Ok(LoadedKey {
+        signer,
+        created,
+        replaced_key_id: None,
+    })
 }
 
 /// Step 1 of a rotation: create the pending key `signing-key.next` (or return the existing pending key). The active
@@ -187,21 +287,43 @@ pub fn rotate(state_dir: &Path, sensor_id: Uuid) -> Result<LoadedKey> {
         "there is no active signing key in {} to rotate; `chimera-sensor signing-key show` creates one",
         state_dir.display()
     );
+    rotate_at(state_dir, sensor_id, Timestamp::now_utc())
+}
+
+fn rotate_at(state_dir: &Path, sensor_id: Uuid, now: Timestamp) -> Result<LoadedKey> {
     let path = pending_key_path(state_dir);
-    if let Some(signer) = read_key_file(&path, sensor_id)? {
-        return Ok(LoadedKey {
-            signer,
-            created: false,
-        });
+    let mut replaced_key_id = None;
+    if let Some(pending) = check_pending_at(state_dir, sensor_id, now)? {
+        if !pending.stale {
+            return Ok(LoadedKey {
+                signer: pending.signer,
+                created: false,
+                replaced_key_id: None,
+            });
+        }
+        // A stale pending key (#79) is replaced, never reused. It was never active, so nothing was signed with it.
+        tracing::warn!(
+            "{}; replacing it with a new pending key. Remove key {} from the SIEM's enrolment",
+            pending.stale_reason(&path),
+            pending.signer.key_id()
+        );
+        std::fs::remove_file(&path)
+            .with_context(|| format!("removing stale pending signing key {}", path.display()))?;
+        identity::sync_dir(state_dir)?;
+        replaced_key_id = Some(pending.signer.key_id().to_owned());
     }
-    let created = create_key_file(state_dir, PENDING_KEY_FILE, sensor_id)?;
+    let created = create_key_file(state_dir, PENDING_KEY_FILE, sensor_id, Some(now))?;
     let signer = read_key_file(&path, sensor_id)?.with_context(|| {
         format!(
             "signing key file {} vanished while it was being created",
             path.display()
         )
     })?;
-    Ok(LoadedKey { signer, created })
+    Ok(LoadedKey {
+        signer,
+        created,
+        replaced_key_id,
+    })
 }
 
 /// Result of [`activate`].
@@ -216,15 +338,27 @@ pub struct Activated {
 /// Step 2 of a rotation: make the pending key the active one (atomic rename over `signing-key`). The old private key
 /// is no longer stored. A running sensor keeps the old key until it restarts.
 pub fn activate(state_dir: &Path, sensor_id: Uuid) -> Result<Activated> {
+    activate_at(state_dir, sensor_id, Timestamp::now_utc())
+}
+
+fn activate_at(state_dir: &Path, sensor_id: Uuid, now: Timestamp) -> Result<Activated> {
     identity::prepare_dir(state_dir)?;
     let old = load(state_dir, sensor_id)?
         .with_context(|| format!("there is no active signing key in {}", state_dir.display()))?;
-    let Some(new) = load_pending(state_dir, sensor_id)? else {
+    let Some(pending) = check_pending_at(state_dir, sensor_id, now)? else {
         bail!(
             "there is no pending signing key ({}); run `chimera-sensor signing-key rotate` first",
             pending_key_path(state_dir).display()
         );
     };
+    ensure!(
+        !pending.stale,
+        "{}. It is not activated: run `chimera-sensor signing-key rotate` to replace it with a new pending key, \
+         enrol that key in the SIEM (and remove {}), then run `chimera-sensor signing-key activate` again",
+        pending.stale_reason(&pending_key_path(state_dir)),
+        pending.signer.key_id()
+    );
+    let new = pending.signer;
     std::fs::rename(pending_key_path(state_dir), key_path(state_dir)).with_context(|| {
         format!(
             "replacing {} with {}",
@@ -240,7 +374,12 @@ pub fn activate(state_dir: &Path, sensor_id: Uuid) -> Result<Activated> {
 }
 
 /// Generate a key and publish it as `name` in `dir`. `Ok(false)` if the file already exists (left untouched).
-fn create_key_file(dir: &Path, name: &str, sensor_id: Uuid) -> Result<bool> {
+fn create_key_file(
+    dir: &Path,
+    name: &str,
+    sensor_id: Uuid,
+    created_at: Option<Timestamp>,
+) -> Result<bool> {
     let mut seed = Zeroizing::new([0u8; 32]);
     if let Err(e) = getrandom::fill(seed.as_mut()) {
         bail!("the operating system's random number generator failed: {e}");
@@ -255,6 +394,11 @@ fn create_key_file(dir: &Path, name: &str, sensor_id: Uuid) -> Result<bool> {
         text.push(char::from(HEX[usize::from(b & 0xf)]));
     }
     text.push('\n');
+    if let Some(t) = created_at {
+        text.push_str("created_at=");
+        text.push_str(&format_rfc3339_millis(t));
+        text.push('\n');
+    }
 
     let path = dir.join(name);
     let mut suffix = [0u8; 8];
@@ -298,6 +442,17 @@ fn write_tmp(tmp: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn read_key_file(path: &Path, sensor_id: Uuid) -> Result<Option<EventSigner>> {
+    Ok(read_key_file_full(path, sensor_id)?.map(|f| f.signer))
+}
+
+/// A key file's content and metadata.
+struct KeyFile {
+    signer: EventSigner,
+    created_at: Option<Timestamp>,
+    modified: std::time::SystemTime,
+}
+
+fn read_key_file_full(path: &Path, sensor_id: Uuid) -> Result<Option<KeyFile>> {
     let shown = path.display();
     if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
         bail!("signing key file {shown} is not a regular file");
@@ -320,7 +475,10 @@ fn read_key_file(path: &Path, sensor_id: Uuid) -> Result<Option<EventSigner>> {
         .take(MAX_FILE_BYTES + 1)
         .read_to_end(&mut text)
         .with_context(|| format!("reading signing key file {shown}"))?;
-    let (file_sensor_id, seed) = parse(&text).with_context(|| {
+    let modified = meta
+        .modified()
+        .with_context(|| format!("reading the modification time of signing key file {shown}"))?;
+    let (file_sensor_id, seed, created_at) = parse(&text).with_context(|| {
         format!(
             "signing key file {shown} is corrupt; the sensor will not replace it. Restore it from a backup, or, to \
              give this sensor a new key on purpose, delete it and enrol the new key in the SIEM"
@@ -331,11 +489,15 @@ fn read_key_file(path: &Path, sensor_id: Uuid) -> Result<Option<EventSigner>> {
         "signing key file {shown} belongs to sensor_id {file_sensor_id}, not to this sensor ({sensor_id}); the key \
          is not used. Restore this sensor's own key, or delete the file and enrol the new key in the SIEM"
     );
-    Ok(Some(EventSigner::from_seed(&seed, sensor_id)))
+    Ok(Some(KeyFile {
+        signer: EventSigner::from_seed(&seed, sensor_id),
+        created_at,
+        modified,
+    }))
 }
 
 /// Parse the key file. Errors describe the problem, never the content.
-fn parse(text: &[u8]) -> Result<(Uuid, Zeroizing<[u8; 32]>)> {
+fn parse(text: &[u8]) -> Result<(Uuid, Zeroizing<[u8; 32]>, Option<Timestamp>)> {
     ensure!(
         text.len() as u64 <= MAX_FILE_BYTES,
         "the file is larger than {MAX_FILE_BYTES} bytes"
@@ -360,6 +522,19 @@ fn parse(text: &[u8]) -> Result<(Uuid, Zeroizing<[u8; 32]>)> {
         .next()
         .and_then(|l| l.strip_prefix("ed25519_seed="))
         .context("the third line must be ed25519_seed=<64 hex digits>")?;
+    let created_at = match lines.next() {
+        None => None,
+        Some(line) => {
+            let t = line
+                .strip_prefix("created_at=")
+                .context("unexpected content after the seed (only created_at=<RFC 3339 timestamp> may follow)")?;
+            Some(
+                parse_rfc3339(t)
+                    .ok()
+                    .context("created_at is not an RFC 3339 timestamp")?,
+            )
+        }
+    };
     ensure!(lines.next().is_none(), "unexpected content after the seed");
     let hex = hex.as_bytes();
     ensure!(
@@ -377,7 +552,7 @@ fn parse(text: &[u8]) -> Result<(Uuid, Zeroizing<[u8; 32]>)> {
         seed.iter().any(|&b| b != 0),
         "the seed is all zeros (a placeholder)"
     );
-    Ok((sensor_id, seed))
+    Ok((sensor_id, seed, created_at))
 }
 
 fn nibble(b: u8) -> u8 {
@@ -655,6 +830,163 @@ mod tests {
         assert!(ids.iter().all(|(id, _)| *id == ids[0].0));
         assert_eq!(ids.iter().filter(|(_, c)| *c).count(), 1);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// Replace (or with `None`, remove) the `created_at` line of the pending key file, as an old or tampered file.
+    fn set_pending_created_at(state: &Path, created_at: Option<&str>) {
+        let path = pending_key_path(state);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut lines: Vec<String> = text
+            .lines()
+            .filter(|l| !l.starts_with("created_at="))
+            .map(str::to_owned)
+            .collect();
+        if let Some(t) = created_at {
+            lines.push(format!("created_at={t}"));
+        }
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+    }
+
+    fn at(text: &str) -> Timestamp {
+        parse_rfc3339(text).unwrap()
+    }
+
+    /// #79: new pending keys record created_at; within 7 days they activate normally.
+    #[test]
+    fn pending_key_records_created_at_and_activates_within_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        load_or_create(state, sensor_id()).unwrap();
+        let created = at("2026-11-20T10:00:00Z");
+        let pending = rotate_at(state, sensor_id(), created).unwrap();
+        assert!(pending.created && pending.replaced_key_id.is_none());
+        let text = std::fs::read_to_string(pending_key_path(state)).unwrap();
+        assert!(
+            text.ends_with("created_at=2026-11-20T10:00:00.000Z\n"),
+            "{text}"
+        );
+
+        let checked = check_pending_at(state, sensor_id(), at("2026-11-27T09:59:59Z"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(checked.created_at, created);
+        assert_eq!(checked.created_at_source, CreatedAtSource::File);
+        assert!(!checked.stale);
+        // Exactly 7 days old is still within the limit.
+        assert!(
+            !check_pending_at(state, sensor_id(), at("2026-11-27T10:00:00Z"))
+                .unwrap()
+                .unwrap()
+                .stale
+        );
+        // Rotating again within the limit keeps the same pending key.
+        let again = rotate_at(state, sensor_id(), at("2026-11-26T00:00:00Z")).unwrap();
+        assert!(!again.created && again.replaced_key_id.is_none());
+        assert_eq!(again.signer.key_id(), pending.signer.key_id());
+
+        let done = activate_at(state, sensor_id(), at("2026-11-27T10:00:00Z")).unwrap();
+        assert_eq!(done.active.key_id(), pending.signer.key_id());
+        // The activated file keeps its created_at line and still loads as the active key.
+        assert_eq!(
+            load(state, sensor_id()).unwrap().unwrap().key_id(),
+            pending.signer.key_id()
+        );
+    }
+
+    /// #79: an over-age pending key is refused by activate and replaced by rotate.
+    #[test]
+    fn over_age_pending_key_is_refused_by_activate_and_replaced_by_rotate() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let active = load_or_create(state, sensor_id()).unwrap().signer;
+        let stale = rotate_at(state, sensor_id(), at("2026-11-01T00:00:00Z")).unwrap();
+        let now = at("2026-11-08T00:00:01Z");
+        let checked = check_pending_at(state, sensor_id(), now).unwrap().unwrap();
+        assert!(checked.stale);
+        assert_eq!(checked.age.as_secs(), 7 * 86_400 + 1);
+
+        let e = format!("{:#}", activate_at(state, sensor_id(), now).unwrap_err());
+        assert!(e.contains("expire after 7 days"), "{e}");
+        assert!(e.contains("signing-key rotate"), "{e}");
+        assert!(e.contains(stale.signer.key_id()), "{e}");
+        assert!(!e.contains("ed25519_seed"), "{e}");
+        // Nothing changed: the active key is still the old one and the stale key is still pending.
+        assert_eq!(
+            load(state, sensor_id()).unwrap().unwrap().key_id(),
+            active.key_id()
+        );
+        assert!(pending_key_path(state).exists());
+
+        let fresh = rotate_at(state, sensor_id(), now).unwrap();
+        assert!(fresh.created);
+        assert_eq!(
+            fresh.replaced_key_id.as_deref(),
+            Some(stale.signer.key_id())
+        );
+        assert_ne!(fresh.signer.key_id(), stale.signer.key_id());
+        let done = activate_at(state, sensor_id(), now).unwrap();
+        assert_eq!(done.active.key_id(), fresh.signer.key_id());
+        assert_eq!(done.retired_key_id, active.key_id());
+    }
+
+    /// #79: a created_at far in the future counts as stale (fail closed); small clock differences do not.
+    #[test]
+    fn future_created_at_beyond_the_skew_allowance_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        load_or_create(state, sensor_id()).unwrap();
+        rotate_at(state, sensor_id(), at("2026-11-20T00:00:00Z")).unwrap();
+        let now = at("2026-11-20T00:00:00Z");
+        set_pending_created_at(state, Some("2026-11-20T23:00:00Z"));
+        let near = check_pending_at(state, sensor_id(), now).unwrap().unwrap();
+        assert!(!near.stale && near.age.is_zero());
+        set_pending_created_at(state, Some("2026-11-22T00:00:00Z"));
+        assert!(
+            check_pending_at(state, sensor_id(), now)
+                .unwrap()
+                .unwrap()
+                .stale
+        );
+        let e = format!("{:#}", activate_at(state, sensor_id(), now).unwrap_err());
+        assert!(e.contains("in the future"), "{e}");
+        // A malformed created_at makes the file corrupt, as any other bad line does.
+        set_pending_created_at(state, Some("last tuesday"));
+        let e = format!(
+            "{:#}",
+            check_pending_at(state, sensor_id(), now).unwrap_err()
+        );
+        assert!(e.contains("created_at"), "{e}");
+    }
+
+    /// #79: a pending key written before #79 (no created_at) takes its age from the file's modification time.
+    #[test]
+    fn pending_key_without_created_at_uses_the_modification_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        load_or_create(state, sensor_id()).unwrap();
+        rotate_at(state, sensor_id(), Timestamp::now_utc()).unwrap();
+        set_pending_created_at(state, None);
+        let now = Timestamp::now_utc();
+        let fresh = check_pending_at(state, sensor_id(), now).unwrap().unwrap();
+        assert_eq!(fresh.created_at_source, CreatedAtSource::Mtime);
+        assert!(!fresh.stale);
+
+        let eight_days_ago = std::time::SystemTime::now() - Duration::from_secs(8 * 86_400);
+        std::fs::File::options()
+            .write(true)
+            .open(pending_key_path(state))
+            .unwrap()
+            .set_modified(eight_days_ago)
+            .unwrap();
+        let old = check_pending_at(state, sensor_id(), now).unwrap().unwrap();
+        assert_eq!(old.created_at_source, CreatedAtSource::Mtime);
+        assert!(old.stale);
+        let e = format!("{:#}", activate_at(state, sensor_id(), now).unwrap_err());
+        assert!(e.contains("file modification time"), "{e}");
+        let replaced = rotate_at(state, sensor_id(), now).unwrap();
+        assert!(replaced.created && replaced.replaced_key_id.is_some());
+        let text = std::fs::read_to_string(pending_key_path(state)).unwrap();
+        assert!(text.contains("created_at="));
     }
 
     #[test]
