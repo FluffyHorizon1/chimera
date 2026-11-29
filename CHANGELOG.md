@@ -1,0 +1,47 @@
+# Changelog
+
+All notable changes to this project are recorded here.
+
+## Unreleased
+
+### Added
+
+- Local Prometheus-text `/metrics` endpoints and periodic metric logs for the sensor and shipper, off by default
+  (#25, PR #128). See [`docs/METRICS.md`](docs/METRICS.md).
+- `sensor.health` event kind (**PROVISIONAL**, #123, PR #128): sensor-wide dropped-event counts, off by default.
+  The SIEM mapping is agreed (`low`, category `deception.sensor.health`, health view only, never correlation,
+  alerts or response). The kind stays provisional until a field-rev marker is added.
+- Eight cargo-fuzz targets with synthetic seeds, [`docs/FUZZING.md`](docs/FUZZING.md), and a non-required CI
+  workflow that builds the targets and replays committed seeds only (#29, #78, PR #129).
+
+### Changed
+
+- `parse_rfc3339` now uses stricter RFC 3339 timestamp validation: timestamps whose UTC equivalent falls outside
+  years 0000–9999 are rejected (#29, #78, PR #129).
+- Docs mark `events_dropped_oversized` as **agreed for 0.1.0, field rev 1** (#86, PR #121): an informational
+  sensor-health counter, valid only on `session.end`, as a JSON integer from 1 to 2^32−1, omitted when 0, and never
+  used to change severity. SIEM v5.2 strict parse rejects unknown keys except for provisional fields whitelisted
+  by field revision, as agreed for #120.
+- Docs record the release workflow (PR #126), the v0.1.0 GitHub pre-release, and the remaining open items for
+  artefact signing (#45), draft creation (#46), scheduled fuzzing (#30) and a shipper cursor-lag metric (#130).
+
+### Rust API breaks
+
+- `chimera_event::EventBody` gains a `SensorHealth` variant (#123, PR #128).
+- In v0.1.0, `SessionEnd::events_dropped_oversized` changed from `u64` to `Option<NonZeroU32>` (#86, PR #121).
+  The wire format is unchanged for valid values.
+
+## 0.1.0 — 2026-11-29
+
+GitHub pre-release at `03d40de8c74cb4f08b68c308bc90b4d793640a24`. Nothing published to crates.io or other
+registries.
+
+- M0–M2 closed: required CI, `chimera.event/1` with signatures and a persisted `sensor_id`, `chimera-ship` over
+  message type 0x0D, agreed SIEM mapping, Telnet and HTTP decoys, and M2 hardening.
+- `session.end` may include `events_dropped_oversized` (**agreed for 0.1.0, field rev 1**; #86, PR #121): an
+  informational sensor-health counter, valid only on `session.end`, as a JSON integer from 1 to 2^32−1, omitted
+  when 0.
+- Release workflow (PR #126) attaches Linux and Windows binaries, CycloneDX 1.5 SBOMs and `SHA256SUMS` when a
+  release is published.
+- Rust API break: `SessionEnd::events_dropped_oversized` changed from `u64` to `Option<NonZeroU32>` (wire unchanged
+  for valid values).

@@ -31,7 +31,9 @@ The SIEM's severity scale is fixed: exactly the lowercase strings `low`, `medium
 
 For each record of a `0x0D` batch, the SIEM:
 
-1. parses it strictly and drops unsupported versions and unknown kinds (counted), as in EVENT_SCHEMA.md;
+1. parses it strictly and drops unsupported versions and unknown kinds (counted), as in EVENT_SCHEMA.md.
+   Unknown keys fail SIEM v5.2 strict parse, except for provisional fields whitelisted by field revision, as
+   agreed for #120 (`events_dropped_oversized`, field rev 1);
 2. verifies the signature and the enrolment binding **on the received bytes** (see [SIGNING.md](SIGNING.md) and
    #75); a record that fails is rejected, not mapped. Verification comes before stripping because the signature
    covers the unstripped record; for a stripped record the SIEM stores the verification result;
@@ -63,14 +65,18 @@ For each record of a `0x0D` batch, the SIEM:
 - `auth.attempt`: `method`, `password_mode`, `password_length`, and `password_hmac_sha256` with `password_key_id`
   when the mode is `hmac_sha256`. Never a password value.
 - `session.end`: `reason`, `duration_ms`, `bytes_in`, `auth_attempts`, and `events_dropped_oversized` when it is
-  present (**PROVISIONAL since 0.1.0, field rev 1**; #86). This is an informational sensor-health counter for
+  present (**agreed for 0.1.0, field rev 1**; #86, PR #121). This is an informational sensor-health counter for
   events of the session the sensor dropped for exceeding 64 KiB. The SIEM shows it in detail only when
   non-zero and never uses it to change severity. Strict parse: a JSON integer from 1 to 2^32−1; absent
   means 0; an explicit 0 or any other value fails parse and is not coerced.
-- `sensor.health` (**PROVISIONAL**, #123, pending SIEM agreement): each `events_dropped_*` counter that is
-  present (`queue_full`, `daily_cap`, `error`, `oversized_unreported`, `budget`). A sensor-health signal, not a
-  security one: it never feeds correlation, alerts or response (lab or production), and never changes severity.
-  It involves no connection, so `machine_ip` and `indicator` are empty and `src_port`/`dst_port` are 0.
+- `sensor.health` (**PROVISIONAL**, #123, PR #128): each `events_dropped_*` counter that is present
+  (`queue_full`, `daily_cap`, `error`, `oversized_unreported`, `budget`). The SIEM has agreed the mapping
+  below; the kind stays provisional until a follow-up adds a field-rev marker for the counter set. A
+  sensor-health signal, not a security one: it updates only the per-sensor health view (lab and production,
+  labelled by `environment`) and never feeds correlation, alerts, response, or the source-prefix and
+  fingerprint stores. An enrolled-key verification is required to update that view. It involves no
+  connection, so `machine_ip` and `indicator` are empty and `src_port`/`dst_port` are 0. Strict parse is in
+  [sensor.health (PROVISIONAL)](#sensorhealth-provisional).
 - `http.request`: `method`, `target` and `status`. `target` is the path only (at most 256 bytes): user
   information, query, fragment and path parameters are removed, so no parameter value reaches correlation. Never
   header values or the body (which sensors no longer store).
@@ -85,7 +91,7 @@ For each record of a `0x0D` batch, the SIEM:
 | `auth.attempt` | `password.length` > 0 | `deception.auth.credential` | `medium` | Credential submission (`high` only through the repeat rules) |
 | `session.end` | | `deception.session.end` | `low` | Session summary |
 | `http.request` | | `deception.http.request` | `low` | Request to an HTTP decoy |
-| `sensor.health` | | `deception.sensor.health` | `low` | **PROVISIONAL** (#123): sensor-wide counts of lost events; never correlated |
+| `sensor.health` | | `deception.sensor.health` | `low` | **PROVISIONAL** (#123): sensor-wide counts of lost events; health view only, never correlated |
 
 - The condition uses `password.length`, which is present in every password mode, so the result does not depend on
   how the sensor captures passwords.
@@ -95,6 +101,33 @@ For each record of a `0x0D` batch, the SIEM:
   `high`.
 - New kinds are additive (EVENT_SCHEMA.md). Until a mapping is agreed for one, the SIEM stores it and maps it as
   `deception.<kind>` at `low`.
+
+### `sensor.health` (PROVISIONAL)
+
+The SIEM has agreed this kind (#123, PR #128). It stays provisional, and off by default on the sensor, until a
+follow-up adds a field-rev marker so the SIEM can whitelist the counter set by revision. The SIEM recommends
+turning it on by default with `event_interval_secs = 300` once the provisional marker comes off; that default is
+an owner decision.
+
+SIEM v5.2 strict parse:
+
+- Each counter is a JSON integer from 1 to 2^32−1. Absent means 0. An explicit 0, a negative, a float, a string
+  or an out-of-range value fails parse and is not coerced. A value of exactly 2^32−1 is shown as saturated
+  (`>= 4294967295`), not as an exact count.
+- `data` must have at least one of the five known counters. An empty `data`, or one with only unknown members,
+  fails parse. Unknown members alongside known ones are ignored and noted in the health view, never stored as
+  values.
+- The envelope must have `src` and `dst` exactly `0.0.0.0:0` and `sensor.decoy` / `sensor.profile` = `sensor`.
+  Any other combination with `kind: sensor.health` fails parse.
+- The SIEM tracks `seq` per (`tenant`, `sensor_id`, `session_id`). A gap is shown as lost health report(s); a new
+  `session_id` is shown as a sensor restart. Dedup is on `event_id` as usual. Counts are summed as deltas, which
+  matches the sensor's carry-forward rule for lost reports.
+- The SIEM stores at most one `sensor.health` per sensor per 60 s. Excess reports are counted, flagged as a
+  sensor-health anomaly, and not stored.
+
+Unknown keys in any event fail SIEM v5.2 strict parse, except for provisional fields that have been whitelisted
+by field revision, as agreed for #120 (`events_dropped_oversized`, field rev 1). The JSON Schema and the typed
+Chimera reader still ignore unknown members; that tolerance does not apply to the SIEM's strict parser.
 
 ## Correlation and rules
 

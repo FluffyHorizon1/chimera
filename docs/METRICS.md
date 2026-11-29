@@ -57,8 +57,10 @@ cap is too small.
 With `[health] event_interval_secs` set (60 to 86400; off by default while the event is provisional, #123), the
 sensor also reports lost events in its own event stream as `sensor.health` events, which reach the SIEM like any
 other event. Each one carries the drops since the previous report: queue full, daily cap, errors, oversized drops no
-`session.end` reports, and budget drops. See EVENT_SCHEMA.md for the format and SIEM_MAPPING.md for how the SIEM
-treats it (a health signal: low, never correlated).
+`session.end` reports, and budget drops. The SIEM has agreed the mapping (`low`, `deception.sensor.health`, health
+view only, never correlation, alerts or response); the kind stays provisional until a field-rev marker is added.
+The SIEM recommends turning it on by default with `event_interval_secs = 300` once that marker lands; that default
+is an owner decision. See EVENT_SCHEMA.md for the format and SIEM_MAPPING.md for the strict parse rules.
 
 ## Shipper (`chimera-ship`, `chimera-ship.toml`)
 
