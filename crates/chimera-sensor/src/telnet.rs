@@ -397,7 +397,7 @@ impl<'a> Session<'a> {
             telnet: Some(decoder.into_fingerprint()),
             http: None,
             // Filled in by the spool writer (#86).
-            events_dropped_oversized: 0,
+            events_dropped_oversized: None,
         }));
     }
 

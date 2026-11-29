@@ -572,7 +572,7 @@ impl<'a> Session<'a> {
                 requests: self.requests,
             }),
             // Filled in by the spool writer (#86).
-            events_dropped_oversized: 0,
+            events_dropped_oversized: None,
         };
         self.emit(EventBody::SessionEnd(end));
     }

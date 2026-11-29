@@ -225,7 +225,7 @@ fn built_events() -> Vec<Event> {
                 options_truncated: true,
             }),
             http: Some(HttpSummary { requests: 1 }),
-            events_dropped_oversized: 3,
+            events_dropped_oversized: std::num::NonZeroU32::new(u32::MAX),
         }),
         EventBody::HttpRequest(HttpRequest {
             request: 1,
@@ -270,7 +270,7 @@ fn built_events() -> Vec<Event> {
             },
             telnet: None,
             http: None,
-            events_dropped_oversized: 0,
+            events_dropped_oversized: None,
         }));
     }
     for mode in [
@@ -658,5 +658,51 @@ fn signature_test_vectors_validate() {
         validator
             .check(&serde_json::from_str(line).unwrap())
             .unwrap_or_else(|e| panic!("vector {name}: {e}"));
+    }
+}
+
+/// #86 as agreed with the SIEM: `events_dropped_oversized` is an integer from 1 to 2^32-1 on `session.end` only;
+/// 0 is never emitted (absent instead), and both the schema and the reader refuse 0 and 2^32.
+#[test]
+fn events_dropped_oversized_is_1_to_u32_max_and_absent_when_0() {
+    let v = Validator::new();
+    let with = |n: Value| {
+        let mut e = session_end_example();
+        e.as_object_mut().unwrap().remove("sig");
+        e["sensor"]["environment"] = "lab".into();
+        e["data"]["events_dropped_oversized"] = n;
+        e
+    };
+    for ok in [json!(1), json!(2), json!(4_294_967_295u64)] {
+        let e = with(ok.clone());
+        v.check(&e).unwrap_or_else(|err| panic!("{ok}: {err}"));
+        let parsed = Event::from_json(&e.to_string()).unwrap();
+        let EventBody::SessionEnd(end) = &parsed.body else {
+            panic!()
+        };
+        assert_eq!(
+            end.events_dropped_oversized.map(|n| u64::from(n.get())),
+            ok.as_u64()
+        );
+    }
+    for bad in [json!(0), json!(4_294_967_296u64), json!(-1), json!(1.5)] {
+        let e = with(bad.clone());
+        assert!(v.check(&e).is_err(), "schema must reject {bad}");
+        assert!(
+            Event::from_json(&e.to_string()).is_err(),
+            "reader must reject {bad}"
+        );
+    }
+    // None serialises as absent, never as 0.
+    for event in built_events() {
+        let value = serde_json::to_value(&event).unwrap();
+        let present = value["data"].get("events_dropped_oversized");
+        match &event.body {
+            EventBody::SessionEnd(end) => match end.events_dropped_oversized {
+                None => assert!(present.is_none(), "{value}"),
+                Some(n) => assert_eq!(present.unwrap(), n.get()),
+            },
+            _ => assert!(present.is_none(), "only on session.end: {value}"),
+        }
     }
 }

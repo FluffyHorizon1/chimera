@@ -112,7 +112,7 @@ fn session_end(reason: EndReason, full: bool) -> SessionEnd {
             options_truncated: true,
         }),
         http: full.then_some(HttpSummary { requests: 2 }),
-        events_dropped_oversized: 0,
+        events_dropped_oversized: None,
     }
 }
 
@@ -212,7 +212,7 @@ fn cases() -> Vec<(&'static str, Event)> {
     // they are grouped with their kind below.
     // #86 (PROVISIONAL, additive): a session.end reporting oversized drops.
     bodies.push(EventBody::SessionEnd(SessionEnd {
-        events_dropped_oversized: 2,
+        events_dropped_oversized: std::num::NonZeroU32::new(2),
         ..session_end(EndReason::ClientClosed, false)
     }));
 
