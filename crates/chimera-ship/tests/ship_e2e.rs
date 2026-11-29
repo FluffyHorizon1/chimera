@@ -563,3 +563,99 @@ async fn confirmed_unconfirmed_and_duplicate_batches_keep_batch_seq_gap_free() {
     let committed = state::load(&work.path().join("state")).unwrap();
     assert_eq!(committed.next_batch_seq, *seqs.last().unwrap() + 1);
 }
+
+/// #63: with `siem.crl_file`, a valid certificate under a current CRL ships; a CRL refreshed on disk to revoke the
+/// SIEM certificate takes effect on the next connection, without a restart, and nothing more is committed.
+#[tokio::test]
+async fn crl_allows_a_valid_certificate_and_refuses_it_once_revoked() {
+    let pki = Pki::generate();
+    let siem = MockSiem::start(&pki).await;
+    let work = tempfile::tempdir().unwrap();
+    let spool = work.path().join("spool");
+    let state_dir = work.path().join("state");
+    let first: Vec<String> = (0..5).map(event_line).collect();
+    append(&spool, DAY1, &first);
+    let crl = pki.write_crl("test-only-ca.crl", false, -1, 7, false);
+    let mut config = siem.config(&pki, spool.clone(), state_dir.clone());
+    config.siem.as_mut().unwrap().crl_file = Some(crl.clone());
+
+    let run = start(config);
+    assert!(wait_until(10, || siem.state.records().len() == first.len()).await);
+    let sessions = siem.state.tls_sessions.load(Ordering::SeqCst);
+    assert!(sessions >= 1);
+
+    // Revoke the SIEM certificate. The next batch goes out on the open session but is never confirmed (the mock
+    // drops the connection), so the shipper must reconnect, and every reconnect is refused.
+    let revoked = pki.write_crl("test-only-revoked.crl", true, -1, 7, false);
+    std::fs::copy(&revoked, &crl).unwrap();
+    siem.state.behaviour.lock().unwrap().drop_after_batch = 1;
+    let accepts = siem.state.tcp_accepts.load(Ordering::SeqCst);
+    let more: Vec<String> = (5..8).map(event_line).collect();
+    append(&spool, DAY2, &more);
+    assert!(
+        wait_until(10, || siem.state.tcp_accepts.load(Ordering::SeqCst)
+            >= accepts + 2)
+        .await
+    );
+    run.stop().await;
+    assert_eq!(
+        siem.state.tls_sessions.load(Ordering::SeqCst),
+        sessions,
+        "no TLS session may complete once the certificate is revoked"
+    );
+    let received = event_ids(&siem.state.records());
+    for id in event_ids(&more) {
+        assert!(received.iter().filter(|r| **r == id).count() <= 1);
+    }
+    let committed = state::load(&state_dir).unwrap();
+    assert_eq!(
+        committed.next_batch_seq, 1,
+        "only the first batch was committed"
+    );
+}
+
+/// #63: fail-closed cases. A revoked certificate, a CRL past its nextUpdate, and a CRL from another CA (unknown
+/// status) all refuse every connection, so nothing is committed; an empty CRL file stops the shipper at start.
+#[tokio::test]
+async fn crl_failures_refuse_the_connection() {
+    for (name, revoke, this_update, next_update, foreign) in [
+        ("revoked", true, -1, 7, false),
+        ("expired", false, -10, -1, false),
+        ("foreign", false, -1, 7, true),
+    ] {
+        let pki = Pki::generate();
+        let siem = MockSiem::start(&pki).await;
+        let work = tempfile::tempdir().unwrap();
+        let spool = work.path().join("spool");
+        let state_dir = work.path().join("state");
+        append(&spool, DAY1, &[event_line(0)]);
+        let crl = pki.write_crl(
+            &format!("test-only-{name}.crl"),
+            revoke,
+            this_update,
+            next_update,
+            foreign,
+        );
+        let mut config = siem.config(&pki, spool, state_dir.clone());
+        config.siem.as_mut().unwrap().crl_file = Some(crl);
+        let run = start(config);
+        assert!(
+            wait_until(10, || siem.state.tcp_accepts.load(Ordering::SeqCst) >= 2).await,
+            "{name}"
+        );
+        let stats = run.stop().await;
+        assert!(siem.state.records().is_empty(), "{name}");
+        assert_eq!(ShipStats::get(&stats.batches_delivered), 0, "{name}");
+        assert_eq!(state::load(&state_dir).unwrap().position, None, "{name}");
+    }
+
+    let pki = Pki::generate();
+    let siem = MockSiem::start(&pki).await;
+    let work = tempfile::tempdir().unwrap();
+    let empty = work.path().join("empty.crl");
+    std::fs::write(&empty, "").unwrap();
+    let mut config = siem.config(&pki, work.path().join("spool"), work.path().join("state"));
+    config.siem.as_mut().unwrap().crl_file = Some(empty);
+    let err = refuses_to_start(&siem, config).await;
+    assert!(err.contains("no CRLs"), "{err}");
+}

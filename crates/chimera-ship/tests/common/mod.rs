@@ -19,8 +19,9 @@ use chimera_ship::frame::{
     self, HEADER_LEN, MSG_DECEPTION, MSG_HEARTBEAT_PING, MSG_HEARTBEAT_PONG, SessionKey,
 };
 use rcgen::{
-    BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa,
-    KeyPair, KeyUsagePurpose,
+    BasicConstraints, CertificateParams, CertificateRevocationListParams, CertifiedIssuer, DnType,
+    ExtendedKeyUsagePurpose, IsCa, KeyIdMethod, KeyPair, KeyUsagePurpose, RevocationReason,
+    RevokedCertParams, SerialNumber,
 };
 use rustls::RootCertStore;
 use rustls::pki_types::pem::PemObject;
@@ -57,7 +58,12 @@ pub struct Pki {
     pub client_key_file: PathBuf,
     /// A sensor state directory holding [`TEST_SENSOR_ID`].
     pub sensor_state_dir: PathBuf,
+    /// The CA, kept to sign CRLs (#63).
+    pub ca: CertifiedIssuer<'static, KeyPair>,
 }
+
+/// Serial number of the mock SIEM's server certificate.
+pub const SERVER_SERIAL: u64 = 0x5e_a4_05_e1;
 
 fn ca() -> CertifiedIssuer<'static, KeyPair> {
     let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -75,7 +81,18 @@ fn leaf(
     cn: &str,
     eku: ExtendedKeyUsagePurpose,
 ) -> (String, String) {
+    leaf_with_serial(ca, names, cn, eku, None)
+}
+
+fn leaf_with_serial(
+    ca: &CertifiedIssuer<'static, KeyPair>,
+    names: Vec<String>,
+    cn: &str,
+    eku: ExtendedKeyUsagePurpose,
+    serial: Option<u64>,
+) -> (String, String) {
     let mut params = CertificateParams::new(names).unwrap();
+    params.serial_number = serial.map(SerialNumber::from);
     params.distinguished_name.push(DnType::CommonName, cn);
     params.extended_key_usages = vec![eku];
     let key = KeyPair::generate().unwrap();
@@ -87,11 +104,12 @@ impl Pki {
     pub fn generate() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let ca = ca();
-        let (server_cert_pem, server_key_pem) = leaf(
+        let (server_cert_pem, server_key_pem) = leaf_with_serial(
             &ca,
             vec![SERVER_NAME.into()],
             "test-only SIEM server",
             ExtendedKeyUsagePurpose::ServerAuth,
+            Some(SERVER_SERIAL),
         );
         let (client_pem, client_key) = leaf(
             &ca,
@@ -115,7 +133,46 @@ impl Pki {
             client_cert_file,
             client_key_file,
             sensor_state_dir,
+            ca,
         }
+    }
+
+    /// Write a CRL signed by this CA (or, with `foreign`, by an unrelated CA) to `name`, revoking the server
+    /// certificate when `revoke_server`, valid from `this_update_days` to `next_update_days` relative to now.
+    pub fn write_crl(
+        &self,
+        name: &str,
+        revoke_server: bool,
+        this_update_days: i64,
+        next_update_days: i64,
+        foreign: bool,
+    ) -> PathBuf {
+        let now = time::OffsetDateTime::now_utc();
+        let params = CertificateRevocationListParams {
+            this_update: now + time::Duration::days(this_update_days),
+            next_update: now + time::Duration::days(next_update_days),
+            crl_number: SerialNumber::from(1u64),
+            issuing_distribution_point: None,
+            revoked_certs: if revoke_server {
+                vec![RevokedCertParams {
+                    serial_number: SerialNumber::from(SERVER_SERIAL),
+                    revocation_time: now - time::Duration::hours(1),
+                    reason_code: Some(RevocationReason::KeyCompromise),
+                    invalidity_date: None,
+                }]
+            } else {
+                Vec::new()
+            },
+            key_identifier_method: KeyIdMethod::Sha256,
+        };
+        let crl = if foreign {
+            params.signed_by(&ca()).unwrap()
+        } else {
+            params.signed_by(&self.ca).unwrap()
+        };
+        let path = self.dir.path().join(name);
+        std::fs::write(&path, crl.pem().unwrap()).unwrap();
+        path
     }
 
     /// A client certificate from an unrelated CA, for refusal tests. Returns (cert file, key file).
@@ -252,6 +309,7 @@ impl MockSiem {
                 client_cert_file: pki.client_cert_file.clone(),
                 client_key_file: pki.client_key_file.clone(),
                 cert_pin_sha256: None,
+                crl_file: None,
             }),
         }
     }

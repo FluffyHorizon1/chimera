@@ -3,13 +3,15 @@
 //! Matches the SIEM agent's TLS settings (`client/src/client.cpp`): TLS 1.2 or 1.3, ECDHE with AES-GCM or
 //! ChaCha20-Poly1305 only (rustls offers nothing weaker), the server certificate verified against the configured CA,
 //! a client certificate presented for mutual authentication, and an optional SHA-256 certificate pin. Unlike the C++
-//! agent, the server certificate's name is also checked (`siem.server_name`, default `siem.host`).
+//! agent, the server certificate's name is also checked (`siem.server_name`, default `siem.host`). With
+//! `siem.crl_file`, the chain is also checked for revocation, fail-closed (#63; docs/adr/0004-shipper-revocation.md).
 
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
+use rustls::client::WebPkiServerVerifier;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer};
 use rustls::{ClientConfig, RootCertStore};
 use sha2::{Digest, Sha256};
 
@@ -52,13 +54,40 @@ pub fn client_config(siem: &SiemConfig) -> Result<Arc<ClientConfig>> {
     }
     let key = PrivateKeyDer::from_pem_file(&siem.client_key_file)
         .with_context(|| format!("reading client key {}", siem.client_key_file.display()))?;
-    let config = ClientConfig::builder_with_provider(provider())
+    let builder = ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-        .context("TLS protocol versions")?
-        .with_root_certificates(roots)
+        .context("TLS protocol versions")?;
+    let builder = match &siem.crl_file {
+        None => builder.with_root_certificates(roots),
+        Some(path) => {
+            let crls = load_crls(path)?;
+            // Fail closed: unknown revocation status (no CRL from a chain certificate's issuer) and expired CRLs
+            // are errors, as in the SIEM's own CRL checking.
+            let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider())
+                .with_crls(crls)
+                .enforce_revocation_expiration()
+                .build()
+                .with_context(|| format!("using the CRLs in {}", path.display()))?;
+            builder.with_webpki_verifier(verifier)
+        }
+    };
+    let config = builder
         .with_client_auth_cert(chain, key)
         .context("client certificate and key do not match")?;
     Ok(Arc::new(config))
+}
+
+/// Read every CRL in a PEM file (`-----BEGIN X509 CRL-----`); an empty or unreadable file is an error.
+pub fn load_crls(path: &std::path::Path) -> Result<Vec<CertificateRevocationListDer<'static>>> {
+    let crls: Vec<CertificateRevocationListDer<'static>> =
+        CertificateRevocationListDer::pem_file_iter(path)
+            .with_context(|| format!("reading CRL file {}", path.display()))?
+            .collect::<Result<_, _>>()
+            .with_context(|| format!("parsing CRL file {}", path.display()))?;
+    if crls.is_empty() {
+        bail!("no CRLs in {}", path.display());
+    }
+    Ok(crls)
 }
 
 /// Parse a SHA-256 pin written as 64 hex digits, optionally separated by colons (the SIEM agent's format).
