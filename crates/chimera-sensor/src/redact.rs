@@ -128,7 +128,7 @@ fn is_b64(b: u8) -> bool {
 }
 
 /// Whether any base64 or hex run in `s`, decoded at any alignment, mentions a password marker.
-fn encoded_runs_mention(s: &[u8]) -> bool {
+pub fn encoded_runs_mention(s: &[u8]) -> bool {
     let mut i = 0;
     while i < s.len() {
         if !is_b64(s[i]) {

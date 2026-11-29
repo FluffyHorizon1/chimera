@@ -109,27 +109,52 @@ fn units_keep_their_least_privilege_settings() {
     assert!(low.contains("AmbientCapabilities=CAP_NET_BIND_SERVICE\n"));
 }
 
-/// Runs only where `systemd-analyze security --offline` works (a systemd host, such as the Linux CI runner).
+/// Whether the score check must run here. On the Linux CI runner (`GITHUB_ACTIONS=true`), or with
+/// `CHIMERA_REQUIRE_SYSTEMD_ANALYZE=1`, a missing or failing `systemd-analyze` is an error, not a skip.
+fn systemd_analyze_required() -> bool {
+    let set = |name: &str, value: &str| std::env::var(name).is_ok_and(|v| v == value);
+    set("CHIMERA_REQUIRE_SYSTEMD_ANALYZE", "1")
+        || (cfg!(target_os = "linux") && set("GITHUB_ACTIONS", "true"))
+}
+
+/// Runs where `systemd-analyze security --offline` works. Required (fails loudly) on the Linux CI runner; skipped
+/// with a message elsewhere.
 #[test]
 fn units_score_low_on_systemd_analyze_security() {
+    let required = systemd_analyze_required();
     for unit in ["chimera-sensor.service", "chimera-ship.service"] {
         let path = dir().join(unit).canonicalize().unwrap();
-        let Ok(out) = std::process::Command::new("systemd-analyze")
+        let out = match std::process::Command::new("systemd-analyze")
             .args(["security", "--offline=true", "--no-pager"])
             .arg(&path)
             .output()
-        else {
-            eprintln!("systemd-analyze not available; skipped");
-            return;
+        {
+            Ok(out) => out,
+            Err(e) => {
+                assert!(
+                    !required,
+                    "systemd-analyze is required here but could not run: {e}"
+                );
+                eprintln!("systemd-analyze not available; skipped: {e}");
+                return;
+            }
         };
         let text = String::from_utf8_lossy(&out.stdout);
         let Some(line) = text.lines().find(|l| l.contains("Overall exposure level")) else {
-            eprintln!(
-                "systemd-analyze security did not run here; skipped: {}",
+            let detail = format!(
+                "status {:?}, stderr: {}",
+                out.status.code(),
                 String::from_utf8_lossy(&out.stderr)
             );
+            assert!(
+                !required,
+                "systemd-analyze security is required here but did not score {unit}: {detail}"
+            );
+            eprintln!("systemd-analyze security did not run here; skipped: {detail}");
             return;
         };
+        // Visible with --nocapture, and in the CI log when the test fails.
+        eprintln!("{unit}: {}", line.trim());
         let score: f64 = line
             .split(':')
             .nth(1)
