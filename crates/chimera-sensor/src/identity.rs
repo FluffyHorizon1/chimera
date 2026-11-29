@@ -20,7 +20,6 @@
 //! refuses to start rather than generate a new identity, which would silently split the sensor's history in the SIEM.
 //! To give a sensor a new identity on purpose, delete the file (and re-enrol the sensor in the SIEM).
 
-use std::fs::File;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
 
@@ -163,7 +162,7 @@ fn write_tmp(tmp: &Path, id: Uuid) -> Result<()> {
 
 #[cfg(unix)]
 pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
-    File::open(dir)
+    std::fs::File::open(dir)
         .and_then(|d| d.sync_all())
         .with_context(|| format!("flushing sensor.state_dir {}", dir.display()))
 }
