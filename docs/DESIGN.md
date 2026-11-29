@@ -165,7 +165,9 @@ The SIEM lives in [FluffyHorizon1/SecureSeaHorseSIEM](https://github.com/FluffyH
   - 0x0D (`MSG_DECEPTION`) is reserved for Chimera's `chimera.event/1` records ([FluffyHorizon1/SecureSeaHorseSIEM#28](https://github.com/FluffyHorizon1/SecureSeaHorseSIEM/issues/28)).
 - The syslog ingestor (UDP 514, TLS 6514) is declared but not implemented.
 - The REST API has no ingest route.
-- Devices are keyed by an integer `device_id` and auto-register on first sight.
+- Devices are keyed by an integer `device_id` and auto-register on first sight. Chimera sensors enrol under a
+  `device_id` derived from their persisted `sensor_id` (#74, PR #82), rather than appearing under an arbitrary
+  first-sight ID.
 - ML today is an in-process Extended Isolation Forest over seven telemetry features, plus a beaconing scorer.
   Analyst dispositions are stored as future supervised labels.
 - The roadmap lists a v7.0 "deception / canary engine", per-tenant thresholds and an FP retraining loop (v5.3), and
@@ -258,7 +260,11 @@ credential taken from a breach list. Chimera's handling:
 2. **Name.** The model is unnamed. Chimera and Lure are both in use for this tool, so which goes in the product
    name?
 3. **SIEM change.** *Resolved:* the SIEM reserved 0x0D (`MSG_DECEPTION`), see [FluffyHorizon1/SecureSeaHorseSIEM#28](https://github.com/FluffyHorizon1/SecureSeaHorseSIEM/issues/28); sensor identity is
-   decided in chimera#13. Original question: is adding a `DECEPTION` message type to the agent protocol acceptable? The alternatives are to
+   decided in chimera#13. *`device_id` (#74, PR #82):* the shipper derives it from the persisted `sensor_id` as the
+   first four bytes (big-endian) of SHA-256(`"chimera.device_id/1"`, a NUL byte, and the 16 UUID bytes), shifted
+   right by two bits, with bit 30 set, giving a positive `int32` in 2^30..2^31−1. The SIEM should refuse a
+   duplicate `device_id` at enrolment. Details are in [`SHIPPING.md`](SHIPPING.md#device-identity). Original
+   question: is adding a `DECEPTION` message type to the agent protocol acceptable? The alternatives are to
    implement the declared syslog ingestor and send CEF/RFC 5424, or to add an authenticated JSON ingest route. How
    should sensors get a `device_id`?
 4. **GDPR roles and contracts.** *Retention decided by the project owner (29 Nov 2026, #39):* default spool
