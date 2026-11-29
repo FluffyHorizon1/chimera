@@ -187,6 +187,8 @@ Goal: a published, machine-checkable schema and an agreed, authenticated path in
   decision).
 - Shipping-aware spool retention: when `[spool] ship_state_dir` is set, expiry waits for the shipper cursor, with a
   hard disk-safety ceiling. **Done (#62, PR #66).**
+- 64 KiB per-event limit enforced on the signed line: oversized events are dropped and counted, never truncated.
+  **Done (#71, PR #84).**
 - DESIGN §5 refreshed to match the SIEM's current protocol (done).
 
 ### M2 Decoy hardening & isolation
@@ -257,7 +259,7 @@ Issues: #42–#49 (label `M6 Packaging & release-ready`).
 | Issue | Decision |
 | --- | --- |
 | #12 Severity escalation | `high` events from several decoys escalate to a `critical` incident through the SIEM's coordinated-attack rule. Sensors never emit `critical` themselves. |
-| #8 SIEM contract | Field set accepted (including `http.request`). No severity on the wire; the SIEM assigns it on mapping. Limits: 64 KiB per event, 256 KiB and 32 records per batch. No application ACK; a corrupt envelope drops the batch, bad or unknown records in a valid batch are skipped. Producers write credential mode `none`, never `omit`. A **required** `tenant` field is added to the schema. Schema contract agreed with the SIEM ([review comment](https://github.com/FluffyHorizon1/chimera/issues/8#issuecomment-7260864345)), including `tenant`, `sig`, keyed `raw_input`, and `session.rejected` reasons. Per-event signing landed (#57, PR #76). Production ingest now waits only on SIEM-side verification, key store and tenant binding. |
+| #8 SIEM contract | Field set accepted (including `http.request`). No severity on the wire; the SIEM assigns it on mapping. Limits: 64 KiB per event, 256 KiB and 32 records per batch. 64 KiB per event is enforced on the signed line, dropped and counted, never truncated (#71, PR #84). No application ACK; a corrupt envelope drops the batch, bad or unknown records in a valid batch are skipped. Producers write credential mode `none`, never `omit`. A **required** `tenant` field is added to the schema. Schema contract agreed with the SIEM ([review comment](https://github.com/FluffyHorizon1/chimera/issues/8#issuecomment-7260864345)), including `tenant`, `sig`, keyed `raw_input`, and `session.rejected` reasons. Per-event signing landed (#57, PR #76). Production ingest now waits only on SIEM-side verification, key store and tenant binding. |
 | #57 Event signatures | **Required** per-event, per-sensor signatures (Ed25519, key tied to `sensor_id`) before production ingest, on top of mTLS and HMAC. **Done (#57, PR #76).** Production ingest now waits only on SIEM-side verification, key store and tenant binding. |
 | SIEM plaintext handling | The SIEM strips plaintext password fields at ingest and still raises the alert. |
 | #13 Sensor identity | Each sensor generates a random UUID `sensor_id` on first run, persists it, and carries an operator-set display name. The SIEM `device_id` maps to `sensor_id` at enrolment, never derived from hostname or IP. **Done (#13, PR #72).** The shipper now derives `device_id` from `sensor_id`. **Done (#74, PR #82).** |
