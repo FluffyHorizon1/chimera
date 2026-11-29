@@ -17,13 +17,13 @@ money. Contributors prepare options and evidence for those items; they do not ca
 | --- | --- |
 | Crates | `chimera-event` (schema types, no I/O), `chimera-sensor` (decoys, spool, config, binary) and `chimera-ship` (outbound-only shipper, off by default; #7, PR #60). Layout in [ADR 0001](adr/0001-crate-layout.md). Rust 2024, `unsafe_code` forbidden. |
 | Decoys | Low-interaction **Telnet** and **HTTP admin-panel** decoys behind a shared decoy server (HTTP re-landed in #52). |
-| Event schema | `chimera.event/1`: Rust types, Markdown spec, JSON Schema and one example per kind (PR #56). Required `tenant` and per-event `sig` fields added (PR #65); persisted UUID `sensor_id` and `display_name` (#13, PR #72). Schema contract agreed with the SIEM ([#8 review](https://github.com/FluffyHorizon1/chimera/issues/8#issuecomment-7260864345)). Production ingest still waits on sensor signing (#57) and SIEM-side verification, key store and tenant binding. |
+| Event schema | `chimera.event/1`: Rust types, Markdown spec, JSON Schema and one example per kind (PR #56). Required `tenant` and per-event `sig` fields added (PR #65); persisted UUID `sensor_id` and `display_name` (#13, PR #72). Per-event signing landed (#57, PR #76). Schema contract agreed with the SIEM ([#8 review](https://github.com/FluffyHorizon1/chimera/issues/8#issuecomment-7260864345)). Production ingest now waits only on SIEM-side verification, key store and tenant binding. |
 | Storage | Local JSON Lines spool, one file per UTC day, owner-only permissions on Unix, daily size cap, retention pruning. Shipping-aware retention when `[spool] ship_state_dir` is set (#62, PR #66): expiry waits for the shipper cursor; a missing or corrupt cursor keeps everything; a disk-safety ceiling (`unshipped_max_days = 60`, `max_total_bytes = 4 GiB` by default) prunes oldest first. |
 | Config | TOML, validated at load (`check-config`), loopback defaults with per-listener `expose = true` opt-in for non-loopback binds (#15, PR #67), documented by example file only. |
 | Logging | `tracing` with `RUST_LOG` filter, human-readable format only. No metrics. |
 | Tests | Unit tests plus loopback end-to-end tests for the Telnet and HTTP decoys. No fuzzing, coverage or property tests. |
 | CI | GitHub Actions: rustfmt, clippy (`-D warnings`), tests on Ubuntu and Windows, cargo-audit and cargo-deny (#50). All six are required checks on `main`. |
-| Docs | README, CONTRIBUTING, DESIGN (safety model, GDPR, phases, open questions), EVENT_SCHEMA. |
+| Docs | README, CONTRIBUTING, DESIGN (safety model, GDPR, phases, open questions), EVENT_SCHEMA, [SIGNING.md](SIGNING.md), [ADR 0002](adr/0002-event-signing.md). |
 | Packaging | None: no release profile, container image, service unit, SBOM or release workflow. |
 | SIEM integration | `chimera-ship` sends batches over message type 0x0D within the agreed limits (PR #60); the SIEM-side handler is not shipped yet. The SIEM reserved message type 0x0D (`MSG_DECEPTION`) for Chimera events ([FluffyHorizon1/SecureSeaHorseSIEM#28](https://github.com/FluffyHorizon1/SecureSeaHorseSIEM/issues/28)). |
 
@@ -70,7 +70,7 @@ changing its meaning bumps the major version, and consumers reject majors they d
 rule for new `kind` values must be settled before the HTTP decoy lands (the stacked branch relaxes it so that new kinds
 stay `/1` and consumers skip unknown kinds).
 
-The schema contract is **agreed with the SecureSeaHorse SIEM team** ([#8 review](https://github.com/FluffyHorizon1/chimera/issues/8#issuecomment-7260864345)). Production ingest still waits on sensor signing (#57) and SIEM-side verification, key store and tenant binding. Deliverables:
+The schema contract is **agreed with the SecureSeaHorse SIEM team** ([#8 review](https://github.com/FluffyHorizon1/chimera/issues/8#issuecomment-7260864345)). Per-event signing landed (#57, PR #76). Production ingest now waits only on SIEM-side verification, key store and tenant binding. Deliverables:
 
 - Rust types in `chimera-event` (source of truth).
 - `schemas/chimera.event.v1.schema.json` (JSON Schema 2020-12), generated or hand-written, checked in CI against the
@@ -125,8 +125,8 @@ Envelope sketch (normative details are in [`EVENT_SCHEMA.md`](EVENT_SCHEMA.md); 
 }
 ```
 
-Example (synthetic, RFC 5737 addresses). `sig` is required when `sensor.environment` is `production` (the sensor
-refuses that environment until #57 lands) and is omitted on this lab example:
+Example (synthetic, RFC 5737 addresses). `sig` is required when `sensor.environment` is `production` and is omitted
+on this lab example. The sensor now signs every event (#57, PR #76).
 
 ```json
 {"schema":"chimera.event/1","event_id":"01a22379-f97e-70d0-aba1-66dd2431755d","ts":"2026-11-28T18:45:26.014Z","tenant":"scs","sensor":{"sensor_id":"3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93","display_name":"lab-sensor-01","deployment_id":"scs-lab","environment":"lab","decoy":"telnet","profile":"generic-router","software":"chimera-sensor 0.1.0"},"session_id":"01a22379-f95c-710a-8918-45bbf10579c0","seq":1,"src":{"ip":"203.0.113.7","port":51234},"dst":{"ip":"198.51.100.2","port":2323},"kind":"auth.attempt","data":{"attempt":1,"method":"telnet_login","username":{"text":"root"},"password":{"mode":"hmac_sha256","length":6,"hmac_sha256":"57db291199c4e313bca414cdfbb22811c73a327564693b183431bfd40897af63","key_id":"test-only-k1"},"success":false}}
@@ -181,6 +181,8 @@ Goal: a published, machine-checkable schema and an agreed, authenticated path in
   only on HMAC-verified v2 sessions over the mTLS agent port ([FluffyHorizon1/SecureSeaHorseSIEM#28](https://github.com/FluffyHorizon1/SecureSeaHorseSIEM/issues/28)). Document the payload contract (#10).
 - `CorrEvent` mapping and severity specification, using the SIEM's fixed scale `low`/`medium`/`high`/`critical` (#12).
 - Sensor identity: persistent random UUID `sensor_id` mapped to the SIEM `device_id` at enrolment. **Done (#13, PR #72).**
+- Per-event, per-sensor signatures (Ed25519, key tied to `sensor_id`), required before production ingest.
+  **Done (#57, PR #76).** Production ingest now waits only on SIEM-side verification, key store and tenant binding.
 - Shipper design and first implementation (`chimera-ship`): batched, sequenced, resumable, mTLS (after the transport
   decision).
 - Shipping-aware spool retention: when `[spool] ship_state_dir` is set, expiry waits for the shipper cursor, with a
@@ -255,8 +257,8 @@ Issues: #42–#49 (label `M6 Packaging & release-ready`).
 | Issue | Decision |
 | --- | --- |
 | #12 Severity escalation | `high` events from several decoys escalate to a `critical` incident through the SIEM's coordinated-attack rule. Sensors never emit `critical` themselves. |
-| #8 SIEM contract | Field set accepted (including `http.request`). No severity on the wire; the SIEM assigns it on mapping. Limits: 64 KiB per event, 256 KiB and 32 records per batch. No application ACK; a corrupt envelope drops the batch, bad or unknown records in a valid batch are skipped. Producers write credential mode `none`, never `omit`. A **required** `tenant` field is added to the schema. Schema contract agreed with the SIEM ([review comment](https://github.com/FluffyHorizon1/chimera/issues/8#issuecomment-7260864345)), including `tenant`, `sig`, keyed `raw_input`, and `session.rejected` reasons. Production ingest still waits on sensor signing (#57) and SIEM-side verification, key store and tenant binding. |
-| #57 Event signatures | **Required** per-event, per-sensor signatures (Ed25519, key tied to `sensor_id`) before production ingest, on top of mTLS and HMAC. |
+| #8 SIEM contract | Field set accepted (including `http.request`). No severity on the wire; the SIEM assigns it on mapping. Limits: 64 KiB per event, 256 KiB and 32 records per batch. No application ACK; a corrupt envelope drops the batch, bad or unknown records in a valid batch are skipped. Producers write credential mode `none`, never `omit`. A **required** `tenant` field is added to the schema. Schema contract agreed with the SIEM ([review comment](https://github.com/FluffyHorizon1/chimera/issues/8#issuecomment-7260864345)), including `tenant`, `sig`, keyed `raw_input`, and `session.rejected` reasons. Per-event signing landed (#57, PR #76). Production ingest now waits only on SIEM-side verification, key store and tenant binding. |
+| #57 Event signatures | **Required** per-event, per-sensor signatures (Ed25519, key tied to `sensor_id`) before production ingest, on top of mTLS and HMAC. **Done (#57, PR #76).** Production ingest now waits only on SIEM-side verification, key store and tenant binding. |
 | SIEM plaintext handling | The SIEM strips plaintext password fields at ingest and still raises the alert. |
 | #13 Sensor identity | Each sensor generates a random UUID `sensor_id` on first run, persists it, and carries an operator-set display name. The SIEM `device_id` maps to `sensor_id` at enrolment, never derived from hostname or IP. **Done (#13, PR #72).** |
 | #24 Credential capture | Default is a keyed hash (HMAC-SHA256 with a per-deployment key, plus length). `none` is supported. `plain` needs explicit opt-in and logs a startup warning. |

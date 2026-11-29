@@ -36,6 +36,7 @@ are binding on every decoy:
 | **Captures are inert.** | Payloads are stored as escaped JSON strings, base64 and SHA-256. Nothing reads a captured payload back to act on it, and spool files are created without execute permission. |
 | **Safe logs.** | Operator logs print attacker strings with `Debug` escaping, so control characters cannot forge log lines or terminal escapes. |
 | **Safe defaults.** | Decoys bind to loopback unless a listener sets `expose = true`. A non-loopback listen logs a `DECOY EXPOSED` warning at startup. The default `environment` is `lab`. |
+| **Signing keys stay on the host.** | The per-sensor signing key lives in the sensor state directory, next to the persisted identity. Protect that directory: a copy of it copies the key. A full threat model is tracked in #36; platform permission hardening for the state directory is tracked in #80. |
 
 Interaction level: this phase builds **low-interaction** decoys only. They capture the handshake, banners, credentials
 and pre-authentication input, and authentication always fails. A medium-interaction "emulated shell" (fake responses,
@@ -54,10 +55,10 @@ needs a separate decision (Q6).
                   │ Event (chimera.event/1), bounded channel, drop on full
      ┌────────────▼────────────┐
      │ spool writer             │   events-YYYY-MM-DD.jsonl, 0600, size cap,
-     │  + retention pruning     │   retention_days; if ship_state_dir is set,
-     │                          │   expiry waits for shipping (see §6)
+     │  + signing + retention   │   each event signed (ADR 0002);
+     │                          │   if ship_state_dir is set, expiry waits
      └────────────┬────────────┘
-                  │ (phase 2) shipper: batched, sequenced, signed; mTLS
+                  │ shipper: batched, sequenced, signed records; mTLS
      ┌────────────▼────────────┐
      │ collector (SCS-run)      │──── pseudonymise / minimise ────► training store ─► big brain
      └────────────┬────────────┘                                     (+ verified open sources)
@@ -78,7 +79,9 @@ Crates:
   same seam.
 
 The layout, dependency direction and the spool-to-shipper boundary are recorded in
-[ADR 0001: crate layout](adr/0001-crate-layout.md). Operator notes for shipping are in [SHIPPING.md](SHIPPING.md).
+[ADR 0001: crate layout](adr/0001-crate-layout.md). Per-event signing is recorded in
+[ADR 0002: event signing](adr/0002-event-signing.md). Operator notes are in [SHIPPING.md](SHIPPING.md) and
+[SIGNING.md](SIGNING.md).
 
 The sensor writes to a local spool first, so a network or collector outage never loses data or stalls a decoy.
 
@@ -110,15 +113,16 @@ object per line, UTF-8.
 
 `tenant` is a required lowercase slug of 1–63 characters (`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`). `sig` is
 `{ "alg": "ed25519", "key_id": "…", "value": "…" }` with `value` in unpadded base64url, over the RFC 8785 JCS form of
-the event with the top-level `sig` removed. It is required when `sensor.environment` is `production`. The sensor does
-not sign yet (#57), so it refuses `environment = "production"` until that work lands. Details are in
-[`EVENT_SCHEMA.md`](EVENT_SCHEMA.md).
+the event with the top-level `sig` removed. It is required when `sensor.environment` is `production`. The sensor
+signs every event (#57, PR #76). Details are in [`EVENT_SCHEMA.md`](EVENT_SCHEMA.md) and [`SIGNING.md`](SIGNING.md).
 
 `sensor.sensor_id` is a random version 4 UUID, generated on first run and stored in
 `[sensor] state_dir/sensor-id` (default `state/`). A missing file is treated as a new sensor; a corrupt or unsafe
 file stops the sensor rather than being replaced. `[sensor] name` is required (1–64 ASCII characters) and is written
 into every event as `sensor.display_name`. The identity cannot be set in the configuration;
-`chimera-sensor sensor-id` prints it for SIEM enrolment.
+`chimera-sensor sensor-id` prints it for SIEM enrolment. The per-sensor signing key is stored in the same state
+directory (`signing-key`); `chimera-sensor signing-key show` prints the enrolment record. See
+[`SIGNING.md`](SIGNING.md).
 
 Kinds in v1:
 
@@ -212,6 +216,9 @@ credential taken from a breach list. Chimera's handling:
   - Training sets record which pseudonymised records they used, so a deletion can be honoured on the next retrain.
 - **Security.**
   - Spool files are owner-only (0600 on Unix).
+  - The signing key and sensor identity live in the state directory; that directory needs the same care as the
+    spool (owner-only on Unix; platform permission hardening is tracked in #80). A copied state directory copies the key,
+    so each sensor must have its own. The written threat model is #36.
   - Transport to the collector uses mTLS (phase 2).
   - Real captures are never committed to this repository or used in tests.
 - **Rights and transparency.**
@@ -230,8 +237,9 @@ credential taken from a breach list. Chimera's handling:
   to the collector.
 - Keep the decoy host apart from real assets: a separate VLAN or DMZ for internal decoys, and a separate cloud
   account for internet-facing ones.
-- Set `environment = "production"` only on real deployments. The sensor currently refuses that value until event
-  signing lands (#57).
+- Set `environment = "production"` only on real deployments. Enrol the sensor's signing key before production
+  ingest (see [`SIGNING.md`](SIGNING.md)). Production ingest still waits on SIEM-side verification, key store and
+  tenant binding.
 
 ## 8. Phases
 
