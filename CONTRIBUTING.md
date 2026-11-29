@@ -22,11 +22,14 @@ By contributing, you confirm that you have the right to submit the change and th
 
 ```bash
 cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo test --workspace --all-features --locked
+cargo audit --deny warnings                      # cargo install --locked cargo-audit
+cargo deny check advisories bans licenses sources # cargo install --locked cargo-deny
 ```
 
-CI runs exactly these three steps (see `.github/workflows/ci.yml`). Please run them before opening a pull request, and mention any you could not run, and why.
+CI runs exactly these steps (see `.github/workflows/ci.yml`; policy in `deny.toml` and `.cargo/audit.toml`). The
+toolchain is pinned to stable in `rust-toolchain.toml`. Please run them before opening a pull request, and mention any you could not run, and why.
 
 ## Code style
 

@@ -1,6 +1,11 @@
 # Chimera event schema — `chimera.event/1`
 
-The source of truth is `crates/chimera-event/src/lib.rs`. This document must stay in step with it.
+> **PROVISIONAL.** Every field, kind and value in this document is provisional until the format is agreed with the
+> SecureSeaHorse SIEM side (see `docs/DESIGN.md` §5). Until that agreement, fields may still be renamed or removed
+> without a version bump; afterwards the compatibility rules below apply strictly.
+
+The source of truth is `crates/chimera-event/src/lib.rs`. This document must stay in step with it. The version string
+is the public constant `chimera_event::SCHEMA_VERSION` (`"chimera.event/1"`).
 
 ## Encoding
 
@@ -14,7 +19,25 @@ The source of truth is `crates/chimera-event/src/lib.rs`. This document must sta
 - Adding an optional field keeps `chimera.event/1`.
 - Removing or renaming a field, changing a type, or changing a field's meaning bumps the version to
   `chimera.event/2`.
-- Consumers must reject records whose `schema` they do not recognise.
+- Consumers must reject records whose `schema` they do not recognise. `Event::from_json` does this.
+
+### Forward compatibility
+
+Readers are tolerant of unknown fields: an unrecognised field is ignored, not rejected, so a producer that adds an
+optional field does not break older consumers of `chimera.event/1`. (`deny_unknown_fields` is deliberately not used;
+it is also incompatible with the flattened `kind`/`data` body.) A missing required field, a malformed value, an
+unknown `kind` or an unsupported `schema` is rejected.
+
+### Severity and the SIEM
+
+`chimera.event/1` carries no severity field. Severity is assigned on the SIEM side when an event is mapped to the
+SIEM's normalised event (`docs/DESIGN.md` §4–5); no decoy-event ingest exists in the SIEM yet, so there is no
+SIEM-defined format to match.
+
+### Golden fixture
+
+`crates/chimera-event/tests/fixtures/auth_attempt.v1.json` is the example below. Tests require it to parse and to
+re-serialise byte for byte, so any change to the wire format shows up as a test failure.
 
 ## Envelope (every event)
 

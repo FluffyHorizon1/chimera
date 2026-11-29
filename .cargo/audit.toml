@@ -1,0 +1,4 @@
+# cargo-audit configuration. Keep in step with [advisories] in deny.toml.
+[advisories]
+# chrono is flagged unmaintained (no vulnerability); migration to time or jiff is tracked as follow-up work.
+ignore = ["RUSTSEC-2026-0543"]

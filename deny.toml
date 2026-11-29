@@ -1,0 +1,46 @@
+# cargo-deny configuration. Run locally with `cargo deny check`.
+# https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+all-features = true
+
+[advisories]
+# Fail on any vulnerability, unmaintained or unsound advisory affecting a dependency, and on yanked crates.
+version = 2
+yanked = "deny"
+ignore = [
+    # chrono is flagged unmaintained (no vulnerability). Replacing it (time or jiff) touches the sensor and the event
+    # crate's timestamp type and is tracked as separate follow-up work; remove this entry when that lands.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; migration tracked as follow-up" },
+]
+
+[licenses]
+version = 2
+# Third-party dependencies must use one of these permissive licences.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+# Workspace crates are proprietary (see LICENSE and NOTICE) and unpublished (`publish = false`), so cargo-deny does not
+# license-check them.
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

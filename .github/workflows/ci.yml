@@ -2,6 +2,7 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -16,6 +17,7 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
 
+# The toolchain (stable, with rustfmt and clippy) comes from rust-toolchain.toml; rustup installs it on first use.
 jobs:
   fmt:
     name: rustfmt
@@ -23,8 +25,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: Install toolchain
-        run: rustup toolchain install stable --profile minimal --component rustfmt && rustup default stable
+        with:
+          persist-credentials: false
       - name: Check formatting
         run: cargo fmt --all --check
 
@@ -34,10 +36,11 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: Install toolchain
-        run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
       - name: Clippy (warnings denied)
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
   test:
     name: test (${{ matrix.os }})
@@ -49,7 +52,34 @@ jobs:
         os: [ubuntu-24.04, windows-2025]
     steps:
       - uses: actions/checkout@v4
-      - name: Install toolchain
-        run: rustup toolchain install stable --profile minimal && rustup default stable
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
       - name: Test
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --all-features --locked
+
+  audit:
+    name: cargo-audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: Audit dependencies against the RustSec advisory database
+        run: cargo audit --deny warnings
+
+  deny:
+    name: cargo-deny
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories bans licenses sources
