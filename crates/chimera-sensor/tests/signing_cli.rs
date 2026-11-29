@@ -225,3 +225,18 @@ fn a_key_file_from_another_sensor_stops_the_sensor() {
     }
     assert_eq!(std::fs::read(signing::key_path(&b)).unwrap(), copied);
 }
+
+/// A base64url public key can start with `-` (1 in 64 keys); the CLI must take it as the value, not as a flag.
+#[test]
+fn verify_accepts_a_public_key_starting_with_a_hyphen() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("events-2026-11-29.jsonl");
+    std::fs::write(&spool, "").unwrap();
+    let key = format!("-{}", "A".repeat(42));
+    let out = sensor(
+        &["verify", "--public-key", &key, spool.to_str().unwrap()],
+        &dir.path().join("missing.toml"),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("unexpected argument"), "{stderr}");
+}
