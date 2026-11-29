@@ -34,6 +34,8 @@ pub fn store(state_dir: &Path, state: &ShipState, share_with_group: bool) -> io:
         (0o700, 0o600)
     };
     create_dir(state_dir, dir_mode)?;
+    #[cfg(not(unix))]
+    let _ = file_mode;
     let target = path(state_dir);
     let tmp = state_dir.join(format!("{STATE_FILE}.tmp"));
     {
