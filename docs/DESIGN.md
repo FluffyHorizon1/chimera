@@ -169,7 +169,7 @@ The SIEM lives in [FluffyHorizon1/SecureSeaHorseSIEM](https://github.com/FluffyH
 - The REST API has no ingest route.
 - Devices are keyed by an integer `device_id` and auto-register on first sight. Chimera sensors enrol under a
   `device_id` derived from their persisted `sensor_id` (#74, PR #82), rather than appearing under an arbitrary
-  first-sight ID.
+  first-sight ID. The range 2^30..2^31−1 is reserved for those derived IDs.
 - ML today is an in-process Extended Isolation Forest over seven telemetry features, plus a beaconing scorer.
   Analyst dispositions are stored as future supervised labels.
 - The roadmap lists a v7.0 "deception / canary engine", per-tenant thresholds and an FP retraining loop (v5.3), and
@@ -178,7 +178,8 @@ The SIEM lives in [FluffyHorizon1/SecureSeaHorseSIEM](https://github.com/FluffyH
 Agreed integration (phase 2; SIEM-side handler tracked in [FluffyHorizon1/SecureSeaHorseSIEM#28](https://github.com/FluffyHorizon1/SecureSeaHorseSIEM/issues/28)):
 
 - **Detection path:** Chimera's shipper speaks the existing agent protocol v2 with message type **0x0D
-  (`MSG_DECEPTION`)**. The payload is batched `chimera.event/1` JSON lines. The SIEM accepts 0x0D only on
+  (`MSG_DECEPTION`)**. The payload is batched `chimera.event/1` JSON lines. The 0x0D batch format is agreed with the
+  SIEM and is strict: unknown header keys are rejected (#10, PR #88). The SIEM accepts 0x0D only on
   HMAC-verified v2 sessions over the existing mTLS agent port, so it gains no new unauthenticated listener. SIEM
   servers up to v5.1.1 log a warning and skip 0x0D until the handler ships. The handler
   maps to `CorrEvent` (above) and raises an alert at high severity, because decoy hits are low-false-positive by
