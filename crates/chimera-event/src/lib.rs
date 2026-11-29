@@ -1,12 +1,21 @@
 //! Chimera event schema, version 1.
 //!
+//! **PROVISIONAL.** Every type and field in this crate is provisional until the format is agreed with the
+//! SecureSeaHorse SIEM side (see `docs/DESIGN.md` §5 and `docs/EVENT_SCHEMA.md`). Until then fields may still be
+//! renamed or removed within `chimera.event/1`; after agreement the compatibility rule below applies strictly.
+//!
 //! Every record a Chimera decoy emits is an [`Event`]: a common envelope (identity, time, provenance, endpoints) plus a
 //! kind-specific body. Events serialise to one JSON object per line (JSON Lines). The wire format is specified in
 //! `docs/EVENT_SCHEMA.md`; keep the two in step.
 //!
-//! Compatibility rule: adding an optional field keeps [`SCHEMA`]; removing or renaming a field, or changing its
-//! meaning, bumps the version. Consumers must reject records whose `schema` they do not recognise
-//! ([`Event::is_supported`]).
+//! Compatibility rule: adding an optional field keeps [`SCHEMA_VERSION`]; removing or renaming a field, or changing
+//! its meaning, bumps the version. Consumers must reject records whose `schema` they do not recognise
+//! ([`Event::is_supported`], [`Event::from_json`]).
+//!
+//! Forward-compatibility policy: readers are *tolerant of unknown fields* (they are ignored, not rejected), so that a
+//! producer adding an optional field does not break older consumers on the same major version. `deny_unknown_fields`
+//! is deliberately not used (it is also incompatible with the flattened body). An unknown `kind`, a missing required
+//! field, a malformed value or an unsupported `schema` is rejected.
 //!
 //! Captured attacker input is carried only as inert data ([`CapturedText`], [`RawCapture`]). Nothing in this crate,
 //! or anything that consumes it, may interpret that data as instructions.
@@ -17,11 +26,46 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Identifier and major version of the event schema.
-pub const SCHEMA: &str = "chimera.event/1";
+/// Identifier and major version of the event schema, carried in every record's `schema` field. PROVISIONAL.
+pub const SCHEMA_VERSION: &str = "chimera.event/1";
+
+/// Alias of [`SCHEMA_VERSION`], kept for existing callers.
+pub const SCHEMA: &str = SCHEMA_VERSION;
+
+/// Why a JSON record could not be read as a supported [`Event`].
+#[derive(Debug)]
+pub enum ParseError {
+    /// Not valid JSON, or not a valid `chimera.event/1` record (missing field, bad value, unknown `kind`).
+    Invalid(serde_json::Error),
+    /// Well-formed, but the `schema` is not [`SCHEMA_VERSION`].
+    UnsupportedSchema(String),
+}
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(e) => write!(f, "invalid event record: {e}"),
+            Self::UnsupportedSchema(s) => write!(
+                f,
+                "unsupported event schema {s:?}, expected {SCHEMA_VERSION:?}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ParseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Invalid(e) => Some(e),
+            Self::UnsupportedSchema(_) => None,
+        }
+    }
+}
 
 /// Where an event was produced. Only `production` events are eligible as training data; `lab` covers development,
 /// tests, CI and demonstrations, so that synthetic traffic can never be mistaken for real attacker behaviour.
+///
+/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Environment {
@@ -31,6 +75,8 @@ pub enum Environment {
 }
 
 /// Provenance: which sensor, deployment, decoy and software version produced the event.
+///
+/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SensorInfo {
     /// Stable identifier of the sensor host (operator-assigned).
@@ -47,6 +93,8 @@ pub struct SensorInfo {
 }
 
 /// One end of a connection.
+///
+/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Endpoint {
     pub ip: IpAddr,
@@ -64,9 +112,11 @@ impl From<SocketAddr> for Endpoint {
 }
 
 /// The common envelope of every event.
+///
+/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Event {
-    /// Always [`SCHEMA`] for events produced by this version.
+    /// Always [`SCHEMA_VERSION`] for events produced by this version.
     pub schema: String,
     /// Unique, time-ordered (UUIDv7) identifier of this event.
     pub event_id: Uuid,
@@ -96,7 +146,7 @@ impl Event {
         body: EventBody,
     ) -> Self {
         Self {
-            schema: SCHEMA.to_owned(),
+            schema: SCHEMA_VERSION.to_owned(),
             event_id: Uuid::now_v7(),
             ts: Utc::now(),
             sensor,
@@ -110,7 +160,20 @@ impl Event {
 
     /// Whether this record uses a schema version this crate understands.
     pub fn is_supported(&self) -> bool {
-        self.schema == SCHEMA
+        self.schema == SCHEMA_VERSION
+    }
+
+    /// Parse one JSON record (one JSON Lines line) and check its schema version.
+    ///
+    /// Unknown fields are ignored (see the crate-level forward-compatibility policy); anything else that does not fit
+    /// the schema, and any `schema` other than [`SCHEMA_VERSION`], is an error.
+    pub fn from_json(line: &str) -> Result<Self, ParseError> {
+        let event: Self = serde_json::from_str(line).map_err(ParseError::Invalid)?;
+        if event.is_supported() {
+            Ok(event)
+        } else {
+            Err(ParseError::UnsupportedSchema(event.schema))
+        }
     }
 
     /// The `kind` string of the body, as it appears on the wire.
@@ -120,6 +183,8 @@ impl Event {
 }
 
 /// Kind-specific part of an event. Serialised as `"kind": "...", "data": { ... }` beside the envelope fields.
+///
+/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data")]
 pub enum EventBody {
@@ -148,17 +213,20 @@ impl EventBody {
     }
 }
 
+/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Transport {
     Tcp,
 }
 
+/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionStart {
     pub transport: Transport,
 }
 
+/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RejectReason {
@@ -168,6 +236,7 @@ pub enum RejectReason {
     PerSourceLimit,
 }
 
+/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRejected {
     pub reason: RejectReason,
@@ -178,6 +247,8 @@ pub struct SessionRejected {
 /// `text` is the input decoded as UTF-8 with invalid sequences replaced (U+FFFD). When the input was not valid UTF-8,
 /// `raw_b64` holds the exact bytes, base64-encoded (standard alphabet, padded). `truncated` is set when the input
 /// exceeded the decoy's limit and only a prefix was kept.
+///
+/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapturedText {
     pub text: String,
@@ -188,6 +259,8 @@ pub struct CapturedText {
 }
 
 /// How a password was recorded, chosen by sensor configuration.
+///
+/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PasswordMode {
@@ -200,6 +273,7 @@ pub enum PasswordMode {
     Omit,
 }
 
+/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PasswordCapture {
     pub mode: PasswordMode,
@@ -213,6 +287,7 @@ pub struct PasswordCapture {
     pub sha256: Option<String>,
 }
 
+/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthAttempt {
     /// 1-based attempt number within the session.
@@ -225,6 +300,7 @@ pub struct AuthAttempt {
     pub success: bool,
 }
 
+/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EndReason {
@@ -238,6 +314,8 @@ pub enum EndReason {
 }
 
 /// A bounded prefix of the raw bytes the peer sent, protocol framing included.
+///
+/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RawCapture {
     /// Base64 (standard alphabet, padded) of the first `captured_bytes` bytes received.
@@ -250,6 +328,8 @@ pub struct RawCapture {
 }
 
 /// A Telnet option negotiation the peer sent (RFC 854/855).
+///
+/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TelnetOption {
     /// `will`, `wont`, `do`, `dont` or `sb` (subnegotiation).
@@ -258,6 +338,7 @@ pub struct TelnetOption {
     pub option: u8,
 }
 
+/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TelnetCommand {
@@ -269,6 +350,8 @@ pub enum TelnetCommand {
 }
 
 /// Protocol fingerprint of a Telnet client: the negotiations it sent, in order.
+///
+/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TelnetFingerprint {
     pub options: Vec<TelnetOption>,
@@ -277,6 +360,7 @@ pub struct TelnetFingerprint {
     pub options_truncated: bool,
 }
 
+/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionEnd {
     pub reason: EndReason,
