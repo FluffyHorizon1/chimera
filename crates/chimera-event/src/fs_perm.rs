@@ -54,8 +54,18 @@ pub fn sddl_grants_only_owner(sddl: &str, owner_sid: &str) -> bool {
     let (_, trustees) = sddl_allow_trustees(sddl);
     !trustees.is_empty()
         && trustees.iter().all(|t| {
-            t == owner_sid || ["SY", "S-1-5-18", "BA", "S-1-5-32-544"].contains(&t.as_str())
+            is_owner(t, owner_sid) || ["SY", "S-1-5-18", "BA", "S-1-5-32-544"].contains(&t.as_str())
         })
+}
+
+/// Whether an SDDL trustee is `owner_sid`. SDDL writes some account SIDs as aliases: `LA` is the machine's built-in
+/// Administrator account (`S-1-5-21-…-500`) and `LG` its Guest account (`…-501`).
+fn is_owner(trustee: &str, owner_sid: &str) -> bool {
+    let local_rid =
+        |rid: &str| owner_sid.starts_with("S-1-5-21-") && owner_sid.rsplit('-').next() == Some(rid);
+    trustee == owner_sid
+        || (trustee == "LA" && local_rid("500"))
+        || (trustee == "LG" && local_rid("501"))
 }
 
 #[cfg(windows)]
@@ -206,6 +216,12 @@ mod tests {
         ] {
             assert!(!sddl_is_owner_only(&bad, me), "{bad}");
         }
+        // The built-in Administrator account appears as the `LA` alias, and only matches that account.
+        let admin = "S-1-5-21-1-2-3-500";
+        let la = "D:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;LA)";
+        assert!(sddl_is_owner_only(la, admin));
+        assert!(!sddl_is_owner_only(la, me));
+        assert!(!sddl_is_owner_only("D:P(A;;FA;;;LG)", admin));
         // Deny entries do not grant anything.
         assert!(sddl_is_owner_only(
             &format!("D:P(D;;FA;;;WD)(A;;FA;;;{me})"),
