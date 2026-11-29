@@ -16,16 +16,16 @@ money. Contributors prepare options and evidence for those items; they do not ca
 | Area | State on `main` |
 | --- | --- |
 | Crates | `chimera-event` (schema types, no I/O) and `chimera-sensor` (decoys, spool, config, binary). Rust 2024, `unsafe_code` forbidden. |
-| Decoys | Low-interaction **Telnet** decoy. An **HTTP admin-panel** decoy and a shared decoy server were reviewed in PR #3 but merged into the stacked `feat/telnet-decoy` branch after that branch had already landed, so they are **not yet on `main`**. |
+| Decoys | Low-interaction **Telnet** and **HTTP admin-panel** decoys behind a shared decoy server (HTTP re-landed in #52). |
 | Event schema | `chimera.event/1`: Rust types, Markdown spec and one example. No machine-readable JSON Schema yet. |
 | Storage | Local JSON Lines spool, one file per UTC day, owner-only permissions on Unix, daily size cap, retention pruning. |
 | Config | TOML, validated at load (`check-config`), loopback defaults, documented by example file only. |
 | Logging | `tracing` with `RUST_LOG` filter, human-readable format only. No metrics. |
 | Tests | Unit tests plus loopback end-to-end tests for the Telnet decoy (and HTTP on the stacked branch). No fuzzing, coverage or property tests. |
-| CI | GitHub Actions: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test` on Ubuntu and Windows. No `cargo audit` or `cargo deny`. |
+| CI | GitHub Actions: rustfmt, clippy (`-D warnings`), tests on Ubuntu and Windows, cargo-audit and cargo-deny (#50). All six are required checks on `main`. |
 | Docs | README, CONTRIBUTING, DESIGN (safety model, GDPR, phases, open questions), EVENT_SCHEMA. |
 | Packaging | None: no release profile, container image, service unit, SBOM or release workflow. |
-| SIEM integration | Designed, not built. The SIEM's agent protocol has moved on since the design was written (see M1). |
+| SIEM integration | Designed, not built. The SIEM reserved message type 0x0D (`MSG_DECEPTION`) for Chimera events ([FluffyHorizon1/SecureSeaHorseSIEM#28](https://github.com/FluffyHorizon1/SecureSeaHorseSIEM/issues/28)). |
 
 ## 2. Architecture (target)
 
@@ -71,7 +71,7 @@ changing its meaning bumps the major version, and consumers reject majors they d
 rule for new `kind` values must be settled before the HTTP decoy lands (the stacked branch relaxes it so that new kinds
 stay `/1` and consumers skip unknown kinds).
 
-The final shape is **to be agreed with the SecureSeaHorse SIEM team**; their spec is pending. Deliverables:
+The final shape is **to be agreed with the SecureSeaHorse SIEM team** ([FluffyHorizon1/SecureSeaHorseSIEM](https://github.com/FluffyHorizon1/SecureSeaHorseSIEM)); their spec is pending. Deliverables:
 
 - Rust types in `chimera-event` (source of truth).
 - `schemas/chimera.event.v1.schema.json` (JSON Schema 2020-12), generated or hand-written, checked in CI against the
@@ -175,14 +175,13 @@ Goal: a published, machine-checkable schema and an agreed, authenticated path in
 - JSON Schema for `chimera.event/1` plus one example per kind; CI validates examples and emitted events.
 - Schema compatibility tests: round-trip, golden files, rejection of unknown major versions, handling of unknown
   kinds.
-- **Owner decision (with SIEM team):** SIEM ingest transport. The agent protocol's message type 0x0C, proposed for
-  deception events in DESIGN §5, is now used by the SIEM for log batches, and the SIEM plans a protocol v3. Options:
-  a new message type, the planned syslog ingestor, or an authenticated JSON ingest route.
-- `CorrEvent` mapping and severity specification, reviewed with the SIEM team.
-- **Owner decision:** sensor identity and `device_id` provisioning.
+- SIEM ingest transport: **agreed**. The SIEM reserved agent-protocol message type 0x0D (`MSG_DECEPTION`), accepted
+  only on HMAC-verified v2 sessions over the mTLS agent port ([FluffyHorizon1/SecureSeaHorseSIEM#28](https://github.com/FluffyHorizon1/SecureSeaHorseSIEM/issues/28)). Document the payload contract (#10).
+- `CorrEvent` mapping and severity specification, using the SIEM's fixed scale `low`/`medium`/`high`/`critical` (#12).
+- Sensor identity: persistent random UUID `sensor_id` mapped to the SIEM `device_id` at enrolment (#13, decided).
 - Shipper design and first implementation (`chimera-ship`): batched, sequenced, resumable, mTLS (after the transport
   decision).
-- Refresh DESIGN §5 to match the SIEM's current protocol.
+- DESIGN §5 refreshed to match the SIEM's current protocol (done).
 
 ### M2 Decoy hardening & isolation
 
@@ -197,7 +196,7 @@ Issues: #15–#24 (label `M2 Decoy hardening & isolation`).
 - Review spool storage permissions and handling on all supported platforms.
 - SSH auth-only decoy.
 - Decoy profiles and fingerprint resistance.
-- **Owner decision:** default password capture mode (DESIGN Q5).
+- Default credential capture: keyed hash by default, `plain` only by explicit opt-in (#24, decided).
 
 ### M3 Observability & configuration
 
@@ -247,16 +246,30 @@ Issues: #42–#49 (label `M6 Packaging & release-ready`).
 - **Owner decision:** first release, publishing channels and any registry or hosting costs.
 - **Owner decision:** first production or internet-facing deployment (pilot).
 
-## 7. Owner decisions: repository settings
+## 7. Owner decisions (approved by the project owner, 29 Nov 2026)
+
+| Issue | Decision |
+| --- | --- |
+| #13 Sensor identity | Each sensor generates a random UUID `sensor_id` on first run, persists it, and carries an operator-set display name. The SIEM `device_id` maps to `sensor_id` at enrolment, never derived from hostname or IP. |
+| #24 Credential capture | Default is a keyed hash (HMAC-SHA256 with a per-deployment key, plus length). `none` is supported. `plain` needs explicit opt-in and logs a startup warning. |
+| #39 Data protection | Captured IPs and credentials are personal data. Default spool retention 30 days, with data minimisation. A DPIA is completed before any pilot that touches third-party traffic. The project owner's organisation is controller for its own sensors and processor for customer-hosted ones. |
+| #40 Licence | Keep the existing licence if permissive; otherwise Apache-2.0 (see #40 for the outcome). |
+| #48 First release | v0.1.0 as a GitHub pre-release only after M0–M2 close, with binaries, SBOM and checksums. No crates.io or other registries yet. The project owner publishes; automation creates drafts only (#46). |
+| #49 Pilot and exposure | No internet exposure until M2 and M5 close. First pilot on an isolated lab server with outbound egress blocked, a non-root service account and a 2-week review; the project owner signs off before go-live. #49 stays open as the gate. |
+
+Pending: whether `high` events from several decoys should trigger the SIEM's coordinated-attack escalation
+(recommended: yes), tracked in #12.
+
+## 8. Owner decisions: repository settings
 
 These are repository settings, so they are not tracked as issues. They are listed here for the owner:
 
-- Branch protection on `main` with required status checks (fmt, clippy, test, audit, deny).
+- Branch protection on `main` with required status checks: in place (rulesets require a PR, no force-push, and the six CI checks).
 - Dependabot (version and security updates) for Cargo and GitHub Actions.
 - Secret scanning and push protection.
 - GitHub private vulnerability reporting (see the SECURITY.md issue).
 
-## 8. Definition of production-ready
+## 9. Definition of production-ready
 
 - `main` builds; CI (fmt, clippy, test, audit, deny) is required and green.
 - Schema published with JSON Schema, examples and compatibility tests; SIEM path agreed and demonstrated in a lab.
