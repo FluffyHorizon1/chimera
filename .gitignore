@@ -11,6 +11,8 @@ chimera.toml
 chimera-ship.toml
 !chimera-ship.example.toml
 ship-state/
+# Sensor state (persisted sensor identity, chimera-sensor sensor-id).
+state/
 
 # Credential-capture keys (chimera-sensor gen-key): secret, never commit.
 *.key

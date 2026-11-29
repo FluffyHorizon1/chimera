@@ -156,7 +156,10 @@ The shipper carries no severity: the SIEM assigns severity when it maps an event
 - **Retention ceiling.** With `[spool] ship_state_dir` set, retention keeps unshipped files (see above), but an outage
   longer than the hard ceiling (`unshipped_max_days`, `max_total_bytes`) still deletes unshipped data, loudly and
   counted. Without `ship_state_dir`, retention is by age only.
-- **Sensor identity.** `device_id` is configured by hand; the mapping to `sensor_id` is #13.
+- **Sensor identity.** The sensor now has a persisted random `sensor_id` (#13; print it with
+  `chimera-sensor sensor-id`). The SIEM maps its `device_id` to that `sensor_id` at enrolment, but the shipper still
+  takes the enrolled `device_id` by hand (`[ship] device_id`) and does not check it against the records it sends;
+  deriving or looking it up automatically is a follow-up.
 - **Schema fields `tenant` and `sig`.** The required `tenant` field and the per-event signature `sig` (specified in
   [EVENT_SCHEMA.md](EVENT_SCHEMA.md#signatures-sig); signing itself is #57) pass through unchanged, because the
   shipper forwards records as written; a test ships the signed test vectors and checks them byte for byte. The one

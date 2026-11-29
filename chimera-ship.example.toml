@@ -10,7 +10,8 @@ spool_dir = "spool"
 # Set the same directory as [spool] ship_state_dir in chimera.toml so that sensor retention keeps
 # unshipped spool files (the sensor's account needs read access to it).
 state_dir = "ship-state"
-# The SIEM device_id this sensor is enrolled as. Required (positive) when enabled.
+# The SIEM device_id this sensor is enrolled as: the SIEM maps it to the sensor's sensor_id
+# (print it with `chimera-sensor sensor-id`). Required (positive) when enabled.
 device_id = 0
 poll_interval_ms = 1000
 # SIEM limits: at most 32 records and 256 KiB per batch (and 64 KiB per record, always enforced).

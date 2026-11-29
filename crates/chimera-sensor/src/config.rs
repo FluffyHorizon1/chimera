@@ -6,11 +6,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use chimera_event::{Environment, PasswordMode};
+use chimera_event::{Environment, PasswordMode, SensorInfo};
 use serde::Deserialize;
+use uuid::Uuid;
 
 use crate::bind::{self, ExposedListener};
 use crate::capture::PasswordPolicy;
+use crate::identity;
 use crate::key;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -267,7 +269,18 @@ impl LimitsConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SensorConfig {
-    pub sensor_id: String,
+    /// Operator-set display name (#13), written into every event as `sensor.display_name`. Display only: the SIEM
+    /// keys the sensor by its generated `sensor_id`. See [`crate::identity::validate_name`] for the allowed form.
+    pub name: String,
+    /// Directory holding the sensor's own state: the persisted `sensor_id` (`sensor-id`, created on first run, see
+    /// [`crate::identity`]). Keep it across upgrades and back it up: losing it gives the sensor a new identity.
+    /// Default `state`, relative to the working directory.
+    #[serde(default = "default_state_dir")]
+    pub state_dir: PathBuf,
+    /// No longer accepted (#13): the sensor generates and persists its `sensor_id`. Present only so that an old
+    /// configuration fails with a migration hint instead of a bare "unknown field".
+    #[serde(default, rename = "sensor_id")]
+    pub legacy_sensor_id: Option<toml::Value>,
     pub deployment_id: String,
     /// SIEM tenant written into every event (`tenant`, required): a lowercase slug, see
     /// [`chimera_event::TENANT_PATTERN`].
@@ -572,7 +585,25 @@ fn default_queue_capacity() -> usize {
     4096
 }
 
+fn default_state_dir() -> PathBuf {
+    PathBuf::from("state")
+}
+
 impl Config {
+    /// Provenance written into every event: the persisted `sensor_id` (#13) with this configuration's display name,
+    /// deployment and environment. Each decoy fills in `decoy` and `profile`.
+    pub fn sensor_info(&self, sensor_id: Uuid) -> SensorInfo {
+        SensorInfo {
+            sensor_id: sensor_id.hyphenated().to_string(),
+            display_name: Some(self.sensor.name.clone()),
+            deployment_id: self.sensor.deployment_id.clone(),
+            environment: self.sensor.environment,
+            decoy: String::new(),
+            profile: String::new(),
+            software: concat!("chimera-sensor ", env!("CARGO_PKG_VERSION")).into(),
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))?;
@@ -586,19 +617,34 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
-        for (name, value) in [
-            ("sensor.sensor_id", &self.sensor.sensor_id),
-            ("sensor.deployment_id", &self.sensor.deployment_id),
-        ] {
-            ensure!(
-                !value.is_empty()
-                    && value.len() <= 128
-                    && value
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b)),
-                "{name} must be 1-128 characters of [A-Za-z0-9-_.:]"
-            );
-        }
+        ensure!(
+            self.sensor.legacy_sensor_id.is_none(),
+            "sensor.sensor_id is no longer set in the configuration (issue #13): the sensor generates a random \
+             sensor_id on first run and keeps it in sensor.state_dir. Remove sensor_id, and set sensor.name to the \
+             display name (for example the old sensor_id value)"
+        );
+        identity::validate_name(&self.sensor.name)?;
+        ensure!(
+            !self.sensor.state_dir.as_os_str().is_empty(),
+            "sensor.state_dir must not be empty"
+        );
+        ensure!(
+            self.sensor.state_dir != self.spool.dir,
+            "sensor.state_dir must differ from spool.dir"
+        );
+        ensure!(
+            self.spool.ship_state_dir.as_ref() != Some(&self.sensor.state_dir),
+            "sensor.state_dir must differ from spool.ship_state_dir (the shipper's state directory)"
+        );
+        let value = &self.sensor.deployment_id;
+        ensure!(
+            !value.is_empty()
+                && value.len() <= 128
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b)),
+            "sensor.deployment_id must be 1-128 characters of [A-Za-z0-9-_.:]"
+        );
         ensure!(
             chimera_event::is_valid_tenant(&self.sensor.tenant),
             "sensor.tenant must be 1-63 characters of [a-z0-9-], starting and ending with a letter or digit"
@@ -694,7 +740,7 @@ mod tests {
     #[test]
     fn minimal_config_uses_safe_defaults() {
         let c = parse(
-            "[sensor]\nsensor_id = \"lab-01\"\ndeployment_id = \"scs-lab\"\ntenant = \"scs\"\n[telnet]\n",
+            "[sensor]\nname = \"lab-01\"\ndeployment_id = \"scs-lab\"\ntenant = \"scs\"\n[telnet]\n",
         )
         .unwrap();
         assert_eq!(c.sensor.environment, Environment::Lab);
@@ -710,7 +756,7 @@ mod tests {
 
     #[test]
     fn shipping_aware_retention_ceiling_is_checked() {
-        let base = "[sensor]\nsensor_id = \"lab-01\"\ndeployment_id = \"scs-lab\"\ntenant = \"scs\"\n[telnet]\n";
+        let base = "[sensor]\nname = \"lab-01\"\ndeployment_id = \"scs-lab\"\ntenant = \"scs\"\n[telnet]\n";
         let ok = format!("{base}[spool]\nship_state_dir = \"ship-state\"\n");
         let c = parse(&ok).unwrap();
         assert_eq!(
@@ -729,7 +775,7 @@ mod tests {
 
     #[test]
     fn limits_have_safe_defaults_and_are_validated() {
-        let base = "[sensor]\nsensor_id = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n[telnet]\n";
+        let base = "[sensor]\nname = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n[telnet]\n";
         let c = parse(base).unwrap();
         let l = &c.limits;
         assert_eq!(l.max_sessions, 512);
@@ -791,7 +837,7 @@ mod tests {
 
     #[test]
     fn rejects_unknown_fields_and_bad_limits() {
-        let base = "[sensor]\nsensor_id = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n";
+        let base = "[sensor]\nname = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n";
         assert!(parse(&format!("{base}[telnet]\nmax_atempts = 3\n")).is_err());
         assert!(parse(&format!("{base}[telnet]\nmax_attempts = 0\n")).is_err());
         assert!(parse(&format!("{base}[telnet]\nhostname = \"a b\"\n")).is_err());
@@ -808,7 +854,7 @@ mod tests {
     }
 
     const SENSOR: &str =
-        "[sensor]\nsensor_id = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n[telnet]\n";
+        "[sensor]\nname = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n[telnet]\n";
 
     fn capture(table: &str) -> Result<Config> {
         Config::parse(&format!("{SENSOR}[capture]\n{table}"))
@@ -928,16 +974,15 @@ mod tests {
 
     #[test]
     fn http_only_config_is_accepted_with_loopback_default() {
-        let c =
-            parse("[sensor]\nsensor_id = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n[http]\n")
-                .unwrap();
+        let c = parse("[sensor]\nname = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n[http]\n")
+            .unwrap();
         assert!(c.telnet.is_none());
         assert!(c.http.unwrap().listen.ip().is_loopback());
     }
 
     #[test]
     fn tenant_is_required_and_validated() {
-        let head = "[sensor]\nsensor_id = \"a\"\ndeployment_id = \"b\"\n";
+        let head = "[sensor]\nname = \"a\"\ndeployment_id = \"b\"\n";
         let err = parse(&format!("{head}[telnet]\n")).unwrap_err();
         assert!(format!("{err:#}").contains("tenant"), "{err:#}");
         for bad in ["", "SCS", "scs_lab", "-scs", "scs-", &"a".repeat(64)] {
@@ -954,13 +999,13 @@ mod tests {
 
     #[test]
     fn production_is_refused_until_events_are_signed() {
-        let text = "[sensor]\nsensor_id = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n\
+        let text = "[sensor]\nname = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n\
                     environment = \"production\"\n[telnet]\n";
         let err = parse(text).unwrap_err();
         assert!(format!("{err:#}").contains("#57"), "{err:#}");
     }
 
-    const BASE: &str = "[sensor]\nsensor_id = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n";
+    const BASE: &str = "[sensor]\nname = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n";
 
     /// Every address class that is not loopback, written as TOML strings.
     const NON_LOOPBACK: &[&str] = &[
@@ -1203,7 +1248,7 @@ mod tests {
 
     #[test]
     fn exposure_does_not_bypass_the_production_refusal() {
-        let text = "[sensor]\nsensor_id = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n\
+        let text = "[sensor]\nname = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n\
                     environment = \"production\"\n[telnet]\nlisten = \"0.0.0.0:2323\"\nexpose = true\n";
         let err = parse(text).unwrap_err();
         assert!(format!("{err:#}").contains("#57"), "{err:#}");
@@ -1241,5 +1286,57 @@ mod tests {
         let c = Config::parse(&uncommented).unwrap();
         let exposed = c.exposed_listeners();
         assert_eq!(exposed.len(), 2, "{uncommented}");
+    }
+
+    #[test]
+    fn sensor_name_and_state_dir() {
+        let tail = "deployment_id = \"b\"\ntenant = \"t\"\n[telnet]\n";
+        let c = parse(&format!("[sensor]\nname = \"Lab sensor 1\"\n{tail}")).unwrap();
+        assert_eq!(c.sensor.name, "Lab sensor 1");
+        assert_eq!(c.sensor.state_dir, Path::new("state"));
+        let id = Uuid::parse_str("3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93").unwrap();
+        let info = c.sensor_info(id);
+        assert_eq!(info.sensor_id, "3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93");
+        assert_eq!(info.display_name.as_deref(), Some("Lab sensor 1"));
+        assert_eq!(info.deployment_id, "b");
+
+        let c = parse(&format!(
+            "[sensor]\nname = \"a\"\nstate_dir = \"/var/lib/chimera\"\n{tail}"
+        ))
+        .unwrap();
+        assert_eq!(c.sensor.state_dir, Path::new("/var/lib/chimera"));
+
+        let missing = parse(&format!("[sensor]\n{tail}")).unwrap_err();
+        assert!(format!("{missing:#}").contains("name"), "{missing:#}");
+        for bad in ["", " x", "x\\ty", "<b>"] {
+            let err = parse(&format!("[sensor]\nname = \"{bad}\"\n{tail}")).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("sensor.name"),
+                "{bad:?}: {err:#}"
+            );
+        }
+        for (extra, expect) in [
+            ("state_dir = \"\"\n", "must not be empty"),
+            ("state_dir = \"spool\"\n", "spool.dir"),
+        ] {
+            let err = parse(&format!("[sensor]\nname = \"a\"\n{extra}{tail}")).unwrap_err();
+            assert!(format!("{err:#}").contains(expect), "{extra}: {err:#}");
+        }
+        let err = parse(&format!(
+            "[sensor]\nname = \"a\"\nstate_dir = \"ship\"\n{tail}[spool]\nship_state_dir = \"ship\"\n"
+        ))
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("spool.ship_state_dir"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn configured_sensor_id_is_refused_with_a_migration_hint() {
+        let text = "[sensor]\nsensor_id = \"lab-01\"\nname = \"lab-01\"\ndeployment_id = \"b\"\ntenant = \"t\"\n[telnet]\n";
+        let err = format!("{:#}", parse(text).unwrap_err());
+        assert!(err.contains("sensor.sensor_id is no longer set"), "{err}");
+        assert!(err.contains("sensor.name"), "{err}");
     }
 }

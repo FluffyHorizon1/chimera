@@ -3,11 +3,12 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result};
-use chimera_event::{Environment, SensorInfo};
+use chimera_event::Environment;
 use chimera_sensor::admission::Admission;
 use chimera_sensor::capture::{PLAIN_WARNING, PasswordPolicy};
 use chimera_sensor::config::Config;
 use chimera_sensor::http::HttpDecoy;
+use chimera_sensor::identity;
 use chimera_sensor::key::{GENERATED_KEY_BYTES, generate_key_file};
 use chimera_sensor::sink::EventSink;
 use chimera_sensor::spool::{SpoolStats, run_writer};
@@ -46,6 +47,12 @@ enum Command {
         #[arg(short, long, default_value = "chimera.toml")]
         config: PathBuf,
     },
+    /// Print this sensor's sensor_id, for enrolment in the SIEM (the SIEM maps its device_id to it). Generates and
+    /// stores the identity in sensor.state_dir if this is the first run; never replaces an existing one.
+    SensorId {
+        #[arg(short, long, default_value = "chimera.toml")]
+        config: PathBuf,
+    },
     /// Write a new random per-deployment credential-capture key (32 bytes, hex) to a new file, owner-only (0600) on
     /// Unix. Never overwrites an existing file and never prints the key.
     GenKey {
@@ -74,7 +81,28 @@ fn main() -> Result<()> {
                 ),
                 PasswordPolicy::LengthOnly => println!("credential capture: none (length only)"),
             }
+            // Read-only: check-config never creates the identity.
+            let path = identity::sensor_id_path(&config.sensor.state_dir);
+            match identity::load(&config.sensor.state_dir)? {
+                Some(id) => println!("sensor_id: {id} ({})", path.display()),
+                None => println!(
+                    "sensor_id: not generated yet; `run` or `sensor-id` creates {}",
+                    path.display()
+                ),
+            }
             println!("configuration OK");
+            Ok(())
+        }
+        Command::SensorId { config } => {
+            let config = Config::load(&config)?;
+            let identity = identity::load_or_create(&config.sensor.state_dir)?;
+            if identity.created {
+                eprintln!(
+                    "generated a new sensor identity in {} (keep and back up this file)",
+                    identity::sensor_id_path(&config.sensor.state_dir).display()
+                );
+            }
+            println!("{}", identity.sensor_id);
             Ok(())
         }
         Command::GenKey { out } => {
@@ -108,15 +136,19 @@ fn main() -> Result<()> {
 }
 
 async fn run(config: Config, policy: PasswordPolicy) -> Result<()> {
-    let sensor = SensorInfo {
-        sensor_id: config.sensor.sensor_id.clone(),
-        display_name: None,
-        deployment_id: config.sensor.deployment_id.clone(),
-        environment: config.sensor.environment,
-        decoy: String::new(),
-        profile: String::new(),
-        software: concat!("chimera-sensor ", env!("CARGO_PKG_VERSION")).into(),
-    };
+    // The persisted identity (#13). A missing file is created; a corrupt one stops the sensor (never regenerated).
+    let identity = identity::load_or_create(&config.sensor.state_dir)?;
+    let sensor = config.sensor_info(identity.sensor_id);
+    if identity.created {
+        tracing::warn!(
+            sensor_id = %identity.sensor_id,
+            name = %config.sensor.name,
+            file = %identity::sensor_id_path(&config.sensor.state_dir).display(),
+            "generated a new sensor identity: enrol this sensor_id in the SIEM, and keep and back up the file"
+        );
+    } else {
+        tracing::info!(sensor_id = %identity.sensor_id, name = %config.sensor.name, "sensor identity");
+    }
     if sensor.environment == Environment::Lab {
         tracing::info!("environment = lab: events are excluded from training data");
     }

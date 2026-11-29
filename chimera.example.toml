@@ -1,8 +1,17 @@
 # Example chimera-sensor configuration. Copy to chimera.toml (git-ignored) and edit.
-# Every setting below except sensor_id, deployment_id and tenant is optional and shows its default.
+# Every setting below except name, deployment_id and tenant is optional and shows its default.
 
 [sensor]
-sensor_id = "lab-sensor-01"
+# Required. Display name shown in the SIEM (sensor.display_name in events): 1-64 characters of
+# A-Z, a-z, 0-9, space and . _ - : / # ( ). Display only; the SIEM keys the sensor by its sensor_id.
+name = "lab-sensor-01"
+# The sensor's own state. On first run the sensor generates a random UUID sensor_id and keeps it in
+# <state_dir>/sensor-id (owner-only). Keep and back up this directory: losing the file gives the
+# sensor a new identity, which must be enrolled in the SIEM again. A corrupt file stops the sensor
+# rather than being replaced. Print the sensor_id for enrolment with:
+#   chimera-sensor sensor-id --config chimera.toml
+# sensor_id itself is not configurable (issue #13).
+state_dir = "state"
 deployment_id = "scs-lab"
 # Required. SIEM tenant written into every event: 1-63 characters of a-z, 0-9 and "-",
 # starting and ending with a letter or digit (docs/EVENT_SCHEMA.md).

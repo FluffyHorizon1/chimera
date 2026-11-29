@@ -91,8 +91,8 @@ shows up as a test failure.
 | `event_id` | UUID string | UUIDv7, unique and time-ordered; consumers deduplicate on it |
 | `ts` | RFC 3339 string, UTC (`Z`), milliseconds | When the sensor observed the event |
 | `tenant` | string, 1–63 characters, `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` | **Required.** SIEM tenant the event belongs to; see [Tenant](#tenant) |
-| `sensor.sensor_id` | string, 1–128 of `[A-Za-z0-9._:-]` | Stable sensor identifier. Approved model (#13): a random UUID generated on first run and persisted; the SIEM maps its `device_id` to it at enrolment, never to hostname or IP address. Until #13 lands, sensors send an operator-assigned identifier. |
-| `sensor.display_name` | string, 1–128, optional | Operator-set display name (#13). Display only, never a key. Not emitted until #13 lands. |
+| `sensor.sensor_id` | string, 1–128 of `[A-Za-z0-9._:-]` | Stable sensor identifier (#13): a random version 4 UUID that the sensor generates on first run and persists, sent in lowercase hyphenated form. The SIEM maps its `device_id` to it at enrolment, never to hostname or IP address; see [Sensor identity and enrolment](#sensor-identity-and-enrolment). Treat it as opaque. |
+| `sensor.display_name` | string, 1–128, optional in the schema | Operator-set display name (`[sensor] name`, #13). Display only, never a key. `chimera-sensor` sends it in every event (1–64 characters of ASCII letters, digits, space and `._-:/#()`); builds before #13 omit it. |
 | `sensor.deployment_id` | string, 1–128 of `[A-Za-z0-9._:-]` | Client or deployment identifier |
 | `sensor.environment` | `"lab"` \| `"production"` | Only `production` events are eligible as training data; `lab` events must not raise production alerts |
 | `sensor.decoy` | string | Decoy type: `"telnet"` or `"http"`; new values are additive |
@@ -119,6 +119,30 @@ every event.
   tenant. A tenant may have several deployments.
 - The SIEM must not trust `tenant` on its own: it must check that the enrolled sensor (`sensor.sensor_id`, and its
   signing key once signatures are in force) belongs to that tenant.
+
+## Sensor identity and enrolment
+
+PROVISIONAL until the SIEM side signs off in #8. Owner decision (#13): each sensor has a random UUID `sensor_id`,
+generated on first run and persisted, plus an operator-set display name.
+
+- **Generation.** On first start `chimera-sensor` generates a random version 4 UUID (version 4 rather than 7 so the
+  identifier reveals nothing, not even its creation time) and stores it in `<state_dir>/sensor-id`
+  (`[sensor] state_dir`, default `state`) with owner-only permissions. Nothing is derived from the hostname, an IP
+  address or other host details. Creation is atomic and never replaces an existing file, so a crash or two
+  concurrent first starts still leave exactly one identity.
+- **Stability.** Every later start reuses the stored value. A missing file means a new sensor; a corrupt or unsafe
+  file (other users can write it) stops the sensor instead of being replaced. To re-identify a sensor on purpose,
+  delete the file and enrol the new `sensor_id`. Back up the state directory with the sensor's configuration.
+- **Not configurable.** `sensor_id` cannot be set in the configuration; an old configuration that sets it is
+  rejected with a migration hint. Cloning a state directory to another host clones the identity: give each sensor
+  its own state directory.
+- **Enrolment.** The operator prints the identity with `chimera-sensor sensor-id` and enrols it in the SIEM, which
+  creates or chooses the device record and maps its integer `device_id` to the `sensor_id`. Until the shipper
+  derives it automatically, the same `device_id` is set in `chimera-ship.toml` (`[ship] device_id`, see
+  [SHIPPING.md](SHIPPING.md)). The SIEM should reject `0x0D` records whose `sensor.sensor_id` is not the one enrolled
+  for the sending device, and should key per-sensor state on `sensor_id`, never on `display_name`.
+- **Display name.** `[sensor] name` is required in the configuration and is written into every event as
+  `sensor.display_name`. It can be changed at any time without affecting identity.
 
 ## Signatures (`sig`)
 
@@ -365,7 +389,6 @@ capture), then the SIEM transport (SecureSeaHorseSIEM#28), then wire compatibili
 - **Training labels** (`malicious`, `synthetic`, scanner allowlists, reviewer). `environment` already separates lab
   traffic from production; analyst labels belong downstream of the sensor. Pseudonymising usernames for training is
   part of the data-protection work (#39).
-- **Sensor identity and display name** in sensor output: #13.
 - **Event size limit enforcement** on the sensor: proposed follow-up (per-source event budgets are done, #16).
   **End-to-end validation of the sensor's own output
   against the JSON Schema**: #31.
@@ -378,5 +401,5 @@ An `auth.attempt` line, with synthetic values and the RFC 5737 documentation add
 `hmac_sha256` mode, hashed under the TEST-ONLY key above.
 
 ```json
-{"schema":"chimera.event/1","event_id":"01a22379-f97e-70d0-aba1-66dd2431755d","ts":"2026-11-28T18:45:26.014Z","tenant":"scs","sensor":{"sensor_id":"lab-sensor-01","deployment_id":"scs-lab","environment":"lab","decoy":"telnet","profile":"generic-router","software":"chimera-sensor 0.1.0"},"session_id":"01a22379-f95c-710a-8918-45bbf10579c0","seq":1,"src":{"ip":"203.0.113.7","port":51234},"dst":{"ip":"198.51.100.2","port":2323},"kind":"auth.attempt","data":{"attempt":1,"method":"telnet_login","username":{"text":"root"},"password":{"mode":"hmac_sha256","length":6,"hmac_sha256":"57db291199c4e313bca414cdfbb22811c73a327564693b183431bfd40897af63","key_id":"test-only-k1"},"success":false}}
+{"schema":"chimera.event/1","event_id":"01a22379-f97e-70d0-aba1-66dd2431755d","ts":"2026-11-28T18:45:26.014Z","tenant":"scs","sensor":{"sensor_id":"3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93","display_name":"lab-sensor-01","deployment_id":"scs-lab","environment":"lab","decoy":"telnet","profile":"generic-router","software":"chimera-sensor 0.1.0"},"session_id":"01a22379-f95c-710a-8918-45bbf10579c0","seq":1,"src":{"ip":"203.0.113.7","port":51234},"dst":{"ip":"198.51.100.2","port":2323},"kind":"auth.attempt","data":{"attempt":1,"method":"telnet_login","username":{"text":"root"},"password":{"mode":"hmac_sha256","length":6,"hmac_sha256":"57db291199c4e313bca414cdfbb22811c73a327564693b183431bfd40897af63","key_id":"test-only-k1"},"success":false}}
 ```
