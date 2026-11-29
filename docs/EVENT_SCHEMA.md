@@ -105,11 +105,26 @@ Neither the sensor nor the shipper assigns or implies a severity. When the SIEM 
 event is at most `high` (credential submission and command execution are `high`), never `critical`: `critical` is
 reserved for the SIEM's own escalation of activity across several decoys or devices.
 
-### Golden fixture
+### Golden files (#11)
 
-`crates/chimera-event/tests/fixtures/auth_attempt.v1.json` is the example at the end of this document. Tests require
-it to parse, to validate against the JSON Schema and to re-serialise byte for byte, so any change to the wire format
-shows up as a test failure.
+`crates/chimera-event/tests/golden/<kind>.jsonl` holds, for every kind, records built from fixed Rust values: each
+optional field both present and absent, and every enumerated value (all `reason`s, password modes, Telnet commands,
+both environments, IPv4 and IPv6, with and without `sig` and `display_name`). `tests/compat.rs` checks:
+
+- the Rust values serialise to the golden records byte for byte, and the golden records parse back to the same values;
+- every field and every enumerated value in the JSON Schema appears in some golden record, so a field added without
+  golden coverage fails;
+- renaming any member of any golden record is detected (the record is invalid or reads back differently);
+- unknown members in every object are tolerated and dropped; another major version is `UnsupportedSchema` whatever
+  its body; an unknown `kind` is `UnknownKind` whatever its `data`.
+
+So renaming a field or an enumerated value, changing a default or changing what is omitted fails CI. The golden files
+are the agreed wire contract. Change them only for an additive change under the rules above, agreed with the SIEM
+side, by regenerating with `CHIMERA_BLESS_GOLDEN=1 cargo test -p chimera-event --test compat` and reviewing the diff.
+`CHIMERA_BLESS_SCHEMA` does not touch them.
+
+`crates/chimera-event/tests/fixtures/auth_attempt.v1.json` is a further `auth.attempt` record (plaintext password
+mode). Tests require it to parse, to validate against the JSON Schema and to re-serialise byte for byte.
 
 ## Envelope (every event)
 
