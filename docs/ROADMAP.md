@@ -22,7 +22,7 @@ money. Contributors prepare options and evidence for those items; they do not ca
 | Config | TOML, validated at load (`check-config`), loopback defaults with per-listener `expose = true` opt-in for non-loopback binds (#15, PR #67), documented by example file only. |
 | Logging | `tracing` with `RUST_LOG` filter, human-readable format only. No metrics. |
 | Tests | Unit tests plus loopback end-to-end tests for the Telnet and HTTP decoys. No fuzzing, coverage or property tests. |
-| CI | GitHub Actions: rustfmt, clippy (`-D warnings`), tests on Ubuntu and Windows, cargo-audit and cargo-deny (#50). All six are required checks on `main`. |
+| CI | GitHub Actions: rustfmt, clippy (`-D warnings`), tests on Ubuntu and Windows, cargo-audit, cargo-deny (#50), and an `msrv` job that builds with `rust-version` 1.89 (#9, PR #91). The first six are required checks on `main`; adding `msrv` as a required check is pending a ruleset change by the project owner. |
 | Docs | README, CONTRIBUTING, DESIGN (safety model, GDPR, phases, open questions), EVENT_SCHEMA, [SIGNING.md](SIGNING.md), [ADR 0002](adr/0002-event-signing.md). |
 | Packaging | None: no release profile, container image, service unit, SBOM or release workflow. |
 | SIEM integration | `chimera-ship` sends batches over message type 0x0D within the agreed limits (PR #60). The 0x0D batch format is agreed and strict; unknown header keys are rejected (#10, PR #88). The shipper skips and counts unsigned or malformed-signature production records (#14, PR #87). The SIEM-side handler is not shipped yet. The SIEM reserved message type 0x0D (`MSG_DECEPTION`) for Chimera events ([FluffyHorizon1/SecureSeaHorseSIEM#28](https://github.com/FluffyHorizon1/SecureSeaHorseSIEM/issues/28)). |
@@ -165,7 +165,9 @@ Goal: one coherent `main`, a gating CI pipeline, and the agreed crate layout and
   `fmt --check`, `clippy -D warnings`, `test`.
 - Replace the unmaintained `chrono` crate with `time` 0.3. **Done (#51, PR #89).**
 - CI hardening: pin actions by commit SHA, pin the toolchain (`rust-toolchain.toml`) and an MSRV, cache builds,
-  least-privilege workflow permissions.
+  least-privilege workflow permissions. **Done (#9, PR #91):** actions are SHA-pinned, the cache is saved only on
+  `main`, and an `msrv` job builds with `rust-version` 1.89. The six required check names are unchanged; adding
+  `msrv` as a required check is pending a ruleset change by the project owner.
 - Crate layout: decide and implement the workspace structure (section 2).
 - `chimera.event/1` schema types in `chimera-event`, agreed with the SIEM team (spec pending).
 
@@ -178,7 +180,7 @@ Goal: a published, machine-checkable schema and an agreed, authenticated path in
 - JSON Schema for `chimera.event/1` plus one example per kind; CI validates examples and emitted events.
   **Done (#10, PR #88).**
 - Schema compatibility tests: round-trip, golden files, rejection of unknown major versions, handling of unknown
-  kinds.
+  kinds. **Done (#11, PR #92).**
 - SIEM ingest transport: **agreed**. The SIEM reserved agent-protocol message type 0x0D (`MSG_DECEPTION`), accepted
   only on HMAC-verified v2 sessions over the mTLS agent port ([FluffyHorizon1/SecureSeaHorseSIEM#28](https://github.com/FluffyHorizon1/SecureSeaHorseSIEM/issues/28)). Document the payload contract (#10).
   **Done (#10, PR #88):** the 0x0D batch format is agreed and strict; unknown header keys are rejected.
@@ -276,14 +278,14 @@ Issues: #42–#49 (label `M6 Packaging & release-ready`).
 
 These are repository settings, so they are not tracked as issues. They are listed here for the owner:
 
-- Branch protection on `main` with required status checks: in place (rulesets require a PR, no force-push, and the six CI checks).
+- Branch protection on `main` with required status checks: in place (rulesets require a PR, no force-push, and the six CI checks). An `msrv` job is green on `main` but is not yet a required check; adding it is pending a ruleset change by the project owner.
 - Dependabot (version and security updates) for Cargo and GitHub Actions.
 - Secret scanning and push protection.
 - GitHub private vulnerability reporting (see the SECURITY.md issue).
 
 ## 9. Definition of production-ready
 
-- `main` builds; CI (fmt, clippy, test, audit, deny) is required and green.
+- `main` builds; CI (fmt, clippy, test, audit, deny) is required and green. An `msrv` job (`rust-version` 1.89) also runs; making it required is pending a ruleset change by the project owner.
 - Schema published with JSON Schema, examples and compatibility tests; SIEM path agreed and demonstrated in a lab.
 - Every decoy passes fuzzing, the isolation checklist and the internal security review.
 - Logs, metrics and health are documented and usable by an operator.
