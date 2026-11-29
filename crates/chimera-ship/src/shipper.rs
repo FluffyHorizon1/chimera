@@ -4,7 +4,8 @@
 //!   A crash, shutdown, write error or timeout before that leaves the cursor where it was, and the same records are
 //!   sent again after reconnecting (duplicates are possible; receivers deduplicate on `event_id`). No record is
 //!   skipped except those counted in [`ShipStats`] (not a `chimera.event/1` record, over 64 KiB, truncated tail of a
-//!   finished file, or a spool file deleted by retention before it was shipped).
+//!   finished file, or a spool file deleted before it was shipped: by sensor retention without `ship_state_dir`, or
+//!   by its hard ceiling).
 //! - Batches respect all three SIEM limits: 64 KiB per record, 256 KiB per payload, 32 records.
 //! - Failures back off exponentially with jitter, up to `backoff_max_ms`.
 //! - The only outbound connections are the ones the [`Connector`] opens to the configured endpoint.

@@ -84,6 +84,19 @@ async fn run(config: Config) -> Result<()> {
         tracing::info!("environment = lab: events are excluded from training data");
     }
 
+    match &config.spool.ship_state_dir {
+        Some(dir) => tracing::info!(
+            ship_state_dir = %dir.display(),
+            unshipped_max_days = config.spool.unshipped_max_days,
+            max_total_bytes = config.spool.max_total_bytes,
+            "retention keeps spool files the shipper has not sent (hard ceiling as shown)"
+        ),
+        None => tracing::info!(
+            retention_days = config.spool.retention_days,
+            "retention by age only: spool.ship_state_dir is not set (set it when chimera-ship runs)"
+        ),
+    }
+
     let (sink, rx) = EventSink::channel(config.sensor.queue_capacity);
     let stats = Arc::new(SpoolStats::default());
     let mut writer = tokio::spawn(run_writer(config.spool.clone(), rx, Arc::clone(&stats)));
@@ -147,6 +160,11 @@ async fn run(config: Config) -> Result<()> {
         dropped_queue_full = dropped_queue,
         dropped_daily_cap = stats.dropped_cap.load(Ordering::Relaxed),
         dropped_error = stats.dropped_error.load(Ordering::Relaxed),
+        retention_deleted_files = stats.retention_deleted_files.load(Ordering::Relaxed),
+        retention_held_files = stats.retention_held_files.load(Ordering::Relaxed),
+        pruned_unshipped_files = stats.pruned_unshipped_files.load(Ordering::Relaxed),
+        pruned_unshipped_bytes = stats.pruned_unshipped_bytes.load(Ordering::Relaxed),
+        ship_cursor_errors = stats.ship_cursor_errors.load(Ordering::Relaxed),
         "stopped"
     );
     Ok(())

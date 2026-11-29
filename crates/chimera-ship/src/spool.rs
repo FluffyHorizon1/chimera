@@ -18,16 +18,9 @@ use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 
 use chimera_event::{MAX_EVENT_BYTES, SCHEMA_VERSION};
-use serde::{Deserialize, Serialize};
 
-/// Where the next unshipped byte is.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Position {
-    /// Spool file name (`events-YYYY-MM-DD.jsonl`), relative to the spool directory.
-    pub file: String,
-    /// Byte offset of the start of the next unread line.
-    pub offset: u64,
-}
+/// Where the next unshipped byte is (shared with the sensor's retention, which reads the committed cursor).
+pub use chimera_event::spool::cursor::Position;
 
 /// Bounds for one chunk.
 #[derive(Debug, Clone, Copy)]
@@ -82,9 +75,7 @@ pub fn list_files(dir: &Path) -> io::Result<Vec<String>> {
             continue;
         };
         // Only canonical names, so that lexical order is date order.
-        if chimera_event::spool::parse_file_name(&name)
-            .is_some_and(|d| chimera_event::spool::file_name(d) == name)
-        {
+        if chimera_event::spool::is_canonical_file_name(&name) {
             names.push(name);
         }
     }

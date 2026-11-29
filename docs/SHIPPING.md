@@ -82,6 +82,59 @@ Lines that are skipped rather than shipped, and counted: not a `chimera.event/1`
 unterminated last line of a spool file the sensor has finished with (crash mid-write). A line the sensor is still
 writing is never consumed.
 
+## Retention and the shipper cursor
+
+The sensor's retention (`[spool] retention_days`, 30 by default) and the shipper run as separate processes and do
+not talk to each other. They share two things on disk: the spool, which only the sensor writes, and the shipper's
+cursor (`chimera-ship.state.json` in `[ship] state_dir`), which only the shipper writes. The cursor format lives in
+`chimera_event::spool::cursor`, so neither crate depends on the other (ADR 0001).
+
+To stop retention deleting events that were never shipped, point the sensor at the shipper's state directory:
+
+```toml
+# chimera.toml
+[spool]
+ship_state_dir = "ship-state"     # the same directory as [ship] state_dir in chimera-ship.toml
+unshipped_max_days = 60           # hard ceiling: age
+max_total_bytes = 4294967296      # hard ceiling: size (4 GiB)
+```
+
+With `ship_state_dir` set, each retention run (at start-up, hourly and at each UTC day change) reads the committed
+cursor, read-only, and:
+
+| Spool file | Retention |
+|---|---|
+| dated before the cursor's file (fully shipped) | deleted once older than `retention_days`, as before |
+| the cursor's file and every later file (not fully shipped) | **kept**, even past `retention_days`; a warning names the oldest held file and `retention_held_files` counts them |
+| unshipped and older than `unshipped_max_days` | **deleted anyway**: error-level log, counted in `pruned_unshipped_files` / `pruned_unshipped_bytes` |
+| any file (oldest first) while the spool is larger than `max_total_bytes` | deleted; error-level log and counted if unshipped |
+| today's file, and future-dated files | never deleted |
+
+- **Shipping not configured** (`ship_state_dir` unset, the default): retention is by age only, exactly as before.
+  The ceilings are not used. This is the right setting for a sensor that does not ship; for a sensor that does,
+  leaving it unset reproduces the old gap (unshipped files expire after `retention_days`).
+- **No cursor yet** (the shipper has not delivered its first batch, or is configured but disabled): nothing has been
+  shipped, so every file is kept, up to the ceilings.
+- **Unreadable or corrupt cursor** (bad JSON, unknown version, a position that is not a spool file, or no read
+  permission): fail safe. Every file is treated as unshipped, an error is logged on every run and
+  `ship_cursor_errors` is counted. The ceilings still apply. The shipper itself refuses to start with a corrupt
+  cursor, so this needs an operator in either case.
+- **Disk-safety ceiling.** The defaults keep unshipped data for up to 60 days (twice the default retention) and the
+  spool under 4 GiB (sixteen days at the default 256 MiB daily cap; typical sensors write far less). The trade-off:
+  a larger ceiling rides out a longer SIEM or shipper outage, but keeps personal data (source IP addresses) for
+  longer than `retention_days` and uses more disk. Any deletion of unshipped data is logged at error level and
+  counted; alert on `pruned_unshipped_files` increasing. The counters are reported in the sensor's `stopped` log
+  line until the metrics endpoint (#25) exposes them.
+- **Access.** The sensor's account needs read access to the cursor file. The shipper creates its state directory
+  owner-only on Unix, as it does for the spool, so run both under the same service account or grant read access
+  explicitly. Without access, retention fails safe as above.
+- **Races.** The cursor is replaced atomically (temporary file and rename) and only moves forward, so a cursor read
+  during a commit is either the old or the new one, and an older one only keeps more. Retention may delete a shipped
+  file the shipper still has open: on Linux the open file stays readable, and on Windows Rust opens files with
+  delete sharing, so the same holds; if a platform refuses a deletion, it is logged and retried at the next run. If
+  a file disappears under the shipper anyway (the ceiling), the shipper counts it in `missing_files` and continues
+  with the next file. On Windows, the shipper retries the cursor rename briefly if the sensor has the file open.
+
 ## Severity
 
 The shipper carries no severity: the SIEM assigns severity when it maps an event (#12). See
@@ -93,8 +146,9 @@ The shipper carries no severity: the SIEM assigns severity when it maps an event
   handler (SecureSeaHorseSIEM#28).
 - **Confirmation is "read by the SIEM", not "ingested".** Without an application ACK, a SIEM that reads a batch and
   then fails to process it cannot tell the shipper.
-- **Retention.** Sensor retention does not consult the shipper's cursor. If shipping is down for longer than
-  `retention_days`, unshipped files are deleted; the shipper logs and counts the gap.
+- **Retention ceiling.** With `[spool] ship_state_dir` set, retention keeps unshipped files (see above), but an outage
+  longer than the hard ceiling (`unshipped_max_days`, `max_total_bytes`) still deletes unshipped data, loudly and
+  counted. Without `ship_state_dir`, retention is by age only.
 - **Sensor identity.** `device_id` is configured by hand; the mapping to `sensor_id` is #13.
 - **Schema fields `tenant` and `sig`.** The required `tenant` field and the per-event signature `sig` (specified in
   [EVENT_SCHEMA.md](EVENT_SCHEMA.md#signatures-sig); signing itself is #57) pass through unchanged, because the
