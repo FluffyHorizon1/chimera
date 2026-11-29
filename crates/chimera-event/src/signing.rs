@@ -1,7 +1,8 @@
-//! Signing and verifying `chimera.event/1` records (`sig`, #57). PROVISIONAL.
+//! Signing and verifying `chimera.event/1` records (`sig`, #57). The `sig` format was agreed with the SIEM side in
+//! #8; the `key_id` derivation below is this producer's convention, opaque to verifiers.
 //!
 //! The format is fixed in `docs/EVENT_SCHEMA.md` ("Signatures"): pure Ed25519 (RFC 8032) over the RFC 8785 (JCS)
-//! canonical form of the event object with its top-level `sig` member removed ([`canonical::signing_input`]),
+//! canonical form of the event object with its top-level `sig` member removed ([`crate::canonical::signing_input`]),
 //! encoded as unpadded base64url. The published test vectors (`schemas/test-vectors/chimera.event.v1.sig.json`)
 //! verify with [`verify_record`].
 //!

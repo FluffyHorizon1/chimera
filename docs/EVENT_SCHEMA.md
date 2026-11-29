@@ -1,9 +1,12 @@
 # Chimera event schema — `chimera.event/1`
 
-> **PROVISIONAL.** Every field, kind and value in this document is provisional until the format is agreed with the
-> SecureSeaHorse SIEM side ([FluffyHorizon1/SecureSeaHorseSIEM#28](https://github.com/FluffyHorizon1/SecureSeaHorseSIEM/issues/28),
-> tracked here in #8). Until that agreement, fields may still be renamed or removed without a version bump;
-> afterwards the compatibility rules below apply strictly.
+> **Agreed.** The `chimera.event/1` schema was agreed with the SecureSeaHorse SIEM side in #8
+> ([SIEM review](https://github.com/FluffyHorizon1/chimera/issues/8#issuecomment-7260864345);
+> [FluffyHorizon1/SecureSeaHorseSIEM#28](https://github.com/FluffyHorizon1/SecureSeaHorseSIEM/issues/28)): the field
+> set including `http.request`, the limits, the required `tenant`, the `sig` format and test vectors, the keyed
+> `raw_input` fields and the `session.rejected` additions from #16. The compatibility rules below now apply strictly.
+> Anything added after that review is labelled where it is described; today that is the sensor identity model (#13),
+> which stays PROVISIONAL until the SIEM side confirms identity binding in #75.
 
 The source of truth is `crates/chimera-event/src/lib.rs`. This document must stay in step with it. The version string
 is the public constant `chimera_event::SCHEMA_VERSION` (`"chimera.event/1"`).
@@ -92,7 +95,7 @@ shows up as a test failure.
 | `ts` | RFC 3339 string, UTC (`Z`), milliseconds | When the sensor observed the event |
 | `tenant` | string, 1–63 characters, `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` | **Required.** SIEM tenant the event belongs to; see [Tenant](#tenant) |
 | `sensor.sensor_id` | string, 1–128 of `[A-Za-z0-9._:-]` | Stable sensor identifier (#13): a random version 4 UUID that the sensor generates on first run and persists, sent in lowercase hyphenated form. The SIEM maps its `device_id` to it at enrolment, never to hostname or IP address; see [Sensor identity and enrolment](#sensor-identity-and-enrolment). Treat it as opaque. |
-| `sensor.display_name` | string, 1–128, optional in the schema | Operator-set display name (`[sensor] name`, #13). Display only, never a key. `chimera-sensor` sends it in every event (1–64 characters of ASCII letters, digits, space and `._-:/#()`); builds before #13 omit it. |
+| `sensor.display_name` | string, 1–128, optional in the schema | PROVISIONAL (added by #13 after the #8 review, see #75). Operator-set display name (`[sensor] name`, #13). Display only, never a key. `chimera-sensor` sends it in every event (1–64 characters of ASCII letters, digits, space and `._-:/#()`); builds before #13 omit it. |
 | `sensor.deployment_id` | string, 1–128 of `[A-Za-z0-9._:-]` | Client or deployment identifier |
 | `sensor.environment` | `"lab"` \| `"production"` | Only `production` events are eligible as training data; `lab` events must not raise production alerts |
 | `sensor.decoy` | string | Decoy type: `"telnet"` or `"http"`; new values are additive |
@@ -122,7 +125,8 @@ every event.
 
 ## Sensor identity and enrolment
 
-PROVISIONAL until the SIEM side signs off in #8. Owner decision (#13): each sensor has a random UUID `sensor_id`,
+PROVISIONAL: added after the #8 review, pending the SIEM side's confirmation of identity binding in #75 (the
+`sensor.sensor_id` field itself is part of the agreed schema). Owner decision (#13): each sensor has a random UUID `sensor_id`,
 generated on first run and persisted, plus an operator-set display name.
 
 - **Generation.** On first start `chimera-sensor` generates a random version 4 UUID (version 4 rather than 7 so the
@@ -228,13 +232,13 @@ and `seq` 0, and no other events.
 | --- | --- |
 | `global_limit` | The sensor-wide (or decoy-wide) concurrent session limit was reached |
 | `per_source_limit` | The source's concurrent session limit was reached |
-| `rate_limit` | The source opened new connections faster than its connection rate allows (PROVISIONAL, #16) |
-| `event_budget` | The source's event budget (bytes of events per day) is exhausted (PROVISIONAL, #16) |
+| `rate_limit` | The source opened new connections faster than its connection rate allows (#16) |
+| `event_budget` | The source's event budget (bytes of events per day) is exhausted (#16) |
 
 While a source keeps being rejected, the sensor reports at most one `session.rejected` per source per report interval
 (one minute by default), and at most a configured number per minute sensor-wide (120 by default); a report withheld
 by either rule is counted instead. `suppressed` counts the rejections of that source that were not reported
-individually since its previous event, and is omitted when 0. `events_dropped` (PROVISIONAL, #16) counts that
+individually since its previous event, and is omitted when 0. `events_dropped` (#16) counts that
 source's session events dropped by its event budget since its previous event, and is omitted when 0. A source is the
 peer address aggregated to a configured prefix (IPv4 `/32` and IPv6 `/64` by default); `src` is the address of the
 connection that triggered the report.
@@ -392,8 +396,8 @@ capture), then the SIEM transport (SecureSeaHorseSIEM#28), then wire compatibili
 - **Event size limit enforcement** on the sensor: proposed follow-up (per-source event budgets are done, #16).
   **End-to-end validation of the sensor's own output
   against the JSON Schema**: #31.
-- **SIEM sign-off.** The provisional markers stay until the SIEM side records its agreement in #8 (ingest contract:
-  #10).
+- **Sensor identity sign-off.** The identity model of #13 (`sensor_id` as a random UUID, `display_name`, the
+  enrolment mapping) stays PROVISIONAL until the SIEM side confirms identity binding in #75.
 
 ## Example
 

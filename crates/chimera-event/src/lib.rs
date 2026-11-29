@@ -1,8 +1,8 @@
 //! Chimera event schema, version 1.
 //!
-//! **PROVISIONAL.** Every type and field in this crate is provisional until the format is agreed with the
-//! SecureSeaHorse SIEM side (`docs/EVENT_SCHEMA.md`, FluffyHorizon1/SecureSeaHorseSIEM#28). Until then fields may still
-//! be renamed or removed within `chimera.event/1`; after agreement the compatibility rule below applies strictly.
+//! **Agreed.** The `chimera.event/1` schema was agreed with the SecureSeaHorse SIEM side in #8
+//! (<https://github.com/FluffyHorizon1/chimera/issues/8#issuecomment-7260864345>; FluffyHorizon1/SecureSeaHorseSIEM#28), so the compatibility rule below applies strictly. Items added
+//! after that review carry their own label (for example the sensor identity model of #13, pending #75).
 //!
 //! Every record a Chimera decoy emits is an [`Event`]: a common envelope (identity, time, provenance, endpoints) plus a
 //! kind-specific body. Events serialise to one JSON object per line (JSON Lines). The wire format is specified in
@@ -30,13 +30,13 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema as schema};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use uuid::Uuid;
 
-/// Identifier and major version of the event schema, carried in every record's `schema` field. PROVISIONAL.
+/// Identifier and major version of the event schema, carried in every record's `schema` field (agreed in #8).
 pub const SCHEMA_VERSION: &str = "chimera.event/1";
 
 /// Alias of [`SCHEMA_VERSION`], kept for existing callers.
 pub const SCHEMA: &str = SCHEMA_VERSION;
 
-/// `$id` of the published JSON Schema (`schemas/chimera.event.v1.schema.json`). PROVISIONAL.
+/// `$id` of the published JSON Schema (`schemas/chimera.event.v1.schema.json`).
 pub const JSON_SCHEMA_ID: &str =
     "https://github.com/FluffyHorizon1/chimera/blob/main/schemas/chimera.event.v1.schema.json";
 
@@ -59,17 +59,18 @@ pub const KINDS: &[&str] = &[
 /// implemented by the shipper (#7, #14), not by this crate. PROVISIONAL until the SIEM handler ships.
 pub const MSG_DECEPTION: u8 = 0x0D;
 
-/// Proposed upper bound, in bytes, for one serialised event (one JSON Lines line, without the newline).
+/// Upper bound, in bytes, for one serialised event (one JSON Lines line, without the newline), agreed with the SIEM
+/// side in #8 (the SIEM handler enforces it).
 ///
-/// PROVISIONAL and **not enforced by the sensor** (its per-source event budgets, #16, limit volume, not the size of
+/// **Not enforced by the sensor** (its per-source event budgets, #16, limit volume, not the size of
 /// one record; the shipper counts and skips larger records). Consumers may reject larger records.
 pub const MAX_EVENT_BYTES: usize = 64 * 1024;
 
-/// Maximum length of [`Event::tenant`], in bytes (the length of a DNS label). PROVISIONAL.
+/// Maximum length of [`Event::tenant`], in bytes (the length of a DNS label).
 pub const TENANT_MAX_LEN: usize = 63;
 
 /// Pattern of [`Event::tenant`]: a lowercase slug of ASCII letters, digits and hyphens, 1 to [`TENANT_MAX_LEN`]
-/// characters, starting and ending with a letter or digit. PROVISIONAL.
+/// characters, starting and ending with a letter or digit.
 pub const TENANT_PATTERN: &str = r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$";
 
 /// Whether `tenant` matches [`TENANT_PATTERN`]. Producers must only emit tenants for which this is `true`.
@@ -278,7 +279,7 @@ impl std::error::Error for ParseError {
 /// tests, CI and demonstrations, so that synthetic traffic can never be mistaken for real attacker behaviour. The SIEM
 /// must not raise production alerts for `lab` events.
 ///
-/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side. A finer split of `production`
+/// Part of `chimera.event/1` as agreed with the SIEM side in #8. A finer split of `production`
 /// (internet-facing versus inside a client network) is an open question (#12, #49).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -290,7 +291,7 @@ pub enum Environment {
 
 /// Provenance: which sensor, deployment, decoy and software version produced the event.
 ///
-/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
+/// Part of `chimera.event/1` as agreed with the SIEM side in #8.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SensorInfo {
     /// Stable identifier of the sensor (#13). `chimera-sensor` generates a random (version 4) UUID on first run,
@@ -301,7 +302,8 @@ pub struct SensorInfo {
     pub sensor_id: String,
     /// Operator-set, human-readable name of the sensor (#13, `[sensor] name`). Display only: never use it as a key.
     /// `chimera-sensor` sends it in every event (1-64 characters of ASCII letters, digits, space and `._-:/#()`);
-    /// it is optional in the schema because earlier builds omit it.
+    /// it is optional in the schema because earlier builds omit it. PROVISIONAL: added by #13 after the #8 review;
+    /// the SIEM side confirms identity binding in #75.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 128))]
     pub display_name: Option<String>,
@@ -319,7 +321,7 @@ pub struct SensorInfo {
 
 /// One end of a connection.
 ///
-/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
+/// Part of `chimera.event/1` as agreed with the SIEM side in #8.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct Endpoint {
     /// IPv4 or IPv6 address (IPv4-mapped IPv6 is reported as IPv4).
@@ -340,11 +342,11 @@ impl From<SocketAddr> for Endpoint {
 
 /// The common envelope of every event.
 ///
-/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
+/// Part of `chimera.event/1` as agreed with the SIEM side in #8.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[schemars(
     title = "chimera.event/1",
-    description = "One Chimera decoy event (PROVISIONAL).",
+    description = "One Chimera decoy event (chimera.event/1, agreed with the SIEM side in #8).",
     extend("allOf" = [{
         "if": {
             "properties": {"sensor": {"properties": {"environment": {"const": "production"}}, "required": ["environment"]}},
@@ -365,7 +367,7 @@ pub struct Event {
     #[schemars(schema_with = "ts_schema")]
     pub ts: DateTime<Utc>,
     /// SIEM tenant the event belongs to (operator-assigned). Required. A lowercase slug: see [`TENANT_PATTERN`] and
-    /// [`is_valid_tenant`]. PROVISIONAL.
+    /// [`is_valid_tenant`].
     #[schemars(
         length(min = 1, max = 63),
         regex(pattern = r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
@@ -384,7 +386,7 @@ pub struct Event {
     pub body: EventBody,
     /// Per-event, per-sensor signature ([`Signature`]). Required for `production` events before production ingest
     /// (the JSON Schema enforces this); optional for `lab` events. `chimera-sensor` signs every event (#57, see
-    /// [`signing`]). PROVISIONAL.
+    /// [`signing`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sig: Option<Signature>,
 }
@@ -440,7 +442,7 @@ impl Event {
     }
 }
 
-/// Signature algorithm of a [`Signature`]. New values are additive. PROVISIONAL.
+/// Signature algorithm of a [`Signature`]. New values are additive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum SignatureAlg {
@@ -455,7 +457,7 @@ pub enum SignatureAlg {
 /// it from the received JSON text, never from a re-serialised typed [`Event`] (which drops unknown fields).
 /// `alg` and `key_id` are not covered: the verifier looks the public key up by `key_id`, and must reject the event if
 /// that key is not enrolled for `sensor.sensor_id` and `tenant`. The full rules are in `docs/EVENT_SCHEMA.md`; sign and
-/// verify with [`signing`]. PROVISIONAL.
+/// verify with [`signing`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Signature {
     pub alg: SignatureAlg,
@@ -470,7 +472,7 @@ pub struct Signature {
 }
 
 /// RFC 8785 JSON Canonicalization Scheme (JCS), restricted to the JSON that `chimera.event/1` uses, and the
-/// signing input of a [`Signature`]. Pure functions, no I/O and no cryptography. PROVISIONAL.
+/// signing input of a [`Signature`]. Pure functions, no I/O and no cryptography.
 ///
 /// Restriction: every number must be an integer with magnitude at most 2^53 - 1 (the I-JSON safe range), written
 /// without fraction, exponent or minus zero. For such numbers RFC 8785's ECMAScript number formatting is the plain decimal
@@ -694,7 +696,7 @@ fn classify(line: &str) -> Option<ParseError> {
 }
 
 /// The JSON Schema (draft 2020-12) of `chimera.event/1`, generated from these types. It is committed as
-/// `schemas/chimera.event.v1.schema.json`. PROVISIONAL.
+/// `schemas/chimera.event.v1.schema.json`.
 ///
 /// Optional fields are modelled as absent, never `null`, matching the encoding rules.
 pub fn json_schema() -> serde_json::Value {
@@ -738,7 +740,7 @@ fn strip_null(value: &mut serde_json::Value) {
 
 /// Kind-specific part of an event. Serialised as `"kind": "...", "data": { ... }` beside the envelope fields.
 ///
-/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
+/// Part of `chimera.event/1` as agreed with the SIEM side in #8.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", content = "data")]
 pub enum EventBody {
@@ -771,20 +773,20 @@ impl EventBody {
     }
 }
 
-/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
+/// Part of `chimera.event/1` as agreed with the SIEM side in #8.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Transport {
     Tcp,
 }
 
-/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
+/// Part of `chimera.event/1` as agreed with the SIEM side in #8.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionStart {
     pub transport: Transport,
 }
 
-/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
+/// Part of `chimera.event/1` as agreed with the SIEM side in #8.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RejectReason {
@@ -792,13 +794,13 @@ pub enum RejectReason {
     GlobalLimit,
     /// The per-source-address concurrent session limit was reached.
     PerSourceLimit,
-    /// The source opened new connections faster than its per-source connection rate allows. PROVISIONAL (#16).
+    /// The source opened new connections faster than its per-source connection rate allows (#16).
     RateLimit,
-    /// The source's event budget (bytes of events per day) is exhausted. PROVISIONAL (#16).
+    /// The source's event budget (bytes of events per day) is exhausted (#16).
     EventBudget,
 }
 
-/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
+/// Part of `chimera.event/1` as agreed with the SIEM side in #8.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionRejected {
     pub reason: RejectReason,
@@ -808,7 +810,7 @@ pub struct SessionRejected {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub suppressed: u64,
     /// Events of the same source dropped by its event budget since its previous `session.rejected` event. Omitted
-    /// when 0. PROVISIONAL (#16).
+    /// when 0 (#16).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub events_dropped: u64,
 }
@@ -819,7 +821,7 @@ pub struct SessionRejected {
 /// `raw_b64` holds the exact bytes, base64-encoded (standard alphabet, padded). `truncated` is set when the input
 /// exceeded the decoy's limit and only a prefix was kept.
 ///
-/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
+/// Part of `chimera.event/1` as agreed with the SIEM side in #8.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CapturedText {
     pub text: String,
@@ -836,7 +838,7 @@ pub struct CapturedText {
 /// operator opt-in. `sha256` (unkeyed) is deprecated: current sensors never write it, and it is kept only so existing
 /// records stay readable.
 ///
-/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
+/// Part of `chimera.event/1` as agreed with the SIEM side in #8.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PasswordMode {
@@ -851,7 +853,7 @@ pub enum PasswordMode {
     Sha256,
 }
 
-/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
+/// Part of `chimera.event/1` as agreed with the SIEM side in #8.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(extend("allOf" = [
     {
@@ -894,7 +896,7 @@ pub struct PasswordCapture {
     pub sha256: Option<String>,
 }
 
-/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
+/// Part of `chimera.event/1` as agreed with the SIEM side in #8.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AuthAttempt {
     /// 1-based attempt number within the session.
@@ -909,7 +911,7 @@ pub struct AuthAttempt {
     pub success: bool,
 }
 
-/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
+/// Part of `chimera.event/1` as agreed with the SIEM side in #8.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EndReason {
@@ -935,7 +937,7 @@ pub enum EndReason {
 ///   as the passwords;
 /// - `none`: no bytes and no hash, only the counts.
 ///
-/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
+/// Part of `chimera.event/1` as agreed with the SIEM side in #8.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(extend(
     "dependentRequired" = {"hmac_sha256": ["key_id"], "key_id": ["hmac_sha256"]}
@@ -967,7 +969,7 @@ pub struct RawCapture {
 
 /// A Telnet option negotiation the peer sent (RFC 854/855).
 ///
-/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
+/// Part of `chimera.event/1` as agreed with the SIEM side in #8.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct TelnetOption {
     /// `will`, `wont`, `do`, `dont` or `sb` (subnegotiation).
@@ -976,7 +978,7 @@ pub struct TelnetOption {
     pub option: u8,
 }
 
-/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
+/// Part of `chimera.event/1` as agreed with the SIEM side in #8.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum TelnetCommand {
@@ -989,7 +991,7 @@ pub enum TelnetCommand {
 
 /// Protocol fingerprint of a Telnet client: the negotiations it sent, in order.
 ///
-/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
+/// Part of `chimera.event/1` as agreed with the SIEM side in #8.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TelnetFingerprint {
     /// At most 64 entries.
@@ -1000,7 +1002,7 @@ pub struct TelnetFingerprint {
     pub options_truncated: bool,
 }
 
-/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
+/// Part of `chimera.event/1` as agreed with the SIEM side in #8.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionEnd {
     pub reason: EndReason,
@@ -1018,7 +1020,7 @@ pub struct SessionEnd {
 }
 
 /// HTTP part of a session summary.
-/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
+/// Part of `chimera.event/1` as agreed with the SIEM side in #8.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HttpSummary {
     /// Complete requests answered in the session.
@@ -1026,7 +1028,7 @@ pub struct HttpSummary {
 }
 
 /// One request header, as received (name case preserved).
-/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
+/// Part of `chimera.event/1` as agreed with the SIEM side in #8.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HttpHeader {
     pub name: CapturedText,
@@ -1038,7 +1040,7 @@ pub struct HttpHeader {
 }
 
 /// A bounded prefix of a request body.
-/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
+/// Part of `chimera.event/1` as agreed with the SIEM side in #8.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HttpBody {
     /// The `Content-Length` the client declared.
@@ -1060,7 +1062,7 @@ pub struct HttpBody {
 }
 
 /// One HTTP request received by an HTTP decoy (`http.request`).
-/// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
+/// Part of `chimera.event/1` as agreed with the SIEM side in #8.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HttpRequest {
     /// 1-based request number within the session.

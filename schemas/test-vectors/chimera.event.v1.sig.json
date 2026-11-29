@@ -1,6 +1,6 @@
 {
   "alg": "ed25519: RFC 8032 pure Ed25519 over the signing input (no pre-hash, no context)",
-  "description": "PROVISIONAL test vectors for the chimera.event/1 per-event signature (sig). See docs/EVENT_SCHEMA.md.",
+  "description": "Test vectors for the chimera.event/1 per-event signature (sig), as agreed with the SIEM side in #8. See docs/EVENT_SCHEMA.md.",
   "invalid": [
     {
       "name": "field-changed-after-signing",

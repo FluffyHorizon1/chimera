@@ -1,7 +1,7 @@
 {
   "$defs": {
     "AuthAttempt": {
-      "description": "PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "description": "Part of `chimera.event/1` as agreed with the SIEM side in #8.",
       "properties": {
         "attempt": {
           "description": "1-based attempt number within the session.",
@@ -35,7 +35,7 @@
       "type": "object"
     },
     "CapturedText": {
-      "description": "Attacker-supplied text, stored as data.\n\n`text` is the input decoded as UTF-8 with invalid sequences replaced (U+FFFD). When the input was not valid UTF-8,\n`raw_b64` holds the exact bytes, base64-encoded (standard alphabet, padded). `truncated` is set when the input\nexceeded the decoy's limit and only a prefix was kept.\n\nPROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "description": "Attacker-supplied text, stored as data.\n\n`text` is the input decoded as UTF-8 with invalid sequences replaced (U+FFFD). When the input was not valid UTF-8,\n`raw_b64` holds the exact bytes, base64-encoded (standard alphabet, padded). `truncated` is set when the input\nexceeded the decoy's limit and only a prefix was kept.\n\nPart of `chimera.event/1` as agreed with the SIEM side in #8.",
       "properties": {
         "raw_b64": {
           "pattern": "^[A-Za-z0-9+/]*={0,2}$",
@@ -54,7 +54,7 @@
       "type": "object"
     },
     "EndReason": {
-      "description": "PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "description": "Part of `chimera.event/1` as agreed with the SIEM side in #8.",
       "oneOf": [
         {
           "enum": [
@@ -81,7 +81,7 @@
       ]
     },
     "Endpoint": {
-      "description": "One end of a connection.\n\nPROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "description": "One end of a connection.\n\nPart of `chimera.event/1` as agreed with the SIEM side in #8.",
       "properties": {
         "ip": {
           "anyOf": [
@@ -109,7 +109,7 @@
       "type": "object"
     },
     "Environment": {
-      "description": "Where an event was produced. Only `production` events are eligible as training data; `lab` covers development,\ntests, CI and demonstrations, so that synthetic traffic can never be mistaken for real attacker behaviour. The SIEM\nmust not raise production alerts for `lab` events.\n\nPROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side. A finer split of `production`\n(internet-facing versus inside a client network) is an open question (#12, #49).",
+      "description": "Where an event was produced. Only `production` events are eligible as training data; `lab` covers development,\ntests, CI and demonstrations, so that synthetic traffic can never be mistaken for real attacker behaviour. The SIEM\nmust not raise production alerts for `lab` events.\n\nPart of `chimera.event/1` as agreed with the SIEM side in #8. A finer split of `production`\n(internet-facing versus inside a client network) is an open question (#12, #49).",
       "enum": [
         "lab",
         "production"
@@ -117,7 +117,7 @@
       "type": "string"
     },
     "HttpBody": {
-      "description": "A bounded prefix of a request body.\nPROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "description": "A bounded prefix of a request body.\nPart of `chimera.event/1` as agreed with the SIEM side in #8.",
       "properties": {
         "b64": {
           "description": "Base64 (standard alphabet, padded) of the bytes captured.",
@@ -157,7 +157,7 @@
       "type": "object"
     },
     "HttpHeader": {
-      "description": "One request header, as received (name case preserved).\nPROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "description": "One request header, as received (name case preserved).\nPart of `chimera.event/1` as agreed with the SIEM side in #8.",
       "properties": {
         "name": {
           "$ref": "#/$defs/CapturedText"
@@ -177,7 +177,7 @@
       "type": "object"
     },
     "HttpRequest": {
-      "description": "One HTTP request received by an HTTP decoy (`http.request`).\nPROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "description": "One HTTP request received by an HTTP decoy (`http.request`).\nPart of `chimera.event/1` as agreed with the SIEM side in #8.",
       "properties": {
         "body": {
           "$ref": "#/$defs/HttpBody"
@@ -227,7 +227,7 @@
       "type": "object"
     },
     "HttpSummary": {
-      "description": "HTTP part of a session summary.\nPROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "description": "HTTP part of a session summary.\nPart of `chimera.event/1` as agreed with the SIEM side in #8.",
       "properties": {
         "requests": {
           "description": "Complete requests answered in the session.",
@@ -359,7 +359,7 @@
           }
         }
       ],
-      "description": "PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "description": "Part of `chimera.event/1` as agreed with the SIEM side in #8.",
       "properties": {
         "hmac_sha256": {
           "description": "Lowercase hex HMAC-SHA256 of the bytes kept, keyed with the per-deployment key; present only when `mode` is\n`hmac_sha256`. Equal values mean the same password only when `key_id` is also equal.",
@@ -399,7 +399,7 @@
       "type": "object"
     },
     "PasswordMode": {
-      "description": "How a password was recorded, chosen by sensor configuration.\n\nApproved model (#24): `hmac_sha256` is the sensor default, `none` is supported and `plain` needs an explicit\noperator opt-in. `sha256` (unkeyed) is deprecated: current sensors never write it, and it is kept only so existing\nrecords stay readable.\n\nPROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "description": "How a password was recorded, chosen by sensor configuration.\n\nApproved model (#24): `hmac_sha256` is the sensor default, `none` is supported and `plain` needs an explicit\noperator opt-in. `sha256` (unkeyed) is deprecated: current sensors never write it, and it is kept only so existing\nrecords stay readable.\n\nPart of `chimera.event/1` as agreed with the SIEM side in #8.",
       "oneOf": [
         {
           "const": "hmac_sha256",
@@ -432,7 +432,7 @@
           "hmac_sha256"
         ]
       },
-      "description": "A bounded prefix of the raw bytes the peer sent, protocol framing included.\n\nRaw input contains every password the peer sent, so it follows the sensor's password mode (#24):\n\n- `plain`: the bytes (`b64`) and the unkeyed `sha256` of all of them;\n- `hmac_sha256`: no bytes, no unkeyed hash; `hmac_sha256` and `key_id` instead, under the same per-deployment key\n  as the passwords;\n- `none`: no bytes and no hash, only the counts.\n\nPROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "description": "A bounded prefix of the raw bytes the peer sent, protocol framing included.\n\nRaw input contains every password the peer sent, so it follows the sensor's password mode (#24):\n\n- `plain`: the bytes (`b64`) and the unkeyed `sha256` of all of them;\n- `hmac_sha256`: no bytes, no unkeyed hash; `hmac_sha256` and `key_id` instead, under the same per-deployment key\n  as the passwords;\n- `none`: no bytes and no hash, only the counts.\n\nPart of `chimera.event/1` as agreed with the SIEM side in #8.",
       "properties": {
         "b64": {
           "description": "Base64 (standard alphabet, padded) of the first `captured_bytes` bytes received. Empty unless the password\nmode is `plain`, because raw input contains the passwords.",
@@ -477,7 +477,7 @@
       "type": "object"
     },
     "RejectReason": {
-      "description": "PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "description": "Part of `chimera.event/1` as agreed with the SIEM side in #8.",
       "oneOf": [
         {
           "const": "global_limit",
@@ -491,18 +491,18 @@
         },
         {
           "const": "rate_limit",
-          "description": "The source opened new connections faster than its per-source connection rate allows. PROVISIONAL (#16).",
+          "description": "The source opened new connections faster than its per-source connection rate allows (#16).",
           "type": "string"
         },
         {
           "const": "event_budget",
-          "description": "The source's event budget (bytes of events per day) is exhausted. PROVISIONAL (#16).",
+          "description": "The source's event budget (bytes of events per day) is exhausted (#16).",
           "type": "string"
         }
       ]
     },
     "SensorInfo": {
-      "description": "Provenance: which sensor, deployment, decoy and software version produced the event.\n\nPROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "description": "Provenance: which sensor, deployment, decoy and software version produced the event.\n\nPart of `chimera.event/1` as agreed with the SIEM side in #8.",
       "properties": {
         "decoy": {
           "description": "Decoy type, for example `telnet` or `http`. New values are additive.",
@@ -516,7 +516,7 @@
           "type": "string"
         },
         "display_name": {
-          "description": "Operator-set, human-readable name of the sensor (#13, `[sensor] name`). Display only: never use it as a key.\n`chimera-sensor` sends it in every event (1-64 characters of ASCII letters, digits, space and `._-:/#()`);\nit is optional in the schema because earlier builds omit it.",
+          "description": "Operator-set, human-readable name of the sensor (#13, `[sensor] name`). Display only: never use it as a key.\n`chimera-sensor` sends it in every event (1-64 characters of ASCII letters, digits, space and `._-:/#()`);\nit is optional in the schema because earlier builds omit it. PROVISIONAL: added by #13 after the #8 review;\nthe SIEM side confirms identity binding in #75.",
           "maxLength": 128,
           "minLength": 1,
           "type": "string"
@@ -551,7 +551,7 @@
       "type": "object"
     },
     "SessionEnd": {
-      "description": "PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "description": "Part of `chimera.event/1` as agreed with the SIEM side in #8.",
       "properties": {
         "auth_attempts": {
           "format": "uint32",
@@ -599,10 +599,10 @@
       "type": "object"
     },
     "SessionRejected": {
-      "description": "PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "description": "Part of `chimera.event/1` as agreed with the SIEM side in #8.",
       "properties": {
         "events_dropped": {
-          "description": "Events of the same source dropped by its event budget since its previous `session.rejected` event. Omitted\nwhen 0. PROVISIONAL (#16).",
+          "description": "Events of the same source dropped by its event budget since its previous `session.rejected` event. Omitted\nwhen 0 (#16).",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -623,7 +623,7 @@
       "type": "object"
     },
     "SessionStart": {
-      "description": "PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "description": "Part of `chimera.event/1` as agreed with the SIEM side in #8.",
       "properties": {
         "transport": {
           "$ref": "#/$defs/Transport"
@@ -635,7 +635,7 @@
       "type": "object"
     },
     "Signature": {
-      "description": "Per-event signature (`sig`) by the sensor's own key, on top of the transport's mutual TLS and HMAC.\n\n`value` is the signature over the *signing input*: the RFC 8785 (JCS) canonical JSON of the whole event object\nwith its top-level `sig` member removed, unknown fields included ([`canonical::signing_input`]). Verifiers compute\nit from the received JSON text, never from a re-serialised typed [`Event`] (which drops unknown fields).\n`alg` and `key_id` are not covered: the verifier looks the public key up by `key_id`, and must reject the event if\nthat key is not enrolled for `sensor.sensor_id` and `tenant`. The full rules are in `docs/EVENT_SCHEMA.md`; sign and\nverify with [`signing`]. PROVISIONAL.",
+      "description": "Per-event signature (`sig`) by the sensor's own key, on top of the transport's mutual TLS and HMAC.\n\n`value` is the signature over the *signing input*: the RFC 8785 (JCS) canonical JSON of the whole event object\nwith its top-level `sig` member removed, unknown fields included ([`canonical::signing_input`]). Verifiers compute\nit from the received JSON text, never from a re-serialised typed [`Event`] (which drops unknown fields).\n`alg` and `key_id` are not covered: the verifier looks the public key up by `key_id`, and must reject the event if\nthat key is not enrolled for `sensor.sensor_id` and `tenant`. The full rules are in `docs/EVENT_SCHEMA.md`; sign and\nverify with [`signing`].",
       "properties": {
         "alg": {
           "$ref": "#/$defs/SignatureAlg"
@@ -663,7 +663,7 @@
       "type": "object"
     },
     "SignatureAlg": {
-      "description": "Signature algorithm of a [`Signature`]. New values are additive. PROVISIONAL.",
+      "description": "Signature algorithm of a [`Signature`]. New values are additive.",
       "oneOf": [
         {
           "const": "ed25519",
@@ -673,7 +673,7 @@
       ]
     },
     "TelnetCommand": {
-      "description": "PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "description": "Part of `chimera.event/1` as agreed with the SIEM side in #8.",
       "enum": [
         "will",
         "wont",
@@ -684,7 +684,7 @@
       "type": "string"
     },
     "TelnetFingerprint": {
-      "description": "Protocol fingerprint of a Telnet client: the negotiations it sent, in order.\n\nPROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "description": "Protocol fingerprint of a Telnet client: the negotiations it sent, in order.\n\nPart of `chimera.event/1` as agreed with the SIEM side in #8.",
       "properties": {
         "options": {
           "description": "At most 64 entries.",
@@ -705,7 +705,7 @@
       "type": "object"
     },
     "TelnetOption": {
-      "description": "A Telnet option negotiation the peer sent (RFC 854/855).\n\nPROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "description": "A Telnet option negotiation the peer sent (RFC 854/855).\n\nPart of `chimera.event/1` as agreed with the SIEM side in #8.",
       "properties": {
         "command": {
           "$ref": "#/$defs/TelnetCommand",
@@ -726,7 +726,7 @@
       "type": "object"
     },
     "Transport": {
-      "description": "PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
+      "description": "Part of `chimera.event/1` as agreed with the SIEM side in #8.",
       "enum": [
         "tcp"
       ],
@@ -761,7 +761,7 @@
       }
     }
   ],
-  "description": "One Chimera decoy event (PROVISIONAL).",
+  "description": "One Chimera decoy event (chimera.event/1, agreed with the SIEM side in #8).",
   "oneOf": [
     {
       "description": "A connection was accepted and a session started.",
@@ -880,14 +880,14 @@
     },
     "sig": {
       "$ref": "#/$defs/Signature",
-      "description": "Per-event, per-sensor signature ([`Signature`]). Required for `production` events before production ingest\n(the JSON Schema enforces this); optional for `lab` events. `chimera-sensor` signs every event (#57, see\n[`signing`]). PROVISIONAL."
+      "description": "Per-event, per-sensor signature ([`Signature`]). Required for `production` events before production ingest\n(the JSON Schema enforces this); optional for `lab` events. `chimera-sensor` signs every event (#57, see\n[`signing`])."
     },
     "src": {
       "$ref": "#/$defs/Endpoint",
       "description": "The remote peer (the attacker, as seen by the sensor). Personal data."
     },
     "tenant": {
-      "description": "SIEM tenant the event belongs to (operator-assigned). Required. A lowercase slug: see [`TENANT_PATTERN`] and\n[`is_valid_tenant`]. PROVISIONAL.",
+      "description": "SIEM tenant the event belongs to (operator-assigned). Required. A lowercase slug: see [`TENANT_PATTERN`] and\n[`is_valid_tenant`].",
       "maxLength": 63,
       "minLength": 1,
       "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
