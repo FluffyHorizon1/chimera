@@ -31,6 +31,77 @@ pub struct Config {
     pub telnet: Option<TelnetConfig>,
     /// The HTTP admin-panel decoy runs when this table is present.
     pub http: Option<HttpConfig>,
+    /// Local runtime metrics (#25). Off by default.
+    #[serde(default)]
+    pub metrics: MetricsConfig,
+    /// The sensor-wide `sensor.health` event (PROVISIONAL, #123). Off by default.
+    #[serde(default)]
+    pub health: HealthConfig,
+}
+
+/// `[metrics]`: local runtime counters (#25), never sent anywhere by the sensor. See `docs/METRICS.md`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct MetricsConfig {
+    /// Serve Prometheus text at `GET /metrics` on this address (an IP literal with a port). Unset (the default): no
+    /// endpoint. A loopback address is expected; any other address needs `expose = true`, like a decoy (#15).
+    pub listen: Option<SocketAddr>,
+    /// Allow a non-loopback `listen` address (the same explicit opt-in as the decoys). Metrics carry no event
+    /// content, but they show the sensor's activity to anyone who can reach the endpoint.
+    pub expose: bool,
+    /// Log every non-zero counter at `info` this often, in seconds. 0 (the default) turns it off; otherwise
+    /// 10..=86400.
+    pub log_interval_secs: u64,
+}
+
+impl MetricsConfig {
+    pub fn validate(&self) -> Result<()> {
+        match self.listen {
+            Some(listen) => {
+                bind::check_listener("metrics", listen, self.expose)?;
+            }
+            None => ensure!(
+                !self.expose,
+                "metrics.expose = true needs metrics.listen (remove metrics.expose)"
+            ),
+        }
+        ensure!(
+            self.log_interval_secs == 0 || (10..=86_400).contains(&self.log_interval_secs),
+            "metrics.log_interval_secs must be 0 (off) or 10..=86400"
+        );
+        Ok(())
+    }
+
+    /// `Some` when periodic metric logs are on.
+    pub fn log_interval(&self) -> Option<Duration> {
+        (self.log_interval_secs > 0).then(|| Duration::from_secs(self.log_interval_secs))
+    }
+}
+
+/// `[health]`: the sensor-wide `sensor.health` event (PROVISIONAL, #123, pending SIEM agreement), which reports
+/// events the sensor lost that no `session.end` can report.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct HealthConfig {
+    /// Write a `sensor.health` event at most this often, in seconds, when events were lost since the previous one
+    /// (and once more at shutdown). 0 (the default, while the event is provisional) turns it off; otherwise
+    /// 60..=86400.
+    pub event_interval_secs: u64,
+}
+
+impl HealthConfig {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.event_interval_secs == 0 || (60..=86_400).contains(&self.event_interval_secs),
+            "health.event_interval_secs must be 0 (off) or 60..=86400"
+        );
+        Ok(())
+    }
+
+    /// `Some` when the event is on.
+    pub fn event_interval(&self) -> Option<Duration> {
+        (self.event_interval_secs > 0).then(|| Duration::from_secs(self.event_interval_secs))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -728,6 +799,18 @@ impl Config {
         }
         if self.telnet.is_none() && self.http.is_none() {
             bail!("no decoy configured: add a [telnet] and/or [http] table");
+        }
+        self.metrics.validate()?;
+        self.health.validate()?;
+        if let Some(m) = self.metrics.listen {
+            let decoys = [
+                self.telnet.as_ref().map(|t| t.listen),
+                self.http.as_ref().map(|h| h.listen),
+            ];
+            ensure!(
+                !decoys.contains(&Some(m)),
+                "metrics.listen must differ from every decoy's listen address"
+            );
         }
         Ok(())
     }

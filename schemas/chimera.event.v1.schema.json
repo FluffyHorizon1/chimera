@@ -502,6 +502,48 @@
         }
       ]
     },
+    "SensorHealth": {
+      "description": "PROVISIONAL (#123, pending SIEM agreement): a sensor-wide health report of events the sensor lost that no\n`session.end` can report, so that the loss is visible in the event stream. A sensor-health signal, not a\nsecurity one: it must not change severity or feed correlation, alerts or response.\n\nEnvelope: `session_id` identifies one sensor run (a new UUIDv7 at every start) and `seq` counts the run's\n`sensor.health` events from 0, so a gap in `seq` shows a lost report. `src` and `dst` are `0.0.0.0:0` (no\nconnection is involved) and `sensor.decoy` and `sensor.profile` are `sensor`.\n\nEvery counter is the number of events lost **since the previous `sensor.health` of the same run** (or since the\nstart), an integer from 1 to 4294967295 (2^32-1), absent when 0 and saturating at 2^32-1. The sensor sends one\nonly when at least one counter is non-zero, at most once per configured interval, and once more at shutdown.",
+      "minProperties": 1,
+      "properties": {
+        "events_dropped_budget": {
+          "description": "Events dropped because their source's event budget was exhausted (#16).",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "events_dropped_daily_cap": {
+          "description": "Events dropped because the day's spool file reached its size cap.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "events_dropped_error": {
+          "description": "Events dropped because they could not be serialised, signed or written.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "events_dropped_oversized_unreported": {
+          "description": "Events dropped for exceeding the 64 KiB per-event limit (#71) that no `session.end` reports\n(`events_dropped_oversized`, #86): the `session.end` was itself lost, or too many sessions had unreported\ndrops at once.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "events_dropped_queue_full": {
+          "description": "Events dropped because the queue between the decoys and the spool writer was full.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "SensorInfo": {
       "description": "Provenance: which sensor, deployment, decoy and software version produced the event.\n\nPart of `chimera.event/1` as agreed with the SIEM side in #8.",
       "properties": {
@@ -847,6 +889,23 @@
         },
         "kind": {
           "const": "http.request",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "PROVISIONAL (#123, pending SIEM agreement): sensor-wide health counters, not tied to any connection.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/SensorHealth"
+        },
+        "kind": {
+          "const": "sensor.health",
           "type": "string"
         }
       },

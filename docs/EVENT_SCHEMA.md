@@ -382,7 +382,7 @@ raises the alert for the attempt (SecureSeaHorseSIEM#28).
 | `telnet.options` | array of `{command, option}` | Negotiations the client sent, in order. `command` is one of `will`, `wont`, `do`, `dont` or `sb`; `option` is the code (0–255). At most 64 entries. |
 | `telnet.options_truncated` | `true`, optional | The client sent more than 64 negotiations |
 | `http.requests` | integer | HTTP sessions only: complete requests answered |
-| `events_dropped_oversized` | integer, optional | **PROVISIONAL since 0.1.0, field rev 1** (#86). A sensor-health signal, not a security one. Agreed with the SIEM as an informational counter: indexed, shown in detail only when non-zero, and never used to change severity or to feed correlation, alerts or response. Valid only on `session.end`, as a JSON integer from 1 to 2^32−1. Absent means 0. An explicit 0, a negative, a float, a string or an out-of-range value fails strict parse and is not coerced. Counts events of this session the sensor dropped because their signed line exceeded the 64 KiB per-event limit (#71); dropped whole, never truncated. Omitted when 0. Set by the spool writer and covered by the signature. Drops that cannot be reported here — the `session.end` itself was dropped, too many sessions had unreported drops at once, or the session never emitted `session.end` (for example a crash or a killed connection) — are only counted on the sensor (`oversized_unreported`). A sensor-wide health event to cover that gap is later work under #25. Additive within `chimera.event/1`: readers that ignore unknown members are unaffected. |
+| `events_dropped_oversized` | integer, optional | **PROVISIONAL since 0.1.0, field rev 1** (#86). A sensor-health signal, not a security one. Agreed with the SIEM as an informational counter: indexed, shown in detail only when non-zero, and never used to change severity or to feed correlation, alerts or response. Valid only on `session.end`, as a JSON integer from 1 to 2^32−1. Absent means 0. An explicit 0, a negative, a float, a string or an out-of-range value fails strict parse and is not coerced. Counts events of this session the sensor dropped because their signed line exceeded the 64 KiB per-event limit (#71); dropped whole, never truncated. Omitted when 0. Set by the spool writer and covered by the signature. Drops that cannot be reported here — the `session.end` itself was dropped, too many sessions had unreported drops at once, or the session never emitted `session.end` (for example a crash or a killed connection) — are only counted on the sensor (`oversized_unreported`). The sensor-wide `sensor.health` event (**PROVISIONAL**, #123) reports those as `events_dropped_oversized_unreported`. Additive within `chimera.event/1`: readers that ignore unknown members are unaffected. |
 
 ### `http.request`
 
@@ -435,6 +435,40 @@ quoted-printable, `\x`, `\u00`, HTML numeric entities, UTF-16, and base64 or hex
 log pipelines, such as script tags, template expressions, JNDI lookups and SQL. Any tool that displays or processes
 these events must treat every captured field as untrusted text. It must escape the fields on display and never
 evaluate or interpolate them.
+
+### `sensor.health`
+
+**PROVISIONAL** (#123, pending SIEM agreement; under #25). A sensor-wide report of events the sensor lost that no
+`session.end` can report, so that the loss is visible in the event stream and not only in local counters. It is a
+sensor-health signal, not a security one: it must never change severity or feed correlation, alerts or response
+(see SIEM_MAPPING.md). Off by default while provisional; enabled with `[health] event_interval_secs` (60 to 86400).
+
+Envelope:
+
+- `session_id`: one per sensor run (a new UUIDv7 at every start), shared by all of the run's `sensor.health`
+  events. `seq` counts them from 0, so a gap shows a lost report.
+- `src` and `dst`: `0.0.0.0:0`, because no connection is involved.
+- `sensor.decoy` and `sensor.profile`: `sensor`.
+- Signed like every event (#57).
+
+When it is sent: at most once per `event_interval_secs`, only if at least one counter is non-zero, and once more at
+shutdown after the queue is drained. It is written even when the day's spool file has reached `max_daily_bytes`
+(it is small and at most one per interval), so that size-cap drops are reported too.
+
+`data` (at least one member). Each counter is the number of events lost **since the previous `sensor.health` of the
+same run** (or since the start), a JSON integer from 1 to 2^32−1. Absent means 0 (never sent as 0), and it
+saturates at 2^32−1 rather than wrapping:
+
+| Field | Events dropped because |
+| --- | --- |
+| `events_dropped_queue_full` | the queue between the decoys and the spool writer was full |
+| `events_dropped_daily_cap` | the day's spool file reached `spool.max_daily_bytes` |
+| `events_dropped_error` | they could not be serialised, signed or written |
+| `events_dropped_oversized_unreported` | they exceeded 64 KiB (#71) and no `session.end` reports them (`events_dropped_oversized`): the `session.end` was itself lost, too many sessions had unreported drops at once, or the session never ended |
+| `events_dropped_budget` | their source's event budget was exhausted (#16) |
+
+A report that is itself lost (for example it could not be signed) is not repeated as such: its counts are carried
+into the next report, because each report covers everything since the last one that was **written**.
 
 ## Reconciliation with the SIEM-side draft field specification
 

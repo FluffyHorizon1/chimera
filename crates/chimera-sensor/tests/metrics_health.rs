@@ -1,0 +1,431 @@
+//! Runtime metrics (#25) and the sensor-wide `sensor.health` event (PROVISIONAL, #123). All traffic here is
+//! synthetic and local: the only connections are scrapes of the metrics endpoint on loopback.
+
+// Test helpers outside `#[test]` functions are not covered by clippy's allow-unwrap-in-tests.
+#![allow(clippy::unwrap_used)]
+// The test scrapes the endpoint (#18 forbids outbound connections in the sensor itself).
+#![allow(clippy::disallowed_methods)]
+
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use chimera_event::signing::verify_record_with_key;
+use chimera_event::{
+    Endpoint, Environment, Event, EventBody, SENSOR_WIDE, SensorInfo, SessionStart, Transport,
+};
+use chimera_sensor::admission::Admission;
+use chimera_sensor::config::{Config, LimitsConfig, SpoolConfig};
+use chimera_sensor::metrics::SensorMetrics;
+use chimera_sensor::signing::EventSigner;
+use chimera_sensor::sink::EventSink;
+use chimera_sensor::spool::{HealthSettings, SpoolStats, run_writer, run_writer_with_health};
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+use uuid::Uuid;
+
+mod common;
+use common::Validator;
+
+const T: Duration = Duration::from_secs(20);
+
+fn sensor(decoy: &str) -> SensorInfo {
+    SensorInfo {
+        sensor_id: common::TEST_SENSOR_ID.into(),
+        display_name: Some("lab-sensor-01".into()),
+        deployment_id: "scs-lab".into(),
+        environment: Environment::Production,
+        decoy: decoy.into(),
+        profile: "generic-router".into(),
+        software: format!("chimera-sensor {}", env!("CARGO_PKG_VERSION")),
+    }
+}
+
+fn start(decoy: &str) -> Event {
+    let ep = |s: &str| Endpoint::from(s.parse::<SocketAddr>().unwrap());
+    Event::new(
+        "scs".into(),
+        sensor(decoy),
+        Uuid::now_v7(),
+        0,
+        ep("203.0.113.7:51234"),
+        ep("198.51.100.2:2323"),
+        EventBody::SessionStart(SessionStart {
+            transport: Transport::Tcp,
+        }),
+    )
+}
+
+fn counter(c: &Arc<AtomicU64>) -> Arc<dyn Fn() -> u64 + Send + Sync> {
+    let c = Arc::clone(c);
+    Arc::new(move || c.load(Ordering::Relaxed))
+}
+
+fn health(
+    interval: Duration,
+    queue_full: &Arc<AtomicU64>,
+    budget: &Arc<AtomicU64>,
+) -> HealthSettings {
+    HealthSettings {
+        interval,
+        tenant: "scs".into(),
+        sensor: sensor(""),
+        queue_full: counter(queue_full),
+        budget: counter(budget),
+    }
+}
+
+/// Every spool line, in order.
+fn lines(spool: &Path) -> Vec<String> {
+    let Ok(dir) = std::fs::read_dir(spool) else {
+        return Vec::new();
+    };
+    let mut files: Vec<_> = dir.map(|e| e.unwrap().path()).collect();
+    files.sort();
+    files
+        .iter()
+        .flat_map(|f| {
+            std::fs::read_to_string(f)
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn health_lines(spool: &Path) -> Vec<String> {
+    lines(spool)
+        .into_iter()
+        .filter(|l| l.contains("\"kind\":\"sensor.health\""))
+        .collect()
+}
+
+async fn wait_for_health(spool: &Path, n: usize) -> Vec<String> {
+    timeout(T, async {
+        loop {
+            let h = health_lines(spool);
+            if h.len() >= n {
+                return h;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+/// Parse, verify the signature and validate one `sensor.health` line, returning the event and its data.
+fn check(line: &str, signer: &EventSigner, validator: &Validator) -> (Event, serde_json::Value) {
+    verify_record_with_key(line, &signer.verifying_key()).unwrap();
+    let event = Event::from_json(line).unwrap();
+    validator.check_all(std::slice::from_ref(&event));
+    let none = Endpoint {
+        ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        port: 0,
+    };
+    assert_eq!((event.src, event.dst), (none, none));
+    assert_eq!(event.sensor.decoy, SENSOR_WIDE);
+    assert_eq!(event.sensor.profile, SENSOR_WIDE);
+    assert_eq!(event.tenant, "scs");
+    let data = serde_json::from_str::<serde_json::Value>(line).unwrap()["data"].clone();
+    assert!(
+        data.as_object()
+            .unwrap()
+            .values()
+            .all(|v| v.as_u64().is_some_and(|n| n >= 1)),
+        "counters are positive integers: {data}"
+    );
+    (event, data)
+}
+
+#[tokio::test]
+async fn health_reports_lost_events_as_deltas_per_interval_and_at_shutdown() {
+    let work = tempfile::tempdir().unwrap();
+    let signer = common::test_signer(&work.path().join("state"));
+    let spool = work.path().join("spool");
+    let config = SpoolConfig {
+        dir: spool.clone(),
+        ..SpoolConfig::default()
+    };
+    let stats = Arc::new(SpoolStats::default());
+    stats.oversized_unreported.store(2, Ordering::Relaxed);
+    let queue_full = Arc::new(AtomicU64::new(3));
+    let budget = Arc::new(AtomicU64::new(5));
+    let (tx, rx) = mpsc::channel(16);
+    let writer = tokio::spawn(run_writer_with_health(
+        config,
+        rx,
+        stats.clone(),
+        signer.clone(),
+        Some(health(Duration::from_millis(150), &queue_full, &budget)),
+    ));
+    tx.send(start("telnet")).await.unwrap();
+
+    let first = wait_for_health(&spool, 1).await;
+    // One counter at a time, so that a tick cannot split the change across two reports.
+    queue_full.fetch_add(1, Ordering::Relaxed);
+    let second = wait_for_health(&spool, 2).await;
+    // Nothing more was lost: no report, however many intervals pass.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(health_lines(&spool).len(), 2);
+    // Lost after the last tick and before shutdown: reported once more at shutdown.
+    stats.dropped_cap.fetch_add(1, Ordering::Relaxed);
+    drop(tx);
+    timeout(T, writer).await.unwrap().unwrap().unwrap();
+    let all = health_lines(&spool);
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[..2], [first[0].clone(), second[1].clone()]);
+
+    let validator = Validator::new();
+    let checked: Vec<_> = all.iter().map(|l| check(l, &signer, &validator)).collect();
+    assert_eq!(
+        checked[0].1,
+        serde_json::json!({
+            "events_dropped_queue_full": 3,
+            "events_dropped_oversized_unreported": 2,
+            "events_dropped_budget": 5,
+        })
+    );
+    assert_eq!(
+        checked[1].1,
+        serde_json::json!({"events_dropped_queue_full": 1})
+    );
+    assert_eq!(
+        checked[2].1,
+        serde_json::json!({"events_dropped_daily_cap": 1})
+    );
+    // One stream per run: the same session_id, seq from 0 without gaps.
+    let seqs: Vec<u32> = checked.iter().map(|(e, _)| e.seq).collect();
+    assert_eq!(seqs, [0, 1, 2]);
+    assert!(
+        checked
+            .iter()
+            .all(|(e, _)| e.session_id == checked[0].0.session_id)
+    );
+    let session_start = Event::from_json(&lines(&spool)[0]).unwrap();
+    assert_ne!(session_start.session_id, checked[0].0.session_id);
+    // Counted like every written event.
+    assert!(
+        stats
+            .written_by()
+            .contains(&((SENSOR_WIDE.into(), "sensor.health"), 3))
+    );
+    assert_eq!(stats.written.load(Ordering::Relaxed), 4);
+}
+
+#[tokio::test]
+async fn health_counts_saturate_and_the_report_bypasses_the_daily_cap() {
+    let work = tempfile::tempdir().unwrap();
+    let signer = common::test_signer(&work.path().join("state"));
+    let spool = work.path().join("spool");
+    let config = SpoolConfig {
+        dir: spool.clone(),
+        max_daily_bytes: 4096,
+        ..SpoolConfig::default()
+    };
+    let stats = Arc::new(SpoolStats::default());
+    let queue_full = Arc::new(AtomicU64::new(u64::from(u32::MAX) + 10));
+    let budget = Arc::new(AtomicU64::new(0));
+    let (tx, rx) = mpsc::channel(64);
+    let writer = tokio::spawn(run_writer_with_health(
+        config,
+        rx,
+        stats.clone(),
+        signer.clone(),
+        // Only the report at shutdown within this test.
+        Some(health(Duration::from_secs(3600), &queue_full, &budget)),
+    ));
+    for _ in 0..20 {
+        tx.send(start("telnet")).await.unwrap();
+    }
+    drop(tx);
+    timeout(T, writer).await.unwrap().unwrap().unwrap();
+    let capped = stats.dropped_cap.load(Ordering::Relaxed);
+    assert!(capped > 0);
+    let all = lines(&spool);
+    let last = all.last().unwrap();
+    let (_, data) = check(last, &signer, &Validator::new());
+    assert_eq!(
+        data,
+        serde_json::json!({"events_dropped_queue_full": u32::MAX, "events_dropped_daily_cap": capped})
+    );
+    let bytes: usize = all.iter().map(|l| l.len() + 1).sum();
+    assert!(
+        bytes > 4096,
+        "the report is written past the cap ({bytes} bytes)"
+    );
+}
+
+#[tokio::test]
+async fn without_health_settings_no_health_event_is_written() {
+    let work = tempfile::tempdir().unwrap();
+    let signer = common::test_signer(&work.path().join("state"));
+    let spool = work.path().join("spool");
+    let config = SpoolConfig {
+        dir: spool.clone(),
+        ..SpoolConfig::default()
+    };
+    let stats = Arc::new(SpoolStats::default());
+    stats.dropped_error.store(7, Ordering::Relaxed);
+    let (tx, rx) = mpsc::channel(4);
+    let writer = tokio::spawn(run_writer(config, rx, stats.clone(), signer));
+    tx.send(start("http")).await.unwrap();
+    drop(tx);
+    timeout(T, writer).await.unwrap().unwrap().unwrap();
+    assert_eq!(lines(&spool).len(), 1);
+    assert!(health_lines(&spool).is_empty());
+}
+
+fn scrape(addr: SocketAddr) -> String {
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    s.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    assert!(out.starts_with("HTTP/1.1 200 OK\r\n"), "{out}");
+    out.split_once("\r\n\r\n").unwrap().1.to_owned()
+}
+
+fn has(body: &str, line: &str) {
+    assert!(
+        body.lines().any(|l| l == line),
+        "missing `{line}` in:\n{body}"
+    );
+}
+
+#[tokio::test]
+async fn metrics_endpoint_exposes_the_sensor_counters_over_loopback() {
+    let work = tempfile::tempdir().unwrap();
+    let signer = common::test_signer(&work.path().join("state"));
+    let spool = work.path().join("spool");
+    let stats = Arc::new(SpoolStats::default());
+    let admission = Arc::new(Admission::new(&LimitsConfig::default()));
+    admission
+        .stats()
+        .rejected_rate_limit
+        .fetch_add(4, Ordering::Relaxed);
+    admission
+        .stats()
+        .rejected_decoy_limit
+        .fetch_add(1, Ordering::Relaxed);
+    admission
+        .stats()
+        .events_dropped_budget
+        .fetch_add(6, Ordering::Relaxed);
+    // A queue of 2 with no writer yet: 3 of 5 events are dropped and 2 wait.
+    let (sink, rx) = EventSink::channel(2);
+    let metrics = SensorMetrics::new(stats.clone(), admission.clone(), sink.probe());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let m = metrics.clone();
+    chimera_event::metrics::serve(listener, move || m.render()).unwrap();
+    for decoy in ["telnet", "telnet", "http", "http", "http"] {
+        sink.emit(start(decoy));
+    }
+    let body = tokio::task::spawn_blocking(move || scrape(addr))
+        .await
+        .unwrap();
+    has(&body, "chimera_sensor_queue_depth 2");
+    has(&body, "chimera_sensor_queue_capacity 2");
+    has(
+        &body,
+        "chimera_sensor_events_dropped_total{reason=\"queue_full\"} 3",
+    );
+    has(
+        &body,
+        "chimera_sensor_events_dropped_total{reason=\"budget\"} 6",
+    );
+    has(
+        &body,
+        "chimera_sensor_connections_rejected_total{reason=\"rate_limit\"} 4",
+    );
+    has(
+        &body,
+        "chimera_sensor_connections_rejected_total{reason=\"decoy_limit\"} 1",
+    );
+    has(&body, "# TYPE chimera_sensor_events_written_total counter");
+
+    let config = SpoolConfig {
+        dir: spool.clone(),
+        ..SpoolConfig::default()
+    };
+    let writer = tokio::spawn(run_writer(config, rx, stats.clone(), signer));
+    drop(sink);
+    timeout(T, writer).await.unwrap().unwrap().unwrap();
+    let body = tokio::task::spawn_blocking(move || scrape(addr))
+        .await
+        .unwrap();
+    has(&body, "chimera_sensor_queue_depth 0");
+    has(
+        &body,
+        "chimera_sensor_events_written_total{decoy=\"telnet\",kind=\"session.start\"} 2",
+    );
+    let bytes = std::fs::read_dir(&spool)
+        .unwrap()
+        .map(|f| f.unwrap().metadata().unwrap().len())
+        .sum::<u64>();
+    has(
+        &body,
+        &format!("chimera_sensor_spool_bytes_written_total {bytes}"),
+    );
+    has(&body, &format!("chimera_sensor_spool_today_bytes {bytes}"));
+    // Every family has HELP and TYPE, and no sample carries an address or event content.
+    let families = body.lines().filter(|l| l.starts_with("# TYPE ")).count();
+    assert_eq!(
+        body.lines().filter(|l| l.starts_with("# HELP ")).count(),
+        families
+    );
+    assert!(families >= 18, "{families}");
+    assert!(!body.contains("203.0.113.7") && !body.contains("198.51.100.2"));
+}
+
+const BASE: &str = "[sensor]\nname = \"lab-sensor-01\"\ndeployment_id = \"scs-lab\"\ntenant = \"scs\"\n\
+                    environment = \"lab\"\n[capture]\npassword = \"none\"\n[telnet]\n";
+
+#[test]
+fn metrics_and_health_are_off_by_default() {
+    let c = Config::parse(BASE).unwrap();
+    assert!(c.metrics.listen.is_none());
+    assert!(c.metrics.log_interval().is_none());
+    assert!(c.health.event_interval().is_none());
+}
+
+#[test]
+fn metrics_listen_needs_loopback_or_the_expose_opt_in() {
+    let ok = [
+        "[metrics]\nlisten = \"127.0.0.1:9464\"\n",
+        "[metrics]\nlisten = \"[::1]:9464\"\nlog_interval_secs = 60\n",
+        "[metrics]\nlisten = \"0.0.0.0:9464\"\nexpose = true\n",
+        "[metrics]\nlog_interval_secs = 10\n",
+        "[health]\nevent_interval_secs = 60\n",
+        "[health]\nevent_interval_secs = 86400\n",
+    ];
+    for extra in ok {
+        Config::parse(&format!("{BASE}{extra}")).unwrap_or_else(|e| panic!("{extra}: {e:#}"));
+    }
+    let bad = [
+        "[metrics]\nlisten = \"0.0.0.0:9464\"\n",
+        "[metrics]\nlisten = \"192.0.2.10:9464\"\n",
+        "[metrics]\nlisten = \"127.0.0.1:9464\"\nexpose = true\n",
+        "[metrics]\nexpose = true\n",
+        "[metrics]\nlog_interval_secs = 9\n",
+        "[metrics]\nlisten = \"localhost:9464\"\n",
+        "[metrics]\nunknown = 1\n",
+        // The default Telnet listen address.
+        "[metrics]\nlisten = \"127.0.0.1:2323\"\n",
+        "[health]\nevent_interval_secs = 59\n",
+        "[health]\nevent_interval_secs = 86401\n",
+    ];
+    for extra in bad {
+        assert!(Config::parse(&format!("{BASE}{extra}")).is_err(), "{extra}");
+    }
+    let err = format!(
+        "{:#}",
+        Config::parse(&format!("{BASE}[metrics]\nlisten = \"0.0.0.0:9464\"\n")).unwrap_err()
+    );
+    assert!(err.contains("metrics.expose = true"), "{err}");
+}

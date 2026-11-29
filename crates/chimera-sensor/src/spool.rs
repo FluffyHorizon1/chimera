@@ -8,15 +8,20 @@
 //! with, up to a hard ceiling (`unshipped_max_days`, `max_total_bytes`) so that a dead shipper cannot fill the disk.
 //! See `docs/SHIPPING.md` (Retention and the shipper cursor).
 
+use std::collections::BTreeMap;
 use std::io;
+use std::net::{IpAddr, Ipv4Addr};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chimera_event::spool::cursor;
 use chimera_event::timestamp::today_utc;
-use chimera_event::{Event, EventBody, MAX_EVENT_BYTES};
+use chimera_event::{
+    Endpoint, Event, EventBody, MAX_EVENT_BYTES, SENSOR_WIDE, SensorHealth, SensorInfo,
+};
 use time::Date;
 use tokio::fs::{File, OpenOptions};
 use tokio::io::AsyncWriteExt;
@@ -51,6 +56,33 @@ pub struct SpoolStats {
     pub retention_held_files: AtomicU64,
     /// Retention runs that could not read the shipper cursor (unreadable, corrupt or unknown version).
     pub ship_cursor_errors: AtomicU64,
+    /// Events that could not be signed (also counted in [`Self::dropped_error`]).
+    pub sign_failures: AtomicU64,
+    /// Bytes appended to spool files.
+    pub bytes_written: AtomicU64,
+    /// Size of the current day's spool file, in bytes (a gauge).
+    pub today_bytes: AtomicU64,
+    /// Events written, by `sensor.decoy` and `kind` (#25). Decoy names come from the configuration, so this stays
+    /// small.
+    written_by: Mutex<BTreeMap<(String, &'static str), u64>>,
+}
+
+impl SpoolStats {
+    fn count_written(&self, decoy: &str, kind: &'static str) {
+        let mut map = self.written_by.lock().unwrap_or_else(|e| e.into_inner());
+        match map.get_mut(&(decoy.to_owned(), kind)) {
+            Some(n) => *n += 1,
+            None => {
+                map.insert((decoy.to_owned(), kind), 1);
+            }
+        }
+    }
+
+    /// Events written so far, by `(decoy, kind)`.
+    pub fn written_by(&self) -> Vec<((String, &'static str), u64)> {
+        let map = self.written_by.lock().unwrap_or_else(|e| e.into_inner());
+        map.iter().map(|(k, v)| (k.clone(), *v)).collect()
+    }
 }
 
 pub fn file_name(date: Date) -> String {
@@ -473,11 +505,171 @@ pub fn within_event_limit(line: &[u8]) -> bool {
     line.len() <= MAX_EVENT_BYTES
 }
 
+/// A counter the writer reads for `sensor.health` (#123), owned by another component.
+pub type CounterFn = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// Settings for the sensor-wide `sensor.health` event (PROVISIONAL, #123): written by the spool writer every
+/// `interval` when events were lost since the previous one, and once more at shutdown.
+#[derive(Clone)]
+pub struct HealthSettings {
+    pub interval: Duration,
+    pub tenant: String,
+    /// The sensor's provenance; `decoy` and `profile` are replaced by [`SENSOR_WIDE`].
+    pub sensor: SensorInfo,
+    /// Events dropped because the decoys' queue was full ([`crate::sink::EventSink::dropped`]).
+    pub queue_full: CounterFn,
+    /// Events dropped by per-source event budgets ([`crate::admission::AdmissionStats::events_dropped_budget`]).
+    pub budget: CounterFn,
+}
+
+/// Number of counters a `sensor.health` carries.
+const HEALTH_COUNTERS: usize = 5;
+
+/// The writer's `sensor.health` state: one stream per run, with the totals the last written report covered.
+struct Health {
+    settings: HealthSettings,
+    session_id: uuid::Uuid,
+    seq: u32,
+    reported: [u64; HEALTH_COUNTERS],
+}
+
+/// A delta as a `sensor.health` counter: absent when 0, saturating at `u32::MAX`.
+fn health_count(delta: u64) -> Option<NonZeroU32> {
+    NonZeroU32::new(u32::try_from(delta).unwrap_or(u32::MAX))
+}
+
+impl Health {
+    fn new(mut settings: HealthSettings) -> Self {
+        settings.sensor.decoy = SENSOR_WIDE.into();
+        settings.sensor.profile = SENSOR_WIDE.into();
+        Self {
+            settings,
+            session_id: uuid::Uuid::now_v7(),
+            seq: 0,
+            reported: [0; HEALTH_COUNTERS],
+        }
+    }
+
+    fn totals(&self, stats: &SpoolStats) -> [u64; HEALTH_COUNTERS] {
+        [
+            (self.settings.queue_full)(),
+            stats.dropped_cap.load(Ordering::Relaxed),
+            stats.dropped_error.load(Ordering::Relaxed),
+            stats.oversized_unreported.load(Ordering::Relaxed),
+            (self.settings.budget)(),
+        ]
+    }
+
+    /// The report for `totals`, or `None` when nothing was lost since the last written report.
+    fn report(&self, totals: &[u64; HEALTH_COUNTERS]) -> Option<Event> {
+        let d: Vec<Option<NonZeroU32>> = totals
+            .iter()
+            .zip(self.reported)
+            .map(|(t, r)| health_count(t.saturating_sub(r)))
+            .collect();
+        let body = SensorHealth {
+            events_dropped_queue_full: d[0],
+            events_dropped_daily_cap: d[1],
+            events_dropped_error: d[2],
+            events_dropped_oversized_unreported: d[3],
+            events_dropped_budget: d[4],
+        };
+        if body.is_empty() {
+            return None;
+        }
+        let none = Endpoint {
+            ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            port: 0,
+        };
+        Some(Event::new(
+            self.settings.tenant.clone(),
+            self.settings.sensor.clone(),
+            self.session_id,
+            self.seq,
+            none,
+            none,
+            EventBody::SensorHealth(body),
+        ))
+    }
+}
+
 struct Day {
     date: Date,
     file: File,
     len: u64,
     cap_warned: bool,
+}
+
+/// The open file for today, rolling over (and running retention) when the UTC day changed.
+async fn ensure_day<'a>(
+    day: &'a mut Option<Day>,
+    config: &SpoolConfig,
+    policy: &RetentionPolicy,
+    stats: &SpoolStats,
+) -> io::Result<&'a mut Day> {
+    let today = today_utc();
+    if day.as_ref().is_none_or(|d| d.date != today) {
+        if let Some(mut old) = day.take() {
+            old.file.flush().await?;
+        }
+        apply_retention(&config.dir, policy, stats);
+        let (file, len) = open_day(&config.dir, today, config.share_with_group).await?;
+        stats.today_bytes.store(len, Ordering::Relaxed);
+        return Ok(day.insert(Day {
+            date: today,
+            file,
+            len,
+            cap_warned: false,
+        }));
+    }
+    match day {
+        Some(d) => Ok(d),
+        None => Err(io::Error::other("spool file not open")),
+    }
+}
+
+/// Write a `sensor.health` report if events were lost since the last one (#123). It is signed like every event and
+/// bypasses the daily size cap (it is small and at most one per interval), so that cap drops are reported too.
+async fn write_health(
+    health: &mut Health,
+    stats: &SpoolStats,
+    signer: &EventSigner,
+    day: &mut Option<Day>,
+    config: &SpoolConfig,
+    policy: &RetentionPolicy,
+) -> io::Result<()> {
+    let totals = health.totals(stats);
+    let Some(event) = health.report(&totals) else {
+        return Ok(());
+    };
+    let mut line = match signer.sign_line(&event) {
+        Ok(line) if within_event_limit(&line) => line,
+        Ok(_) => {
+            // Cannot happen (a few hundred bytes); counted like any unwritable event and reported next time.
+            stats.dropped_error.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        Err(e) => {
+            tracing::error!(error = %format!("{e:#}"), kind = event.kind(), "could not sign event; dropped");
+            stats.dropped_error.fetch_add(1, Ordering::Relaxed);
+            stats.sign_failures.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+    };
+    line.push(b'\n');
+    let d = ensure_day(day, config, policy, stats).await?;
+    d.file.write_all(&line).await?;
+    d.file.flush().await?;
+    d.len += line.len() as u64;
+    stats.today_bytes.store(d.len, Ordering::Relaxed);
+    stats
+        .bytes_written
+        .fetch_add(line.len() as u64, Ordering::Relaxed);
+    stats.written.fetch_add(1, Ordering::Relaxed);
+    stats.count_written(&event.sensor.decoy, event.kind());
+    health.reported = totals;
+    health.seq = health.seq.saturating_add(1);
+    Ok(())
 }
 
 /// Run the writer until every [`crate::sink::EventSink`] is dropped and the queue is drained.
@@ -489,11 +681,29 @@ struct Day {
 /// reports how many of its events were dropped this way (`events_dropped_oversized`, #86), signed with it.
 pub async fn run_writer(
     config: SpoolConfig,
-    mut rx: mpsc::Receiver<Event>,
+    rx: mpsc::Receiver<Event>,
     stats: Arc<SpoolStats>,
     signer: Arc<EventSigner>,
 ) -> io::Result<()> {
+    run_writer_with_health(config, rx, stats, signer, None).await
+}
+
+/// [`run_writer`], also writing `sensor.health` reports (PROVISIONAL, #123) when `health` is set: every
+/// `health.interval` if events were lost since the previous report, and once more after the queue is drained.
+pub async fn run_writer_with_health(
+    config: SpoolConfig,
+    mut rx: mpsc::Receiver<Event>,
+    stats: Arc<SpoolStats>,
+    signer: Arc<EventSigner>,
+    health: Option<HealthSettings>,
+) -> io::Result<()> {
     create_dir(&config.dir, config.share_with_group)?;
+    let mut health_tick = health.as_ref().map(|h| {
+        let mut t = tokio::time::interval_at(tokio::time::Instant::now() + h.interval, h.interval);
+        t.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        t
+    });
+    let mut health = health.map(Health::new);
     let policy = RetentionPolicy::from_config(&config);
     let mut day: Option<Day> = None;
     let mut batch = Vec::with_capacity(256);
@@ -510,24 +720,21 @@ pub async fn run_writer(
                 apply_retention(&config.dir, &policy, &stats);
                 continue;
             }
-        }
-        let today = today_utc();
-        if day.as_ref().is_none_or(|d| d.date != today) {
-            if let Some(mut old) = day.take() {
-                old.file.flush().await?;
+            () = async {
+                match health_tick.as_mut() {
+                    Some(t) => {
+                        t.tick().await;
+                    }
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(h) = health.as_mut() {
+                    write_health(h, &stats, &signer, &mut day, &config, &policy).await?;
+                }
+                continue;
             }
-            apply_retention(&config.dir, &policy, &stats);
-            let (file, len) = open_day(&config.dir, today, config.share_with_group).await?;
-            day = Some(Day {
-                date: today,
-                file,
-                len,
-                cap_warned: false,
-            });
         }
-        let Some(d) = day.as_mut() else {
-            continue;
-        };
+        let d = ensure_day(&mut day, &config, &policy, &stats).await?;
 
         let mut buf = Vec::with_capacity(batch.len() * 512);
         for mut event in batch.drain(..) {
@@ -547,6 +754,7 @@ pub async fn run_writer(
                 Err(e) => {
                     tracing::error!(error = %format!("{e:#}"), kind = event.kind(), "could not sign event; dropped");
                     stats.dropped_error.fetch_add(1, Ordering::Relaxed);
+                    stats.sign_failures.fetch_add(1, Ordering::Relaxed);
                     stats
                         .oversized_unreported
                         .fetch_add(reported.unwrap_or(0), Ordering::Relaxed);
@@ -586,12 +794,21 @@ pub async fn run_writer(
             }
             buf.extend_from_slice(&line);
             stats.written.fetch_add(1, Ordering::Relaxed);
+            stats.count_written(&event.sensor.decoy, event.kind());
         }
         if !buf.is_empty() {
             d.file.write_all(&buf).await?;
             d.file.flush().await?;
             d.len += buf.len() as u64;
+            stats.today_bytes.store(d.len, Ordering::Relaxed);
+            stats
+                .bytes_written
+                .fetch_add(buf.len() as u64, Ordering::Relaxed);
         }
+    }
+    // A last report after the queue is drained, so drops during shutdown are not lost.
+    if let Some(h) = health.as_mut() {
+        write_health(h, &stats, &signer, &mut day, &config, &policy).await?;
     }
     if let Some(mut d) = day {
         d.file.flush().await?;

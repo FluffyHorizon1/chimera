@@ -170,6 +170,21 @@
       },
       "device_id": 1988090721,
       "input": "schemas/examples/http.request.json"
+    },
+    {
+      "corr_event": {
+        "category": "deception.sensor.health",
+        "detail": "{\"decoy\":\"sensor\",\"dst_port\":0,\"event_id\":\"01a22379-fc40-7a11-8c3d-4e5f60718293\",\"events_dropped_oversized_unreported\":1,\"events_dropped_queue_full\":14,\"kind\":\"sensor.health\",\"profile\":\"sensor\",\"sensor_id\":\"3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93\",\"session_id\":\"01a22379-e000-7b22-9d4e-5f6071829304\",\"src_port\":0,\"tenant\":\"scs\"}",
+        "device_id": 1988090721,
+        "indicator": "",
+        "machine_ip": "",
+        "severity": "low",
+        "source": "chimera",
+        "target_user": "",
+        "timestamp_ms": 1795892400000
+      },
+      "device_id": 1988090721,
+      "input": "schemas/examples/sensor.health.json"
     }
   ],
   "fields": {
@@ -220,6 +235,13 @@
       "category": "deception.http.request",
       "kind": "http.request",
       "meaning": "HTTP request to a decoy (the SIEM's content rules may raise it, at most to medium); detail.target is the path only",
+      "severity": "low"
+    },
+    {
+      "category": "deception.sensor.health",
+      "kind": "sensor.health",
+      "meaning": "PROVISIONAL (#123): sensor-wide counts of events the sensor lost; a sensor-health signal that never feeds correlation, alerts or response; machine_ip and indicator are empty",
+      "provisional": true,
       "severity": "low"
     }
   ],
