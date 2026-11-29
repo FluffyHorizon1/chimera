@@ -95,23 +95,30 @@ fn generate() -> Result<Uuid> {
 /// Create `dir` if needed (mode `0700` on Unix) and check it is a directory other users cannot write.
 pub(crate) fn prepare_dir(dir: &Path) -> Result<()> {
     let shown = dir.display();
-    let existed = dir.exists();
     let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder
-        .create(dir)
-        .with_context(|| format!("creating sensor.state_dir {shown}"))?;
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        builder
+            .recursive(true)
+            .create(parent)
+            .with_context(|| format!("creating the parent of sensor.state_dir {shown}"))?;
+    }
+    // Created here (not by a concurrent start, nor earlier): only then is it restricted below, once.
+    let created = match builder.recursive(false).create(dir) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(e) => return Err(e).with_context(|| format!("creating sensor.state_dir {shown}")),
+    };
     let meta =
         std::fs::metadata(dir).with_context(|| format!("reading sensor.state_dir {shown}"))?;
     ensure!(meta.is_dir(), "sensor.state_dir {shown} is not a directory");
     check_unsafe(dir, &meta).map_err(anyhow::Error::new)?;
     // A new directory is owner-only from the start on Windows too (Unix: the mode above).
-    if !existed {
+    if created {
         chimera_event::fs_perm::restrict_dir(dir)
             .with_context(|| format!("restricting access to sensor.state_dir {shown}"))?;
     }
