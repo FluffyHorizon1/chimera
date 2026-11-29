@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/chimera-event"]
+members = ["crates/chimera-event", "crates/chimera-sensor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -16,3 +16,19 @@ unsafe_code = "forbid"
 dbg_macro = "deny"
 todo = "deny"
 unwrap_used = "warn"
+
+[workspace.dependencies]
+chimera-event = { path = "crates/chimera-event" }
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["serde", "v7"] }

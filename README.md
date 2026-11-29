@@ -15,7 +15,12 @@ make no outbound connections and bound every resource. See [`docs/DESIGN.md`](do
 
 ## Status
 
-Early development. See [`docs/DESIGN.md`](docs/DESIGN.md) for the architecture and the phase plan.
+Phase 0 (foundation). One decoy exists: a low-interaction **Telnet** decoy. It records login attempts, client
+option negotiation and bounded raw input, and always refuses the login. Events are written to a local JSON Lines
+spool, with a daily size cap and automatic retention pruning.
+
+- Architecture and phase plan: [`docs/DESIGN.md`](docs/DESIGN.md)
+- Event format: [`docs/EVENT_SCHEMA.md`](docs/EVENT_SCHEMA.md)
 
 ## Build
 
@@ -25,6 +30,25 @@ Requires stable Rust (via [rustup](https://rustup.rs)).
 cargo build --workspace
 cargo test --workspace
 ```
+
+## Run
+
+```bash
+cp chimera.example.toml chimera.toml     # git-ignored; edit sensor_id / deployment_id
+cargo run -p chimera-sensor -- check-config --config chimera.toml
+cargo run -p chimera-sensor -- run --config chimera.toml
+```
+
+The decoy listens on `127.0.0.1:2323` by default, and events are written under `spool/`. To expose the decoy,
+follow the deployment guidance in [`docs/DESIGN.md`](docs/DESIGN.md) §7:
+
+- run it as an unprivileged user on an isolated host;
+- apply a default-deny egress firewall;
+- forward port 23 to a high port.
+
+Leave `environment = "lab"` unless the sensor is a real deployment.
+
+Spool files contain personal data (attacker IP addresses). Never commit them.
 
 ## Licence
 

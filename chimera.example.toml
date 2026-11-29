@@ -1,0 +1,38 @@
+# Example chimera-sensor configuration. Copy to chimera.toml (git-ignored) and edit.
+# Every setting below except sensor_id and deployment_id is optional and shows its default.
+
+[sensor]
+sensor_id = "lab-sensor-01"
+deployment_id = "scs-lab"
+# "lab" (default) or "production". Only production events are eligible as training data,
+# so leave this as "lab" for development, tests and demonstrations.
+environment = "lab"
+queue_capacity = 4096
+
+[spool]
+dir = "spool"
+# Identifiable raw events are kept this many days (UTC file date), then deleted.
+retention_days = 30
+max_daily_bytes = 268435456   # 256 MiB
+
+[capture]
+# "plain", "sha256" or "omit". See docs/DESIGN.md (data protection, open question 5).
+# With "sha256" or "omit", no raw input bytes are kept either (raw input contains the passwords).
+password = "plain"
+raw_input_max_bytes = 4096
+
+[telnet]
+# Loopback by default. To expose the decoy, bind 0.0.0.0:2323 and forward port 23 to it in the
+# host firewall; do not run the sensor as root/Administrator.
+listen = "127.0.0.1:2323"
+profile = "generic-router"
+hostname = "router"
+banner = ""
+max_attempts = 3
+idle_timeout_secs = 30
+session_timeout_secs = 120
+max_sessions = 256
+max_sessions_per_source = 4
+max_line_bytes = 256
+max_session_bytes = 16384
+failure_delay_ms = 1000
