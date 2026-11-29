@@ -25,6 +25,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use uuid::Uuid;
 
+use crate::admission::Admission;
 use crate::capture::{self, PasswordPolicy, RawRecorder};
 use crate::config::HttpConfig;
 use crate::server::{self, Common, Decoy, io_end_reason, stopped};
@@ -470,6 +471,13 @@ impl HttpDecoy {
         }
     }
 
+    /// Share the sensor-wide per-source admission controller (#16) with the other decoys. Without this call the
+    /// decoy uses a private one with the default limits.
+    pub fn with_admission(mut self, admission: Arc<Admission>) -> Self {
+        self.common.set_admission(admission);
+        self
+    }
+
     pub async fn serve(self: Arc<Self>, listener: TcpListener, shutdown: watch::Receiver<bool>) {
         server::serve(self, listener, shutdown).await;
     }
@@ -535,7 +543,7 @@ impl<'a> Session<'a> {
             body,
         );
         self.seq += 1;
-        self.decoy.common.sink.emit(event);
+        self.decoy.common.emit(event);
     }
 
     async fn send(&mut self, stream: &mut TcpStream, bytes: &[u8]) -> Step {

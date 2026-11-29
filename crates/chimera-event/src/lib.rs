@@ -59,8 +59,8 @@ pub const MSG_DECEPTION: u8 = 0x0D;
 
 /// Proposed upper bound, in bytes, for one serialised event (one JSON Lines line, without the newline).
 ///
-/// PROVISIONAL and **not yet enforced by the sensor** (event-volume budgets are #16). Consumers may reject larger
-/// records.
+/// PROVISIONAL and **not enforced by the sensor** (its per-source event budgets, #16, limit volume, not the size of
+/// one record; the shipper counts and skips larger records). Consumers may reject larger records.
 pub const MAX_EVENT_BYTES: usize = 64 * 1024;
 
 /// Maximum length of [`Event::tenant`], in bytes (the length of a DNS label). PROVISIONAL.
@@ -786,6 +786,10 @@ pub enum RejectReason {
     GlobalLimit,
     /// The per-source-address concurrent session limit was reached.
     PerSourceLimit,
+    /// The source opened new connections faster than its per-source connection rate allows. PROVISIONAL (#16).
+    RateLimit,
+    /// The source's event budget (bytes of events per day) is exhausted. PROVISIONAL (#16).
+    EventBudget,
 }
 
 /// PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.
@@ -793,9 +797,14 @@ pub enum RejectReason {
 pub struct SessionRejected {
     pub reason: RejectReason,
     /// Rejections of the same source that were not reported individually since its previous `session.rejected`
-    /// event (the sensor reports at most one per source per minute). Omitted when 0.
+    /// event (the sensor reports at most one per source per report interval, one minute by default, and caps reports
+    /// sensor-wide). Omitted when 0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub suppressed: u64,
+    /// Events of the same source dropped by its event budget since its previous `session.rejected` event. Omitted
+    /// when 0. PROVISIONAL (#16).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub events_dropped: u64,
 }
 
 /// Attacker-supplied text, stored as data.

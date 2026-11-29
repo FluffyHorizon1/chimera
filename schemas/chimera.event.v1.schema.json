@@ -488,6 +488,16 @@
           "const": "per_source_limit",
           "description": "The per-source-address concurrent session limit was reached.",
           "type": "string"
+        },
+        {
+          "const": "rate_limit",
+          "description": "The source opened new connections faster than its per-source connection rate allows. PROVISIONAL (#16).",
+          "type": "string"
+        },
+        {
+          "const": "event_budget",
+          "description": "The source's event budget (bytes of events per day) is exhausted. PROVISIONAL (#16).",
+          "type": "string"
         }
       ]
     },
@@ -591,11 +601,17 @@
     "SessionRejected": {
       "description": "PROVISIONAL: draft `chimera.event/1`, pending agreement with the SIEM side.",
       "properties": {
+        "events_dropped": {
+          "description": "Events of the same source dropped by its event budget since its previous `session.rejected` event. Omitted\nwhen 0. PROVISIONAL (#16).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "reason": {
           "$ref": "#/$defs/RejectReason"
         },
         "suppressed": {
-          "description": "Rejections of the same source that were not reported individually since its previous `session.rejected`\nevent (the sensor reports at most one per source per minute). Omitted when 0.",
+          "description": "Rejections of the same source that were not reported individually since its previous `session.rejected`\nevent (the sensor reports at most one per source per report interval, one minute by default, and caps reports\nsensor-wide). Omitted when 0.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"

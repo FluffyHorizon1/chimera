@@ -16,6 +16,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use uuid::Uuid;
 
+use crate::admission::Admission;
 use crate::capture::{self, PasswordPolicy, RawRecorder};
 use crate::config::TelnetConfig;
 use crate::server::{self, Common, Decoy, io_end_reason, stopped};
@@ -244,6 +245,13 @@ impl TelnetDecoy {
         }
     }
 
+    /// Share the sensor-wide per-source admission controller (#16) with the other decoys. Without this call the
+    /// decoy uses a private one with the default limits.
+    pub fn with_admission(mut self, admission: Arc<Admission>) -> Self {
+        self.common.set_admission(admission);
+        self
+    }
+
     /// Accept connections until `shutdown` becomes `true`, then wait for open sessions to finish (they end promptly
     /// with reason `sensor_shutdown`).
     pub async fn serve(self: Arc<Self>, listener: TcpListener, shutdown: watch::Receiver<bool>) {
@@ -310,7 +318,7 @@ impl<'a> Session<'a> {
             body,
         );
         self.seq += 1;
-        self.decoy.common.sink.emit(event);
+        self.decoy.common.emit(event);
     }
 
     async fn send(&mut self, stream: &mut TcpStream, bytes: &[u8]) -> Step {

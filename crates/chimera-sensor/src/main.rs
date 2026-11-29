@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result};
 use chimera_event::{Environment, SensorInfo};
+use chimera_sensor::admission::Admission;
 use chimera_sensor::capture::{PLAIN_WARNING, PasswordPolicy};
 use chimera_sensor::config::Config;
 use chimera_sensor::http::HttpDecoy;
@@ -141,30 +142,51 @@ async fn run(config: Config, policy: PasswordPolicy) -> Result<()> {
     let stats = Arc::new(SpoolStats::default());
     let mut writer = tokio::spawn(run_writer(config.spool.clone(), rx, Arc::clone(&stats)));
 
+    // One admission controller for all decoys: per-source limits and event budgets are sensor-wide (#16).
+    let admission = Arc::new(Admission::new(&config.limits));
+    let l = &config.limits;
+    tracing::info!(
+        max_sessions = l.max_sessions,
+        max_sessions_per_source = l.max_sessions_per_source,
+        connect_burst_per_source = l.connect_burst_per_source,
+        connect_per_minute_per_source = l.connect_per_minute_per_source,
+        source_burst_bytes = l.source_burst_bytes,
+        source_bytes_per_day = l.source_bytes_per_day,
+        ipv4_prefix_len = l.ipv4_prefix_len,
+        ipv6_prefix_len = l.ipv6_prefix_len,
+        "per-source limits"
+    );
+
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut servers = JoinSet::new();
     if let Some(telnet) = config.telnet.clone() {
         let listener = bind("telnet", telnet.listen).await?;
-        let decoy = Arc::new(TelnetDecoy::new(
-            telnet,
-            config.sensor.tenant.clone(),
-            sensor.clone(),
-            policy.clone(),
-            config.capture.raw_input_max_bytes,
-            sink.clone(),
-        ));
+        let decoy = Arc::new(
+            TelnetDecoy::new(
+                telnet,
+                config.sensor.tenant.clone(),
+                sensor.clone(),
+                policy.clone(),
+                config.capture.raw_input_max_bytes,
+                sink.clone(),
+            )
+            .with_admission(Arc::clone(&admission)),
+        );
         servers.spawn(decoy.serve(listener, stop_rx.clone()));
     }
     if let Some(http) = config.http.clone() {
         let listener = bind("http", http.listen).await?;
-        let decoy = Arc::new(HttpDecoy::new(
-            http,
-            config.sensor.tenant.clone(),
-            sensor.clone(),
-            policy.clone(),
-            config.capture.raw_input_max_bytes,
-            sink.clone(),
-        ));
+        let decoy = Arc::new(
+            HttpDecoy::new(
+                http,
+                config.sensor.tenant.clone(),
+                sensor.clone(),
+                policy.clone(),
+                config.capture.raw_input_max_bytes,
+                sink.clone(),
+            )
+            .with_admission(Arc::clone(&admission)),
+        );
         servers.spawn(decoy.serve(listener, stop_rx.clone()));
     }
 
@@ -206,6 +228,17 @@ async fn run(config: Config, policy: PasswordPolicy) -> Result<()> {
         pruned_unshipped_bytes = stats.pruned_unshipped_bytes.load(Ordering::Relaxed),
         ship_cursor_errors = stats.ship_cursor_errors.load(Ordering::Relaxed),
         "stopped"
+    );
+    let a = admission.stats();
+    tracing::info!(
+        rejected_rate_limit = a.rejected_rate_limit.load(Ordering::Relaxed),
+        rejected_event_budget = a.rejected_event_budget.load(Ordering::Relaxed),
+        rejected_per_source = a.rejected_per_source.load(Ordering::Relaxed),
+        rejected_global = a.rejected_global.load(Ordering::Relaxed),
+        events_dropped_budget = a.events_dropped_budget.load(Ordering::Relaxed),
+        reject_reports_capped = a.reports_capped.load(Ordering::Relaxed),
+        sources_evicted = a.sources_evicted.load(Ordering::Relaxed),
+        "per-source limits: totals"
     );
     Ok(())
 }
