@@ -139,9 +139,10 @@ Kinds in v1:
 - `session.end` (with duration, byte counts, end reason, client protocol fingerprint, a bounded raw-input capture
   with its hash, and optional `events_dropped_oversized`)
 - `http.request`
-- `sensor.health` (**PROVISIONAL**, #123, PR #128): sensor-wide dropped-event counts, off by default. The SIEM
-  mapping is agreed (`low`, `deception.sensor.health`, health view only); the kind stays provisional until a
-  field-rev marker is added. See [`EVENT_SCHEMA.md`](EVENT_SCHEMA.md) and [`METRICS.md`](METRICS.md).
+- `sensor.health` (**agreed, counter set field rev 1**; #123, PRs #128 and #131): sensor-wide dropped-event
+  counts, on by default every 300 s (`[health] event_interval_secs`, 60–86400; 0 turns it off). The SIEM mapping
+  is agreed (`low`, `deception.sensor.health`, health view only). See [`EVENT_SCHEMA.md`](EVENT_SCHEMA.md) and
+  [`METRICS.md`](METRICS.md).
 
 Design choices:
 
@@ -167,8 +168,8 @@ Design choices:
     and `deception_credential_reuse`). `critical` needs a verified `high` from at least two enrolled
     sensors of the same tenant within 300 s. Nothing from the sensor is `critical`. Lab events never feed
     correlation. `events_dropped_oversized` is informational and never changes severity. `sensor.health`
-    is a sensor-health signal: health view only, never correlation, alerts or response, and it stays
-    **PROVISIONAL** until a field-rev marker is added.
+    is a sensor-health signal: health view only, never correlation, alerts or response; agreed, field rev 1,
+    and on by default (#123, PR #131).
   - `machine_ip` is the decoy address (`dst.ip`), not the attacker (`src.ip` is `indicator`)
   - `target_user` is the username on `auth.attempt`, otherwise empty
   - `detail` is a bounded safe summary, not the full event

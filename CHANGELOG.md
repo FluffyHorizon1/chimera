@@ -4,6 +4,11 @@ All notable changes to this project are recorded here.
 
 ## Unreleased
 
+## 0.1.1 — 2026-11-29
+
+GitHub pre-release at `ee69731dda1447f96550b0961b4c10a0aa2b2514`. Nothing published to crates.io or other
+registries.
+
 ### Added
 
 - Local Prometheus-text `/metrics` endpoints and periodic metric logs for the sensor and shipper, off by default
@@ -33,8 +38,6 @@ All notable changes to this project are recorded here.
 - `chimera_event::EventBody` gains a `SensorHealth` variant (#123, PR #128).
 - `chimera_event::Event::new` returns `Result<Event, EnvelopeError>` and is for decoy events only; build
   `sensor.health` with `Event::sensor_health`. `ParseError` gains an `Envelope` variant (#123, PR #131).
-- In v0.1.0, `SessionEnd::events_dropped_oversized` changed from `u64` to `Option<NonZeroU32>` (#86, PR #121).
-  The wire format is unchanged for valid values.
 
 ## 0.1.0 — 2026-11-29
 

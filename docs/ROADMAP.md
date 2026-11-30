@@ -204,7 +204,7 @@ Goal: a published, machine-checkable schema and an agreed, authenticated path in
   **Done (#86, PRs #120 and #121).** The SIEM indexes it as an informational sensor-health counter (shown when
   non-zero, never used to change severity). Valid only on `session.end`, as a JSON integer from 1 to 2^32−1;
   omitted when 0. Drops that cannot be tied to a `session.end` are counted locally as `oversized_unreported`;
-  the sensor-wide `sensor.health` event reports those (**PROVISIONAL**, #123, PR #128; still off by default).
+  the sensor-wide `sensor.health` event reports those (**agreed, field rev 1**; #123, PRs #128 and #131; on by default every 300 s).
 - DESIGN §5 refreshed to match the SIEM's current protocol (done).
 
 ### M2 Decoy hardening & isolation
@@ -246,8 +246,9 @@ Issues: #25–#28 (label `M3 Observability & config`).
   and shipper, off by default, plus periodic logs. See [`METRICS.md`](METRICS.md). A shipper cursor-lag metric
   remains open (#130).
 - Health and heartbeat: liveness and tamper signals remain **open (#27)**. The sensor-wide `sensor.health` event is
-  implemented (**PROVISIONAL**, #123, PR #128): the SIEM mapping is agreed (`low`, `deception.sensor.health`,
-  health view only); the kind stays provisional until a field-rev marker is added, and remains off by default.
+  **done (#123, PRs #128 and #131):** agreed with the SIEM (`low`, `deception.sensor.health`, health view only),
+  counter set field rev 1, and **on by default** every 300 s (`[health] event_interval_secs`, 60–86400; 0 turns
+  it off).
 - Configuration: reject unknown keys, document every setting (`docs/CONFIG.md`), validate ranges, redact nothing
   sensitive into `check-config` output. **Open (#28).**
 
