@@ -15,7 +15,7 @@
 //!
 //! The HMAC key is 32 bytes of TLS exported keying material (RFC 5705) with the label [`EKM_LABEL`] and no context.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use zeroize::Zeroize;
 
@@ -61,7 +61,7 @@ impl SessionKey {
 
     fn mac(&self) -> HmacSha256 {
         // HMAC accepts keys of any length, so this cannot fail.
-        <HmacSha256 as Mac>::new_from_slice(&self.0).unwrap_or_else(|_| unreachable!())
+        HmacSha256::new_from_slice(&self.0).unwrap_or_else(|_| unreachable!())
     }
 }
 
@@ -232,7 +232,7 @@ mod tests {
     #[test]
     fn hmac_is_plain_hmac_sha256() {
         // RFC 4231 test case 2.
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(b"Jefe").unwrap();
+        let mut mac = HmacSha256::new_from_slice(b"Jefe").unwrap();
         mac.update(b"what do ya want for nothing?");
         assert_eq!(
             hex(&mac.finalize().into_bytes()),

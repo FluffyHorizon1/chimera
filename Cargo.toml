@@ -31,13 +31,13 @@ curve25519-dalek = "5"
 ed25519-dalek = "3"
 fastrand = "2"
 getrandom = "0.4"
-hmac = "0.12"
+hmac = "0.13"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 schemars = { version = "1", default-features = false, features = ["derive", "std", "uuid1"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 tempfile = "3"
 time = { version = "0.3", default-features = false, features = ["std", "parsing"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
