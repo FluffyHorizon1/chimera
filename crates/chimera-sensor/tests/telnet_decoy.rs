@@ -553,3 +553,51 @@ async fn shutdown_interrupts_the_failed_login_delay() {
     );
     assert_eq!(session_end(&events).reason, EndReason::SensorShutdown);
 }
+
+/// Profiles (#23): the selected profile's prompts and text are presented, and explicit settings win.
+#[tokio::test]
+async fn profiles_select_prompts_and_explicit_settings_win() {
+    let h = start(
+        TelnetConfig {
+            profile: "generic-switch".into(),
+            max_attempts: 1,
+            ..fast_config()
+        },
+        PasswordPolicy::Plain,
+    )
+    .await;
+    let mut s = TcpStream::connect(h.addr).await.unwrap();
+    let mut seen = Vec::new();
+    read_until(&mut s, &mut seen, b"Username: ").await;
+    assert!(
+        seen.windows(34)
+            .any(|w| w == b"Network switch management console\r"),
+        "the profile banner is sent with CR LF"
+    );
+    s.write_all(b"admin\r\n").await.unwrap();
+    read_until(&mut s, &mut seen, b"Password: ").await;
+    s.write_all(b"x\r\n").await.unwrap();
+    read_until(&mut s, &mut seen, b"\r\nAuthentication failed\r\n").await;
+    read_to_close(&mut s, &mut seen).await;
+    let events = h.stop().await;
+    assert!(events.iter().all(|e| e.sensor.profile == "generic-switch"));
+
+    // Explicit hostname and an explicit empty banner win over the profile.
+    let h = start(
+        TelnetConfig {
+            profile: "generic-linux-server".into(),
+            hostname: Some("edge7".into()),
+            banner: Some(String::new()),
+            max_attempts: 1,
+            ..fast_config()
+        },
+        PasswordPolicy::Plain,
+    )
+    .await;
+    let mut s = TcpStream::connect(h.addr).await.unwrap();
+    let mut seen = Vec::new();
+    read_until(&mut s, &mut seen, b"edge7 login: ").await;
+    assert!(!seen.windows(10).any(|w| w == b"Authorized"));
+    drop(s);
+    h.stop().await;
+}

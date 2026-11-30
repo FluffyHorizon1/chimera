@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::admission::Admission;
 use crate::capture::{self, PasswordPolicy, RawRecorder};
-use crate::config::TelnetConfig;
+use crate::config::{TelnetConfig, TelnetPersona};
 use crate::server::{self, Common, Decoy, io_end_reason, pause_until, stopped, write_bounded};
 use crate::sink::EventSink;
 
@@ -219,6 +219,8 @@ pub struct TelnetDecoy {
     pub config: TelnetConfig,
     pub policy: PasswordPolicy,
     pub raw_input_max_bytes: usize,
+    /// The effective persona (#23), resolved once from the configuration.
+    pub persona: TelnetPersona,
     common: Common,
 }
 
@@ -241,6 +243,7 @@ impl TelnetDecoy {
             config.max_sessions_per_source,
         );
         Self {
+            persona: config.persona(),
             config,
             policy,
             raw_input_max_bytes,
@@ -342,8 +345,9 @@ impl<'a> Session<'a> {
     }
 
     async fn send_login_prompt(&mut self, stream: &mut TcpStream) -> Step {
-        let prompt = format!("{} login: ", self.decoy.config.hostname);
-        self.send(stream, prompt.as_bytes()).await
+        let decoy: &'a TelnetDecoy = self.decoy;
+        self.send(stream, decoy.persona.login_prompt.as_bytes())
+            .await
     }
 
     async fn run(mut self, mut stream: TcpStream, mut shutdown: watch::Receiver<bool>) {
@@ -411,8 +415,8 @@ impl<'a> Session<'a> {
         let decoy: &'a TelnetDecoy = self.decoy;
         let cfg = &decoy.config;
         self.send(stream, &GREETING_NEGOTIATION).await?;
-        if !cfg.banner.is_empty() {
-            let banner = cfg.banner.replace('\n', "\r\n");
+        if !decoy.persona.banner.is_empty() {
+            let banner = decoy.persona.banner.replace('\n', "\r\n");
             self.send(stream, banner.as_bytes()).await?;
             self.send(stream, b"\r\n").await?;
         }
@@ -454,7 +458,8 @@ impl<'a> Session<'a> {
                     Prompt::Username => {
                         username = Some(line);
                         prompt = Prompt::Password;
-                        self.send(stream, b"Password: ").await?;
+                        self.send(stream, decoy.persona.password_prompt.as_bytes())
+                            .await?;
                     }
                     Prompt::Password => {
                         let user = username.take().unwrap_or(Line {
@@ -468,7 +473,8 @@ impl<'a> Session<'a> {
                             shutdown,
                         )
                         .await?;
-                        self.send(stream, b"\r\nLogin incorrect\r\n").await?;
+                        let failure = format!("\r\n{}\r\n", decoy.persona.failure);
+                        self.send(stream, failure.as_bytes()).await?;
                         if self.attempts >= cfg.max_attempts {
                             return Err(EndReason::MaxAttempts);
                         }

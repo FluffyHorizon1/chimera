@@ -434,7 +434,7 @@ impl HttpDecoy {
             config.max_sessions,
             config.max_sessions_per_source,
         );
-        let pages = Pages::new(&config.title);
+        let pages = Pages::new(config.title());
         Self {
             config,
             policy,
@@ -634,7 +634,7 @@ impl<'a> Session<'a> {
                         body: &decoy.pages.bad_request,
                         extra: Vec::new(),
                     };
-                    self.send(stream, &render(&resp, &cfg.server_header, false, false))
+                    self.send(stream, &render(&resp, cfg.server_header(), false, false))
                         .await?;
                     return Err(EndReason::ProtocolError);
                 }
@@ -644,7 +644,7 @@ impl<'a> Session<'a> {
                         body: &decoy.pages.too_large,
                         extra: Vec::new(),
                     };
-                    self.send(stream, &render(&resp, &cfg.server_header, false, false))
+                    self.send(stream, &render(&resp, cfg.server_header(), false, false))
                         .await?;
                     return Err(EndReason::ProtocolError);
                 }
@@ -657,7 +657,7 @@ impl<'a> Session<'a> {
                     body: &decoy.pages.bad_request,
                     extra: Vec::new(),
                 };
-                self.send(stream, &render(&resp, &cfg.server_header, false, false))
+                self.send(stream, &render(&resp, cfg.server_header(), false, false))
                     .await?;
                 return Err(EndReason::ProtocolError);
             };
@@ -670,7 +670,7 @@ impl<'a> Session<'a> {
                     body: &decoy.pages.bad_request,
                     extra: Vec::new(),
                 };
-                self.send(stream, &render(&resp, &cfg.server_header, false, false))
+                self.send(stream, &render(&resp, cfg.server_header(), false, false))
                     .await?;
                 return Err(EndReason::ProtocolError);
             };
@@ -707,7 +707,7 @@ impl<'a> Session<'a> {
             let head_only = head.method == b"HEAD";
             self.send(
                 stream,
-                &render(&resp, &cfg.server_header, head_only, keep_alive),
+                &render(&resp, cfg.server_header(), head_only, keep_alive),
             )
             .await?;
 
@@ -732,7 +732,7 @@ impl<'a> Session<'a> {
         let realm = || {
             vec![(
                 "WWW-Authenticate",
-                format!("Basic realm=\"{}\"", decoy.config.title),
+                format!("Basic realm=\"{}\"", decoy.config.title()),
             )]
         };
         let mut creds = Vec::new();
