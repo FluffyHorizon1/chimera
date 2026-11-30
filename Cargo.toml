@@ -31,7 +31,7 @@ curve25519-dalek = "5"
 ed25519-dalek = "3"
 fastrand = "2"
 getrandom = "0.4"
-hmac = "0.12"
+hmac = "0.13"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 schemars = { version = "1", default-features = false, features = ["derive", "std", "uuid1"] }
