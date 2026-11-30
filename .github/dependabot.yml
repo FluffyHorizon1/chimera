@@ -1,5 +1,5 @@
 # Weekly version updates for Cargo and GitHub Actions.
-# Major updates are left ungrouped so they can be reviewed on their own.
+# Cargo major updates are left ungrouped so they can be reviewed on their own.
 version: 2
 updates:
   - package-ecosystem: cargo
@@ -7,6 +7,13 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: "hmac"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "sha2"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "digest"
+        update-types: ["version-update:semver-major"]
     groups:
       cargo-minor-and-patch:
         update-types:
@@ -19,7 +26,6 @@ updates:
       interval: weekly
     open-pull-requests-limit: 5
     groups:
-      github-actions-minor-and-patch:
-        update-types:
-          - minor
-          - patch
+      github-actions:
+        patterns:
+          - "*"

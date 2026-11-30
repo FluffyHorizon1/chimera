@@ -7,8 +7,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Least privilege: every job only reads the repository. No job needs a wider token; grant more per job if one ever does.
 permissions:
@@ -111,10 +111,14 @@ jobs:
           test -n "$msrv" || { echo "rust-version missing from [workspace.package]" >&2; exit 1; }
           echo "version=$msrv" >> "$GITHUB_OUTPUT"
       - name: Install the MSRV toolchain
-        run: rustup toolchain install "${{ steps.msrv.outputs.version }}" --profile minimal --no-self-update
+        env:
+          MSRV: ${{ steps.msrv.outputs.version }}
+        run: rustup toolchain install "$MSRV" --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: msrv-${{ steps.msrv.outputs.version }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check the workspace builds with the MSRV
-        run: cargo +${{ steps.msrv.outputs.version }} check --workspace --all-targets --all-features --locked
+        env:
+          MSRV: ${{ steps.msrv.outputs.version }}
+        run: cargo +"$MSRV" check --workspace --all-targets --all-features --locked

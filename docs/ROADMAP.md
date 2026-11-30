@@ -273,7 +273,7 @@ Issues: #35–#41 (label `M5 Security review & docs`).
 - Threat model (STRIDE) for sensor, spool, shipper and SIEM path.
 - Internal security review checklist, run before each release candidate. (This is an internal review, not an
   external audit or certification.)
-- `SECURITY.md` with a private reporting route. **Owner decision:** enabling GitHub private vulnerability reporting.
+- `SECURITY.md` with a private reporting route. **Added** (contact address is a placeholder). **Owner decision:** enabling GitHub private vulnerability reporting.
 - Operator documentation: deployment guide, configuration reference, runbook.
 - **Owner decision:** data protection (DPIA, Legitimate Interests Assessment, controller/processor roles, internal
   decoy data, DESIGN Q4 and Q7).
@@ -290,9 +290,9 @@ Issues: #42–#49 (label `M6 Packaging & release-ready`).
 - SBOM generation and artefact signing. **SBOM done (PR #126):** the release workflow writes a CycloneDX 1.5 SBOM
   per binary. **Artefact signing remains open (#45).**
 - Release workflow. **Done for build, SBOM and checksums (PR #126):** [`.github/workflows/release.yml`](../.github/workflows/release.yml)
-  runs on `release` published (or `workflow_dispatch` with a tag), builds Linux and Windows `chimera-sensor` and
-  `chimera-ship`, writes CycloneDX 1.5 SBOMs and `SHA256SUMS`, and uploads them only to an existing release. It never
-  creates a release or a tag. See [`RELEASING.md`](RELEASING.md). **Draft creation is not automated and remains open
+  runs on a pushed `vX.Y.Z` tag (or `workflow_dispatch` with a tag), builds Linux and Windows `chimera-sensor` and
+  `chimera-ship`, writes CycloneDX 1.5 SBOMs and `SHA256SUMS`, and uploads them only to an existing release, after
+  the `release` Environment approval. It never creates a release or a tag. See [`RELEASING.md`](RELEASING.md). **Draft creation is not automated and remains open
   (#46).**
 - Changelog and versioning policy (crate semver and schema version). Changelog started in
   [`CHANGELOG.md`](../CHANGELOG.md); the versioning policy remains open.
