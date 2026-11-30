@@ -17,12 +17,12 @@ Chimera is pre-1.0. Only the latest release and `main` get security fixes.
 
 **Please don't report vulnerabilities in public issues, pull requests or discussions.** Report them privately:
 
-1. **GitHub private vulnerability reporting (preferred):** on this repository, go to **Security → Report a
+1. **Primary channel: GitHub private vulnerability reporting.** On this repository, use **Security tab > Report a
    vulnerability**.
 2. **Email:** `<<PLACEHOLDER: security contact address, to be chosen by the owner>>`
 
 <!-- TODO(owner): replace the email placeholder above with the confirmed address before relying on it. Until then,
-     use GitHub private vulnerability reporting. -->
+     use GitHub private vulnerability reporting (Security tab > Report a vulnerability). -->
 
 Please include the affected version or commit, the component (`chimera-sensor`, `chimera-ship`, `chimera-event`),
 steps to reproduce, and the impact you expect. A fuzzing crash input is welcome as an attachment; keep it out of
