@@ -23,7 +23,7 @@ unwrap_used = "warn"
 [workspace.dependencies]
 chimera-event = { path = "crates/chimera-event" }
 anyhow = "1"
-base64 = "0.22"
+base64 = "0.23"
 boon = "0.6"
 clap = { version = "4", features = ["derive"] }
 # Test-vector generation only (already in the tree through ed25519-dalek).
