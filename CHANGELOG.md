@@ -4,6 +4,13 @@ All notable changes to this project are recorded here.
 
 ## Unreleased
 
+Nothing yet.
+
+## 0.2.0 — 2026-11-30
+
+GitHub pre-release. Nothing published to crates.io or other registries. The workspace crate version is now
+`0.2.0` (it stayed at `0.1.0` through v0.1.1), so `sensor.software` reads `chimera-sensor 0.2.0`.
+
 ### Added
 
 - Built-in decoy profiles (#23): four generic profiles each for Telnet and HTTP, selected by `profile`, with

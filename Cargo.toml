@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/chimera-event", "crates/chimera-sensor", "crates/chimera-ship"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 # Minimum supported Rust version, checked by the `msrv` CI job. 1.89 is the highest rust-version of any locked
 # dependency (uuid 1.29); the code itself needs 1.88 (let chains in edition 2024).
@@ -23,7 +23,7 @@ unwrap_used = "warn"
 [workspace.dependencies]
 chimera-event = { path = "crates/chimera-event" }
 anyhow = "1"
-base64 = "0.22"
+base64 = { version = "0.23", default-features = false, features = ["std"] }
 boon = "0.6"
 clap = { version = "4", features = ["derive"] }
 # Test-vector generation only (already in the tree through ed25519-dalek).

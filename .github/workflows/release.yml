@@ -1,12 +1,18 @@
 name: Release
 
-# Builds release binaries, a CycloneDX SBOM and SHA256SUMS for an existing GitHub release and attaches them to it.
-# This workflow never creates, edits or publishes a release, never pushes a tag and never publishes to a registry:
-# a maintainer publishes the release (which creates the tag), and this workflow only uploads assets to it.
+# Builds release binaries, a CycloneDX SBOM and SHA256SUMS for a release tag and, once a release exists for that tag,
+# attaches them to it. This workflow never creates, edits or publishes a release, never pushes a tag and never
+# publishes to a registry: a maintainer pushes the tag and publishes the release, and this workflow only builds and
+# uploads assets.
+# Triggers (SCS CI & Security Standard v1.0, §8.2): only a pushed vX.Y.Z[-pre] tag or a manual workflow_dispatch.
+# Never on a push to main or a pull request. The upload job runs in the `release` Environment, which must have the
+# owner as required reviewer (§8.3), so nothing is attached to a release without that approval.
 # It is separate from ci.yml and none of its jobs are required checks.
 on:
-  release:
-    types: [published]
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-*"
   workflow_dispatch:
     inputs:
       tag:
@@ -15,10 +21,11 @@ on:
         type: string
 
 concurrency:
-  group: release-${{ github.event.release.tag_name || inputs.tag }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
-# Least privilege: everything reads only. The final upload job alone gets contents: write.
+# Least privilege: everything reads only. The final upload job alone gets contents: write, behind the `release`
+# Environment.
 permissions:
   contents: read
 
@@ -37,25 +44,35 @@ jobs:
     timeout-minutes: 5
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
+      release-exists: ${{ steps.release.outputs.exists }}
     steps:
       - name: Resolve and validate the tag
         id: tag
         env:
-          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "::error::'$TAG' is not a release tag of the form vX.Y.Z[-pre]"
             exit 1
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-      - name: Require an existing release for the tag
+      - name: Check whether a release exists for the tag
+        id: release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.tag.outputs.tag }}
+          EVENT: ${{ github.event_name }}
         run: |
-          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName > /dev/null; then
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName > /dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          elif [ "$EVENT" = "workflow_dispatch" ]; then
             echo "::error::No release exists for $TAG. Publish the release first; this workflow never creates one."
             exit 1
+          else
+            # A tag push before the release is published: build the assets as artefacts only. Run this workflow by
+            # hand (workflow_dispatch) once the release is published to attach them.
+            echo "::notice::No release exists for $TAG yet; building artefacts only, nothing is uploaded."
+            echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
   build:
@@ -135,8 +152,11 @@ jobs:
   upload:
     name: upload assets
     needs: [resolve, build, sbom]
+    if: needs.resolve.outputs.release-exists == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # Deployment protection: the `release` Environment requires the owner's approval before this job runs (§8.3).
+    environment: release
     permissions:
       contents: write
     steps:
