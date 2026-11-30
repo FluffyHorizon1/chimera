@@ -233,7 +233,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "chimera-event"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "boon",
@@ -251,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-sensor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -276,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-ship"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chimera-event",
