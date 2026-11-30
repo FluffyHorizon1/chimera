@@ -68,6 +68,29 @@ fn is_owner(trustee: &str, owner_sid: &str) -> bool {
         || (trustee == "LG" && local_rid("501"))
 }
 
+/// A file name for one `icacls /save` dump that no other call can be using (#133).
+///
+/// The process id separates processes; a process-wide counter separates concurrent calls in one process (tests run in
+/// parallel threads, and two calls could read the same clock value, so a timestamp alone is not unique). The
+/// timestamp only keeps names from different runs of the same process id apart.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn acl_dump_name() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    format!("chimera-acl-{}-{n}-{nanos}.txt", std::process::id())
+}
+
+/// Wrap `err` with the step that failed, keeping its kind (#133: a bare "file not found" did not say which step).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn step_error(step: &str, err: io::Error) -> io::Error {
+    io::Error::new(err.kind(), format!("{step}: {err}"))
+}
+
 #[cfg(windows)]
 pub mod windows {
     //! The Windows implementation, using `icacls.exe` and `whoami.exe` from `%SystemRoot%\System32`.
@@ -113,7 +136,8 @@ pub mod windows {
     }
 
     pub fn restrict_dir(dir: &Path) -> io::Result<()> {
-        let sid = current_user_sid()?;
+        let sid = current_user_sid()
+            .map_err(|e| super::step_error("looking up the current account (whoami /user)", e))?;
         let d = dir.as_os_str();
         // 1. Drop explicit entries below and on `dir`, so everything inherits from `dir` alone.
         run(
@@ -125,7 +149,8 @@ pub mod windows {
                 "/C".as_ref(),
                 "/Q".as_ref(),
             ],
-        )?;
+        )
+        .map_err(|e| super::step_error(&format!("icacls /reset on {}", dir.display()), e))?;
         // 2. Stop inheriting from the parent and grant only this account, SYSTEM and Administrators.
         let me = format!("*{sid}:(OI)(CI)F");
         run(
@@ -139,8 +164,16 @@ pub mod windows {
                 "*S-1-5-32-544:(OI)(CI)F".as_ref(),
                 "/Q".as_ref(),
             ],
-        )?;
-        let sddl = sddl(dir)?;
+        )
+        .map_err(|e| {
+            super::step_error(
+                &format!("icacls /inheritance:r /grant:r on {}", dir.display()),
+                e,
+            )
+        })?;
+        let sddl = sddl(dir).map_err(|e| {
+            super::step_error(&format!("reading back the ACL of {}", dir.display()), e)
+        })?;
         if !super::sddl_is_owner_only(&sddl, &sid) {
             return Err(io::Error::other(format!(
                 "{} is still accessible to other accounts after restricting it: {sddl}",
@@ -156,16 +189,8 @@ pub mod windows {
         let name = path
             .file_name()
             .ok_or_else(|| io::Error::other("path has no file name"))?;
-        let tmp_dir = std::env::temp_dir();
-        let unique = format!(
-            "chimera-acl-{}-{}.txt",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or_default()
-        );
-        let out = tmp_dir.join(unique);
+        // Unique per call (#133): a shared name let one call delete the dump another was about to read.
+        let out = std::env::temp_dir().join(super::acl_dump_name());
         let pattern = parent.join(name);
         let result = run(
             "icacls.exe",
@@ -176,7 +201,15 @@ pub mod windows {
                 "/Q".as_ref(),
             ],
         )
-        .and_then(|_| std::fs::read(&out));
+        .map_err(|e| super::step_error(&format!("icacls /save for {}", path.display()), e))
+        .and_then(|_| {
+            std::fs::read(&out).map_err(|e| {
+                super::step_error(
+                    &format!("reading the icacls /save output {}", out.display()),
+                    e,
+                )
+            })
+        });
         let _ = std::fs::remove_file(&out);
         let bytes = result?;
         let units: Vec<u16> = bytes
@@ -227,5 +260,59 @@ mod tests {
             &format!("D:P(D;;FA;;;WD)(A;;FA;;;{me})"),
             me
         ));
+    }
+
+    /// Concurrent calls never share an `icacls /save` dump name (#133).
+    #[test]
+    fn acl_dump_names_are_unique_across_threads() {
+        let names: Vec<String> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..16)
+                .map(|_| scope.spawn(|| (0..1000).map(|_| acl_dump_name()).collect::<Vec<_>>()))
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect()
+        });
+        let unique: std::collections::HashSet<&String> = names.iter().collect();
+        assert_eq!(unique.len(), names.len());
+        assert!(
+            names
+                .iter()
+                .all(|n| n.starts_with("chimera-acl-") && n.ends_with(".txt"))
+        );
+    }
+
+    #[test]
+    fn step_errors_name_the_step_and_keep_the_kind() {
+        let e = step_error(
+            "icacls /save for x",
+            io::Error::from(io::ErrorKind::NotFound),
+        );
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        assert!(e.to_string().starts_with("icacls /save for x: "), "{e}");
+    }
+
+    /// Many directories restricted at once, as parallel tests do: each must end up owner-only (#133).
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_restrict_dir_is_reliable() {
+        let root = tempfile::tempdir().unwrap();
+        let sid = windows::current_user_sid().unwrap();
+        std::thread::scope(|scope| {
+            for t in 0..8 {
+                let root = root.path();
+                let sid = &sid;
+                scope.spawn(move || {
+                    for i in 0..5 {
+                        let dir = root.join(format!("t{t}")).join(format!("nested/state{i}"));
+                        std::fs::create_dir_all(&dir).unwrap();
+                        restrict_dir(&dir).unwrap();
+                        let sddl = windows::sddl(&dir).unwrap();
+                        assert!(sddl_is_owner_only(&sddl, sid), "{}: {sddl}", dir.display());
+                    }
+                });
+            }
+        });
     }
 }
