@@ -4,6 +4,18 @@ All notable changes to this project are recorded here.
 
 ## Unreleased
 
+### Added
+
+- Built-in decoy profiles (#23): four generic profiles each for Telnet and HTTP, selected by `profile`, with
+  explicit `hostname`, `banner`, `server_header` and `title` settings winning. See
+  [`docs/PROFILES.md`](docs/PROFILES.md). Existing configurations behave as before.
+
+### Changed (Rust API)
+
+- `TelnetConfig::hostname` and `banner`, and `HttpConfig::server_header` and `title`, are now `Option<String>`
+  (unset means the profile's value). Use `TelnetConfig::persona()`, `HttpConfig::server_header()` and
+  `HttpConfig::title()` for the effective values.
+
 ## 0.1.1 — 2026-11-29
 
 GitHub pre-release at `ee69731dda1447f96550b0961b4c10a0aa2b2514`. Nothing published to crates.io or other

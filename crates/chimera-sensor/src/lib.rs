@@ -22,6 +22,7 @@ pub mod limits;
 pub mod metrics;
 pub mod persona;
 pub mod privilege;
+pub mod profiles;
 pub mod redact;
 pub mod server;
 pub mod signing;

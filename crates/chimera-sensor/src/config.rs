@@ -123,12 +123,13 @@ pub struct HttpConfig {
     pub listen: SocketAddr,
     /// Explicit opt-in to listen on a non-loopback address. Off by default; rejected with a loopback `listen`.
     pub expose: bool,
-    /// Persona name recorded in events.
+    /// Persona name recorded in events. A name from the built-in catalogue ([`crate::profiles::HTTP`]) also selects
+    /// the profile's text (#23).
     pub profile: String,
-    /// Value of the `Server` response header.
-    pub server_header: String,
-    /// Title of the login page and the Basic-auth realm.
-    pub title: String,
+    /// Value of the `Server` response header. Unset: the profile's. An explicit value wins over the profile.
+    pub server_header: Option<String>,
+    /// Title of the login page and the Basic-auth realm. Unset: the profile's. An explicit value wins.
+    pub title: Option<String>,
     /// Requests answered on one keep-alive connection before it is closed.
     pub max_requests: u32,
     pub idle_timeout_secs: u64,
@@ -150,9 +151,9 @@ impl Default for HttpConfig {
         Self {
             listen: SocketAddr::from(([127, 0, 0, 1], 8080)),
             expose: false,
-            profile: "generic-router-admin".into(),
-            server_header: "httpd".into(),
-            title: "Router Login".into(),
+            profile: crate::profiles::DEFAULT_HTTP.into(),
+            server_header: None,
+            title: None,
             max_requests: 8,
             idle_timeout_secs: 15,
             session_timeout_secs: 60,
@@ -168,6 +169,20 @@ impl Default for HttpConfig {
 }
 
 impl HttpConfig {
+    /// The effective `Server` header: the explicit setting, else the profile's.
+    pub fn server_header(&self) -> &str {
+        self.server_header
+            .as_deref()
+            .unwrap_or(crate::profiles::http_or_default(&self.profile).server_header)
+    }
+
+    /// The effective title: the explicit setting, else the profile's.
+    pub fn title(&self) -> &str {
+        self.title
+            .as_deref()
+            .unwrap_or(crate::profiles::http_or_default(&self.profile).title)
+    }
+
     pub fn idle_timeout(&self) -> Duration {
         Duration::from_secs(self.idle_timeout_secs)
     }
@@ -225,8 +240,8 @@ impl HttpConfig {
         );
         // Both values are written into responses (a header and HTML), so restrict them to inert printable text.
         for (name, value) in [
-            ("http.server_header", &self.server_header),
-            ("http.title", &self.title),
+            ("http.server_header", self.server_header()),
+            ("http.title", self.title()),
         ] {
             ensure!(
                 !value.is_empty()
@@ -594,12 +609,14 @@ pub struct TelnetConfig {
     pub listen: SocketAddr,
     /// Explicit opt-in to listen on a non-loopback address. Off by default; rejected with a loopback `listen`.
     pub expose: bool,
-    /// Persona name recorded in events.
+    /// Persona name recorded in events. A name from the built-in catalogue ([`crate::profiles::TELNET`]) also
+    /// selects the profile's prompts and text (#23).
     pub profile: String,
-    /// Shown in the `<hostname> login:` prompt.
-    pub hostname: String,
-    /// Optional text sent before the first prompt. `\n` is sent as CR LF.
-    pub banner: String,
+    /// Shown in the `<hostname> login:` prompt. Unset: the profile's. An explicit value wins over the profile.
+    pub hostname: Option<String>,
+    /// Text sent before the first prompt (`\n` is sent as CR LF; empty for none). Unset: the profile's. An explicit
+    /// value, including an empty one, wins over the profile.
+    pub banner: Option<String>,
     pub max_attempts: u32,
     pub idle_timeout_secs: u64,
     pub session_timeout_secs: u64,
@@ -616,9 +633,9 @@ impl Default for TelnetConfig {
         Self {
             listen: SocketAddr::from(([127, 0, 0, 1], 2323)),
             expose: false,
-            profile: "generic-router".into(),
-            hostname: "router".into(),
-            banner: String::new(),
+            profile: crate::profiles::DEFAULT_TELNET.into(),
+            hostname: None,
+            banner: None,
             max_attempts: 3,
             idle_timeout_secs: 30,
             session_timeout_secs: 120,
@@ -631,7 +648,30 @@ impl Default for TelnetConfig {
     }
 }
 
+/// The effective Telnet persona: the profile with explicit settings applied (#23).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TelnetPersona {
+    pub hostname: String,
+    pub banner: String,
+    pub login_prompt: String,
+    pub password_prompt: &'static str,
+    pub failure: &'static str,
+}
+
 impl TelnetConfig {
+    /// The effective persona: explicit `hostname` and `banner` win over the profile's.
+    pub fn persona(&self) -> TelnetPersona {
+        let p = crate::profiles::telnet_or_default(&self.profile);
+        let hostname = self.hostname.clone().unwrap_or_else(|| p.hostname.into());
+        TelnetPersona {
+            login_prompt: p.login_prompt.replace(crate::profiles::HOSTNAME, &hostname),
+            banner: self.banner.clone().unwrap_or_else(|| p.banner.into()),
+            hostname,
+            password_prompt: p.password_prompt,
+            failure: p.failure,
+        }
+    }
+
     pub fn idle_timeout(&self) -> Duration {
         Duration::from_secs(self.idle_timeout_secs)
     }
@@ -679,29 +719,30 @@ impl TelnetConfig {
             self.failure_delay_ms <= 10_000,
             "telnet.failure_delay_ms must be at most 10000"
         );
+        let persona = self.persona();
         ensure!(
-            !self.hostname.is_empty()
-                && self.hostname.len() <= 64
-                && self
+            !persona.hostname.is_empty()
+                && persona.hostname.len() <= 64
+                && persona
                     .hostname
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'),
             "telnet.hostname must be 1-64 characters of [A-Za-z0-9.-]"
         );
         ensure!(
-            self.banner.len() <= 2048,
+            persona.banner.len() <= 2048,
             "telnet.banner must be at most 2048 bytes"
         );
         ensure!(
-            !self
+            !persona
                 .banner
                 .chars()
                 .any(|c| c.is_control() && c != '\n' && c != '\t'),
             "telnet.banner must not contain control characters other than newline and tab"
         );
         for (name, value) in [
-            ("telnet.hostname", &self.hostname),
-            ("telnet.banner", &self.banner),
+            ("telnet.hostname", &persona.hostname),
+            ("telnet.banner", &persona.banner),
         ] {
             if let Some(why) = persona::credential_like(value) {
                 bail!(
