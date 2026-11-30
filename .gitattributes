@@ -1,1 +1,4 @@
 * text=auto eol=lf
+# Fuzz inputs are raw bytes: never normalise line endings.
+fuzz/seeds/** -text
+fuzz/regressions/** -text

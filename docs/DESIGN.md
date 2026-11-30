@@ -36,7 +36,7 @@ are binding on every decoy:
 | **Captures are inert.** | Payloads are stored as escaped JSON strings, base64 and SHA-256. Nothing reads a captured payload back to act on it, and spool files are created without execute permission. |
 | **Safe logs.** | Operator logs print attacker strings with `Debug` escaping, so control characters cannot forge log lines or terminal escapes. |
 | **Safe defaults.** | Decoys bind to loopback unless a listener sets `expose = true`. A non-loopback listen logs a `DECOY EXPOSED` warning at startup. The default `environment` is `lab`. |
-| **Signing keys stay on the host.** | The per-sensor signing key lives in the sensor state directory, next to the persisted identity. Protect that directory: a copy of it copies the key. A full threat model is tracked in #36; platform permission hardening for the state directory is tracked in #80. |
+| **Signing keys stay on the host.** | The per-sensor signing key lives in the sensor state directory, next to the persisted identity. Protect that directory: a copy of it copies the key. A full threat model is tracked in #36; platform permission hardening for the state directory is **Done (#80, PR #116)**. |
 | **No real credentials.** Decoy personas, banners and planted material are synthetic. | Policy and checks are in [CONTRIBUTING.md, Synthetic data only](../CONTRIBUTING.md#synthetic-data-only). The sensor refuses persona text that looks like a real credential at start-up. |
 
 Interaction level: this phase builds **low-interaction** decoys only. They capture the handshake, banners, credentials
@@ -116,8 +116,12 @@ object per line, UTF-8.
 `{ "alg": "ed25519", "key_id": "…", "value": "…" }` with `value` in unpadded base64url, over the RFC 8785 JCS form of
 the event with the top-level `sig` removed. It is required when `sensor.environment` is `production`. The sensor
 signs every event (#57, PR #76). The 64 KiB per-event limit is enforced on the signed line: oversized events are
-dropped and counted, never truncated (#71, PR #84). Details are in [`EVENT_SCHEMA.md`](EVENT_SCHEMA.md) and
-[`SIGNING.md`](SIGNING.md).
+dropped and counted, never truncated (#71, PR #84). A session's `session.end` may include
+`events_dropped_oversized` (**agreed for 0.1.0, field rev 1**; #86, PR #121), an informational
+sensor-health counter. Pending signing keys expire after 7 days (#79, PR #118); see
+[`SIGNING.md`](SIGNING.md#pending-key-age-limit-79). Details are in [`EVENT_SCHEMA.md`](EVENT_SCHEMA.md) and
+[`SIGNING.md`](SIGNING.md). Runtime metrics (local `/metrics` endpoint, off by default) are in
+[`METRICS.md`](METRICS.md). Fuzz targets are in [`FUZZING.md`](FUZZING.md).
 
 `sensor.sensor_id` is a random version 4 UUID, generated on first run and stored in
 `[sensor] state_dir/sensor-id` (default `state/`). A missing file is treated as a new sensor; a corrupt or unsafe
@@ -132,8 +136,13 @@ Kinds in v1:
 - `session.start`
 - `session.rejected` (over a limit)
 - `auth.attempt`
-- `session.end` (with duration, byte counts, end reason, client protocol fingerprint, and a bounded raw-input capture
-  with its hash)
+- `session.end` (with duration, byte counts, end reason, client protocol fingerprint, a bounded raw-input capture
+  with its hash, and optional `events_dropped_oversized`)
+- `http.request`
+- `sensor.health` (**agreed, counter set field rev 1**; #123, PRs #128 and #131): sensor-wide dropped-event
+  counts, on by default every 300 s (`[health] event_interval_secs`, 60–86400; 0 turns it off). The SIEM mapping
+  is agreed (`low`, `deception.sensor.health`, health view only). See [`EVENT_SCHEMA.md`](EVENT_SCHEMA.md) and
+  [`METRICS.md`](METRICS.md).
 
 Design choices:
 
@@ -145,17 +154,22 @@ Design choices:
 - **Versioning.** Additive fields keep `/1`. A removal, rename or change of meaning bumps the version. Consumers reject
   unknown major versions.
 - **Mapping to the SIEM.** The SIEM's normalised bus is `CorrEvent {device_id, timestamp_ms, source, category,
-  severity, machine_ip, target_user, indicator, detail}`. The Chimera-side proposal is in
-  [`SIEM_MAPPING.md`](SIEM_MAPPING.md) (#12, PRs #95 and #105), awaiting SIEM review:
+  severity, machine_ip, target_user, indicator, detail}`. The agreed mapping is in
+  [`SIEM_MAPPING.md`](SIEM_MAPPING.md) (#12, PR #119; earlier PRs #95, #105, #113), matching the
+  [SIEM review of #12](https://github.com/FluffyHorizon1/chimera/issues/12#issuecomment-7263210154):
   - `source = "chimera"`
   - `category` is under `deception.*` (`deception.session.start`, `deception.session.rejected`,
-    `deception.session.end`, `deception.http.request`, `deception.auth.attempt`, and
-    `deception.auth.credential` for an `auth.attempt` that includes a password)
-  - Severity: `session.*`, `session.rejected` and `http.request` are `low`. A single event is at most
-    `medium`: an `auth.attempt`, including one with a password, is `medium`. `high` comes only from the
-    two SIEM repeat rules (marked to confirm in [`SIEM_MAPPING.md`](SIEM_MAPPING.md), #12, PR #105).
-    `critical` needs at least two distinct devices. Nothing from the sensor is `critical`. Lab events
-    never feed correlation.
+    `deception.session.end`, `deception.http.request`, `deception.auth.attempt`,
+    `deception.auth.credential` for an `auth.attempt` that includes a password, and
+    `deception.sensor.health` for `sensor.health`)
+  - Severity: `session.*`, `session.rejected`, `http.request` and `sensor.health` are `low`. A single event
+    is at most `medium`: an `auth.attempt`, including one with a password, is `medium`. `high` comes only
+    from the two SIEM repeat rules in [`SIEM_MAPPING.md`](SIEM_MAPPING.md) (`deception_credential_spray`
+    and `deception_credential_reuse`). `critical` needs a verified `high` from at least two enrolled
+    sensors of the same tenant within 300 s. Nothing from the sensor is `critical`. Lab events never feed
+    correlation. `events_dropped_oversized` is informational and never changes severity. `sensor.health`
+    is a sensor-health signal: health view only, never correlation, alerts or response; agreed, field rev 1,
+    and on by default (#123, PR #131).
   - `machine_ip` is the decoy address (`dst.ip`), not the attacker (`src.ip` is `indicator`)
   - `target_user` is the username on `auth.attempt`, otherwise empty
   - `detail` is a bounded safe summary, not the full event
@@ -214,6 +228,9 @@ credential taken from a breach list. Chimera's handling:
   - Password capture modes are `hmac_sha256` (the default: `key_file` + `key_id`, with the key from
     `chimera-sensor gen-key`), `none` (length only), and `plain` (opt-in: `password = "plain"` and
     `allow_plain = true`, which logs a warning at every start). Unkeyed `sha256` is deprecated and refused for writing.
+  - HTTP request bodies are never stored (the field stays in the schema but is never filled) and cookie values
+    are always withheld (#12, PR #113). The HTTP `target` keeps the path only, with secret query parameters
+    redacted.
 - **Retention.**
   - The local spool keeps identifiable raw events for `retention_days`, 30 by default. Daily files older than that
     are deleted automatically at start-up and at each UTC day rollover.
@@ -230,7 +247,7 @@ credential taken from a breach list. Chimera's handling:
 - **Security.**
   - Spool files are owner-only (0600 on Unix).
   - The signing key and sensor identity live in the state directory; that directory needs the same care as the
-    spool (owner-only on Unix; platform permission hardening is tracked in #80). A copied state directory copies the key,
+    spool (owner-only on Unix; permission hardening **Done (#80 and #21, PR #116)**). A copied state directory copies the key,
     so each sensor must have its own. The written threat model is #36.
   - Transport to the collector uses mTLS (phase 2).
   - Real captures are never committed to this repository or used in tests.
@@ -241,9 +258,10 @@ credential taken from a breach list. Chimera's handling:
 
 ## 7. Deployment guidance (initial)
 
-The reference guidance is in [`DEPLOYMENT.md`](DEPLOYMENT.md), with hardened units in
-[`packaging/systemd/`](../packaging/systemd/) and the sandboxing decision in
-[ADR 0003](adr/0003-process-sandboxing.md).
+The reference guidance is in [`DEPLOYMENT.md`](DEPLOYMENT.md), with packaging files in
+[`packaging/`](../packaging/), the sandboxing decision in
+[ADR 0003](adr/0003-process-sandboxing.md), and shipper revocation checking in
+[ADR 0004](adr/0004-shipper-revocation.md).
 
 - The sensor refuses to run as root (or Administrator) by default; `--allow-root` overrides this for short
   lab diagnosis only.
@@ -260,6 +278,8 @@ The reference guidance is in [`DEPLOYMENT.md`](DEPLOYMENT.md), with hardened uni
 - Set `environment = "production"` only on real deployments. Enrol the sensor's signing key before production
   ingest (see [`SIGNING.md`](SIGNING.md)). Production ingest still waits on SIEM-side verification, key store and
   tenant binding.
+- Optional `[siem] crl_file` is checked on every connection and fails closed; an expired CRL stops shipping
+  until it is refreshed ([ADR 0004](adr/0004-shipper-revocation.md)).
 
 ## 8. Phases
 

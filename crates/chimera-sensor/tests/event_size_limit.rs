@@ -64,6 +64,7 @@ fn event(decoy: &str, body: EventBody) -> Event {
         ep("[2001:db8:ffff:ffff:ffff:ffff:ffff:fffe]:65535"),
         body,
     )
+    .unwrap()
 }
 
 fn signed_len(signer: &EventSigner, e: &Event) -> usize {
@@ -144,6 +145,114 @@ async fn signed_line_of_exactly_64_kib_is_written_and_one_byte_more_is_dropped()
     }
 }
 
+/// A session.end with an empty raw capture, for `session`.
+fn small_end(base: &Event, session: Uuid) -> Event {
+    let mut raw = PasswordPolicy::LengthOnly.raw_recorder(0);
+    raw.record(b"x");
+    let mut e = base.clone();
+    e.event_id = Uuid::now_v7();
+    e.session_id = session;
+    e.body = EventBody::SessionEnd(SessionEnd {
+        reason: EndReason::ClientClosed,
+        duration_ms: 1,
+        bytes_in: 1,
+        bytes_out: 1,
+        auth_attempts: 1,
+        raw_input: raw.finish(),
+        telnet: None,
+        http: None,
+        events_dropped_oversized: None,
+    });
+    e
+}
+
+/// #86 (PROVISIONAL): a session's oversized drops are reported, signed, on its `session.end` as
+/// `events_dropped_oversized`; a session without drops carries no such field; drops whose `session.end` is itself lost
+/// are counted locally.
+#[tokio::test]
+async fn oversized_drops_are_reported_on_the_session_end() {
+    let work = tempfile::tempdir().unwrap();
+    let signer = common::test_signer(&work.path().join("state"));
+    let base = event("telnet", attempt(""));
+    let over = |session: Uuid| {
+        let mut e = with_username(&base, "a".repeat(MAX_EVENT_BYTES));
+        e.event_id = Uuid::now_v7();
+        e.session_id = session;
+        e
+    };
+    let (a, b, c) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    let mut fine_a = with_username(&base, "fine".into());
+    fine_a.event_id = Uuid::now_v7();
+    fine_a.session_id = a;
+    // Session c's session.end is itself too large, so its two drops (and itself) cannot be reported.
+    let mut huge_end_c = small_end(&base, c);
+    if let EventBody::SessionEnd(end) = &mut huge_end_c.body {
+        end.raw_input.b64 = "A".repeat(MAX_EVENT_BYTES);
+    }
+    let sent = [
+        over(a),
+        fine_a,
+        over(c),
+        over(a),
+        over(c),
+        small_end(&base, b),
+        small_end(&base, a),
+        huge_end_c,
+    ];
+
+    let spool = work.path().join("spool");
+    let config = SpoolConfig {
+        dir: spool.clone(),
+        ..SpoolConfig::default()
+    };
+    let stats = Arc::new(SpoolStats::default());
+    let (tx, rx) = mpsc::channel(16);
+    let writer = tokio::spawn(run_writer(config, rx, stats.clone(), signer.clone()));
+    for e in sent {
+        tx.send(e).await.unwrap();
+    }
+    drop(tx);
+    timeout(T, writer).await.unwrap().unwrap().unwrap();
+
+    assert_eq!(stats.dropped_oversized.load(Ordering::Relaxed), 5);
+    assert_eq!(stats.oversized_unreported.load(Ordering::Relaxed), 3);
+    assert_eq!(stats.written.load(Ordering::Relaxed), 3);
+    let files: Vec<_> = std::fs::read_dir(&spool).unwrap().collect();
+    let text = std::fs::read_to_string(files[0].as_ref().unwrap().path()).unwrap();
+    let mut ends = Vec::new();
+    for line in text.lines() {
+        chimera_event::signing::verify_record_with_key(line, &signer.verifying_key()).unwrap();
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        if v["kind"] != "session.end" {
+            assert!(
+                v["data"].get("events_dropped_oversized").is_none(),
+                "only on session.end: {line}"
+            );
+        }
+        if v["kind"] == "session.end" {
+            ends.push((
+                v["session_id"].as_str().unwrap().to_owned(),
+                v["data"].clone(),
+            ));
+        }
+    }
+    assert_eq!(ends.len(), 2);
+    assert_eq!(ends[0].0, b.to_string());
+    assert!(
+        ends[0].1.get("events_dropped_oversized").is_none(),
+        "omitted when 0: {}",
+        ends[0].1
+    );
+    assert_eq!(ends[1].0, a.to_string());
+    assert_eq!(ends[1].1["events_dropped_oversized"], 2);
+    // The reported value is in the schema.
+    let parsed: Vec<Event> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    Validator::new().check_all(&parsed);
+}
+
 /// Worst-case Telnet events: `auth.attempt` with both credentials at the longest line (4096 bytes) of characters that
 /// escape to six bytes each, in `plain` mode, and `session.end` with the largest raw capture and a full fingerprint.
 #[test]
@@ -195,6 +304,7 @@ fn worst_case_telnet_events_fit_when_signed() {
                 options_truncated: true,
             }),
             http: None,
+            events_dropped_oversized: std::num::NonZeroU32::new(u32::MAX),
         }),
     );
     for e in [&auth, &auth_invalid, &end] {

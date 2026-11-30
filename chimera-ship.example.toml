@@ -46,3 +46,10 @@ client_key_file = "pki/chimera-ship.key"
 # chain against it, fail-closed: revoked, unknown status or a CRL past its nextUpdate refuses the connection.
 # Re-read on every connection; refresh it before nextUpdate. Recommended once the SIEM CA publishes CRLs.
 # crl_file = "pki/ca.crl.pem"
+
+# Local runtime metrics (#25, docs/METRICS.md), while shipping runs. Off by default. Counters only.
+[metrics]
+# Serve Prometheus text at GET /metrics. Loopback only unless expose = true.
+# listen = "127.0.0.1:9465"
+# Log every non-zero counter at info level this often (seconds, 10..=86400; 0 = off).
+log_interval_secs = 0

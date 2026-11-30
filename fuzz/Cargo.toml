@@ -1,0 +1,80 @@
+[package]
+name = "chimera-fuzz"
+version = "0.0.0"
+description = "cargo-fuzz targets for Chimera's parsers (#29, #78). Not part of the workspace; needs nightly."
+edition = "2024"
+publish = false
+license-file = "../LICENSE"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Kept out of the main workspace (and its Cargo.lock, cargo-deny and cargo-audit runs): see docs/FUZZING.md.
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1"
+chimera-event = { path = "../crates/chimera-event" }
+chimera-sensor = { path = "../crates/chimera-sensor" }
+chimera-ship = { path = "../crates/chimera-ship" }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "telnet"
+path = "fuzz_targets/telnet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_request"
+path = "fuzz_targets/http_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "event_parse"
+path = "fuzz_targets/event_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "batch_decode"
+path = "fuzz_targets/batch_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "verify_record"
+path = "fuzz_targets/verify_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_public_key"
+path = "fuzz_targets/decode_public_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "timestamp"
+path = "fuzz_targets/timestamp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config"
+path = "fuzz_targets/config.rs"
+test = false
+doc = false
+bench = false

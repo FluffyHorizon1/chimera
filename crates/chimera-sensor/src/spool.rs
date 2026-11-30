@@ -8,15 +8,17 @@
 //! with, up to a hard ceiling (`unshipped_max_days`, `max_total_bytes`) so that a dead shipper cannot fill the disk.
 //! See `docs/SHIPPING.md` (Retention and the shipper cursor).
 
+use std::collections::BTreeMap;
 use std::io;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chimera_event::spool::cursor;
 use chimera_event::timestamp::today_utc;
-use chimera_event::{Event, MAX_EVENT_BYTES};
+use chimera_event::{Event, EventBody, MAX_EVENT_BYTES, SensorHealth, SensorInfo};
 use time::Date;
 use tokio::fs::{File, OpenOptions};
 use tokio::io::AsyncWriteExt;
@@ -37,6 +39,9 @@ pub struct SpoolStats {
     /// (#71). Never truncated: that would break the signature. The decoys bound their inputs so that this stays 0;
     /// alert on any increase.
     pub dropped_oversized: AtomicU64,
+    /// Oversized drops that could not be reported on their session's `session.end` (#86): the `session.end` was
+    /// itself dropped (oversized, unsignable or over the daily cap), or more than [`MAX_TRACKED_SESSIONS`] sessions had unreported drops at once. Local only.
+    pub oversized_unreported: AtomicU64,
     /// Spool files deleted by retention (any reason).
     pub retention_deleted_files: AtomicU64,
     /// Spool files the shipper had not finished with that were deleted anyway by the hard ceiling
@@ -48,6 +53,33 @@ pub struct SpoolStats {
     pub retention_held_files: AtomicU64,
     /// Retention runs that could not read the shipper cursor (unreadable, corrupt or unknown version).
     pub ship_cursor_errors: AtomicU64,
+    /// Events that could not be signed (also counted in [`Self::dropped_error`]).
+    pub sign_failures: AtomicU64,
+    /// Bytes appended to spool files.
+    pub bytes_written: AtomicU64,
+    /// Size of the current day's spool file, in bytes (a gauge).
+    pub today_bytes: AtomicU64,
+    /// Events written, by `sensor.decoy` and `kind` (#25). Decoy names come from the configuration, so this stays
+    /// small.
+    written_by: Mutex<BTreeMap<(String, &'static str), u64>>,
+}
+
+impl SpoolStats {
+    fn count_written(&self, decoy: &str, kind: &'static str) {
+        let mut map = self.written_by.lock().unwrap_or_else(|e| e.into_inner());
+        match map.get_mut(&(decoy.to_owned(), kind)) {
+            Some(n) => *n += 1,
+            None => {
+                map.insert((decoy.to_owned(), kind), 1);
+            }
+        }
+    }
+
+    /// Events written so far, by `(decoy, kind)`.
+    pub fn written_by(&self) -> Vec<((String, &'static str), u64)> {
+        let map = self.written_by.lock().unwrap_or_else(|e| e.into_inner());
+        map.iter().map(|(k, v)| (k.clone(), *v)).collect()
+    }
 }
 
 pub fn file_name(date: Date) -> String {
@@ -278,18 +310,36 @@ pub fn modes(share_with_group: bool) -> (u32, u32) {
     }
 }
 
+/// Create the spool directory and give it, and every spool file already in it, the configured permissions (#21):
+/// on Unix the directory and file modes of [`modes`]; on Windows, without `share_with_group`, an owner-only access
+/// control list that every file inherits (with it, the operator's ACL is kept; docs/DEPLOYMENT.md).
 fn create_dir(dir: &Path, share_with_group: bool) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            dir,
-            std::fs::Permissions::from_mode(modes(share_with_group).0),
-        )?;
+        let (dir_mode, file_mode) = modes(share_with_group);
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(dir_mode))?;
+        // Files written before a restart, or before the setting changed, get the configured mode too.
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let is_spool_file = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| parse_file_date(n).is_some());
+            if is_spool_file && entry.file_type()?.is_file() {
+                let path = entry.path();
+                let mode = std::fs::metadata(&path)?.permissions().mode() & 0o777;
+                if mode != file_mode {
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(file_mode))?;
+                }
+            }
+        }
     }
     #[cfg(not(unix))]
-    let _ = share_with_group;
+    if !share_with_group {
+        chimera_event::fs_perm::restrict_dir(dir)?;
+    }
     Ok(())
 }
 
@@ -414,10 +464,128 @@ impl OversizedLog {
     }
 }
 
+/// Most sessions whose oversized drops (#86) the writer remembers until their `session.end`. Bounds memory when
+/// sessions never end (for example a sensor stopped hard); further drops are counted in
+/// [`SpoolStats::oversized_unreported`].
+pub const MAX_TRACKED_SESSIONS: usize = 4096;
+
+/// Oversized drops (#71) per session, reported on that session's `session.end` as `events_dropped_oversized` (#86).
+/// Counts saturate at `u32::MAX`, the largest value the SIEM accepts; they never wrap.
+#[derive(Default)]
+struct OversizedBySession {
+    counts: std::collections::HashMap<uuid::Uuid, std::num::NonZeroU32>,
+}
+
+impl OversizedBySession {
+    /// Record one dropped event of `session`. `false` if it could not be tracked (table full).
+    fn record(&mut self, session: uuid::Uuid) -> bool {
+        if let Some(n) = self.counts.get_mut(&session) {
+            *n = n.saturating_add(1);
+            return true;
+        }
+        if self.counts.len() >= MAX_TRACKED_SESSIONS {
+            return false;
+        }
+        self.counts.insert(session, std::num::NonZeroU32::MIN);
+        true
+    }
+
+    /// The drops of `session` not yet reported, forgetting them. `None` (field absent) when there were none.
+    fn take(&mut self, session: uuid::Uuid) -> Option<std::num::NonZeroU32> {
+        self.counts.remove(&session)
+    }
+}
+
 /// `true` if a signed spool line (without its newline) is within the per-event limit the SIEM and the shipper
 /// enforce (#71).
 pub fn within_event_limit(line: &[u8]) -> bool {
     line.len() <= MAX_EVENT_BYTES
+}
+
+/// A counter the writer reads for `sensor.health` (#123), owned by another component.
+pub type CounterFn = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// Settings for the sensor-wide `sensor.health` event (#123, agreed with the SIEM): written by the spool writer at
+/// most once per `interval` when events were lost since the previous written report, and once more at shutdown.
+#[derive(Clone)]
+pub struct HealthSettings {
+    pub interval: Duration,
+    pub tenant: String,
+    /// The sensor's provenance; `decoy` and `profile` are replaced by [`chimera_event::SENSOR_WIDE`].
+    pub sensor: SensorInfo,
+    /// Events dropped because the decoys' queue was full ([`crate::sink::EventSink::dropped`]).
+    pub queue_full: CounterFn,
+    /// Events dropped by per-source event budgets ([`crate::admission::AdmissionStats::events_dropped_budget`]).
+    pub budget: CounterFn,
+}
+
+/// Number of counters a `sensor.health` carries.
+const HEALTH_COUNTERS: usize = 5;
+
+/// The writer's `sensor.health` state: one stream per run, with the totals the last written report covered.
+struct Health {
+    settings: HealthSettings,
+    session_id: uuid::Uuid,
+    seq: u32,
+    reported: [u64; HEALTH_COUNTERS],
+}
+
+/// A delta as a `sensor.health` counter: absent when 0, saturating at `u32::MAX`.
+fn health_count(delta: u64) -> Option<NonZeroU32> {
+    NonZeroU32::new(u32::try_from(delta).unwrap_or(u32::MAX))
+}
+
+impl Health {
+    fn new(settings: HealthSettings) -> Self {
+        Self {
+            settings,
+            session_id: uuid::Uuid::now_v7(),
+            seq: 0,
+            reported: [0; HEALTH_COUNTERS],
+        }
+    }
+
+    fn totals(&self, stats: &SpoolStats) -> [u64; HEALTH_COUNTERS] {
+        [
+            (self.settings.queue_full)(),
+            stats.dropped_cap.load(Ordering::Relaxed),
+            stats.dropped_error.load(Ordering::Relaxed),
+            stats.oversized_unreported.load(Ordering::Relaxed),
+            (self.settings.budget)(),
+        ]
+    }
+
+    /// The report for `totals`, or `None` when nothing was lost since the last written report.
+    fn report(&self, totals: &[u64; HEALTH_COUNTERS]) -> Option<Event> {
+        let d: Vec<Option<NonZeroU32>> = totals
+            .iter()
+            .zip(self.reported)
+            .map(|(t, r)| health_count(t.saturating_sub(r)))
+            .collect();
+        let body = SensorHealth {
+            events_dropped_queue_full: d[0],
+            events_dropped_daily_cap: d[1],
+            events_dropped_error: d[2],
+            events_dropped_oversized_unreported: d[3],
+            events_dropped_budget: d[4],
+        };
+        // `sensor_health` refuses an empty report (and forces the sensor-wide envelope): nothing was lost.
+        Event::sensor_health(
+            self.settings.tenant.clone(),
+            self.settings.sensor.clone(),
+            self.session_id,
+            self.seq,
+            body,
+        )
+        .ok()
+    }
+
+    /// Record that the report for `totals` was written. Until then its counts stay unreported, so a report that
+    /// could not be written carries forward into the next one.
+    fn written(&mut self, totals: [u64; HEALTH_COUNTERS]) {
+        self.reported = totals;
+        self.seq = self.seq.saturating_add(1);
+    }
 }
 
 struct Day {
@@ -427,23 +595,116 @@ struct Day {
     cap_warned: bool,
 }
 
+/// The open file for today, rolling over (and running retention) when the UTC day changed.
+async fn ensure_day<'a>(
+    day: &'a mut Option<Day>,
+    config: &SpoolConfig,
+    policy: &RetentionPolicy,
+    stats: &SpoolStats,
+) -> io::Result<&'a mut Day> {
+    let today = today_utc();
+    if day.as_ref().is_none_or(|d| d.date != today) {
+        if let Some(mut old) = day.take() {
+            old.file.flush().await?;
+        }
+        apply_retention(&config.dir, policy, stats);
+        let (file, len) = open_day(&config.dir, today, config.share_with_group).await?;
+        stats.today_bytes.store(len, Ordering::Relaxed);
+        return Ok(day.insert(Day {
+            date: today,
+            file,
+            len,
+            cap_warned: false,
+        }));
+    }
+    match day {
+        Some(d) => Ok(d),
+        None => Err(io::Error::other("spool file not open")),
+    }
+}
+
+/// Write a `sensor.health` report if events were lost since the last one (#123). It is signed like every event and
+/// bypasses the daily size cap (it is small and at most one per interval), so that cap drops are reported too.
+async fn write_health(
+    health: &mut Health,
+    stats: &SpoolStats,
+    signer: &EventSigner,
+    day: &mut Option<Day>,
+    config: &SpoolConfig,
+    policy: &RetentionPolicy,
+) -> io::Result<()> {
+    let totals = health.totals(stats);
+    let Some(event) = health.report(&totals) else {
+        return Ok(());
+    };
+    let mut line = match signer.sign_line(&event) {
+        Ok(line) if within_event_limit(&line) => line,
+        Ok(_) => {
+            // Cannot happen (a few hundred bytes); counted like any unwritable event and reported next time.
+            stats.dropped_error.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        Err(e) => {
+            tracing::error!(error = %format!("{e:#}"), kind = event.kind(), "could not sign event; dropped");
+            stats.dropped_error.fetch_add(1, Ordering::Relaxed);
+            stats.sign_failures.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+    };
+    line.push(b'\n');
+    let d = ensure_day(day, config, policy, stats).await?;
+    d.file.write_all(&line).await?;
+    d.file.flush().await?;
+    d.len += line.len() as u64;
+    stats.today_bytes.store(d.len, Ordering::Relaxed);
+    stats
+        .bytes_written
+        .fetch_add(line.len() as u64, Ordering::Relaxed);
+    stats.written.fetch_add(1, Ordering::Relaxed);
+    stats.count_written(&event.sensor.decoy, event.kind());
+    health.written(totals);
+    Ok(())
+}
+
 /// Run the writer until every [`crate::sink::EventSink`] is dropped and the queue is drained.
 ///
 /// Every event is signed with `signer` (#57) as it is serialised; an event that cannot be signed is dropped and
 /// counted in [`SpoolStats::dropped_error`], never written unsigned. A signed line longer than `MAX_EVENT_BYTES` is
 /// dropped and counted in [`SpoolStats::dropped_oversized`] (#71), so the spool never holds a record the SIEM would
-/// reject; the limit is measured on the final signed line, signature included.
+/// reject; the limit is measured on the final signed line, signature included. The session's later `session.end` then
+/// reports how many of its events were dropped this way (`events_dropped_oversized`, #86), signed with it.
 pub async fn run_writer(
+    config: SpoolConfig,
+    rx: mpsc::Receiver<Event>,
+    stats: Arc<SpoolStats>,
+    signer: Arc<EventSigner>,
+) -> io::Result<()> {
+    run_writer_with_health(config, rx, stats, signer, None).await
+}
+
+/// [`run_writer`], also writing `sensor.health` reports (#123) when `health` is set: at most once per
+/// `health.interval` if events were lost since the previous written report, and once more after the queue is drained.
+/// Only the writer creates them: a `sensor.health` (or any event whose envelope does not fit its kind) arriving
+/// through the queue is dropped and counted in [`SpoolStats::dropped_error`].
+pub async fn run_writer_with_health(
     config: SpoolConfig,
     mut rx: mpsc::Receiver<Event>,
     stats: Arc<SpoolStats>,
     signer: Arc<EventSigner>,
+    health: Option<HealthSettings>,
 ) -> io::Result<()> {
     create_dir(&config.dir, config.share_with_group)?;
+    let mut health_tick = health.as_ref().map(|h| {
+        let mut t = tokio::time::interval_at(tokio::time::Instant::now() + h.interval, h.interval);
+        t.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        t
+    });
+    let mut health = health.map(Health::new);
     let policy = RetentionPolicy::from_config(&config);
     let mut day: Option<Day> = None;
     let mut batch = Vec::with_capacity(256);
     let mut oversized = OversizedLog::default();
+    let mut oversized_by_session = OversizedBySession::default();
     // Retention runs at start-up, hourly, and whenever the UTC day rolls over, so an idle sensor still expires data.
     let mut retention_tick = tokio::time::interval(Duration::from_secs(3600));
     retention_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -455,43 +716,79 @@ pub async fn run_writer(
                 apply_retention(&config.dir, &policy, &stats);
                 continue;
             }
-        }
-        let today = today_utc();
-        if day.as_ref().is_none_or(|d| d.date != today) {
-            if let Some(mut old) = day.take() {
-                old.file.flush().await?;
+            () = async {
+                match health_tick.as_mut() {
+                    Some(t) => {
+                        t.tick().await;
+                    }
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(h) = health.as_mut() {
+                    write_health(h, &stats, &signer, &mut day, &config, &policy).await?;
+                }
+                continue;
             }
-            apply_retention(&config.dir, &policy, &stats);
-            let (file, len) = open_day(&config.dir, today, config.share_with_group).await?;
-            day = Some(Day {
-                date: today,
-                file,
-                len,
-                cap_warned: false,
-            });
         }
-        let Some(d) = day.as_mut() else {
-            continue;
-        };
+        let d = ensure_day(&mut day, &config, &policy, &stats).await?;
 
         let mut buf = Vec::with_capacity(batch.len() * 512);
-        for event in batch.drain(..) {
+        for mut event in batch.drain(..) {
+            // Decoys never emit sensor.health, and decoy events never use the sensor-wide envelope (#123).
+            if matches!(event.body, EventBody::SensorHealth(_)) || event.check_envelope().is_err() {
+                tracing::error!(
+                    kind = event.kind(),
+                    decoy = %event.sensor.decoy,
+                    "event from the queue does not fit its kind's envelope; dropped"
+                );
+                stats.dropped_error.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            // #86: report this session's oversized drops on its session.end (and only there), before it is signed.
+            let reported = match &mut event.body {
+                EventBody::SessionEnd(end) => {
+                    end.events_dropped_oversized = oversized_by_session.take(event.session_id);
+                    Some(
+                        end.events_dropped_oversized
+                            .map_or(0, |n| u64::from(n.get())),
+                    )
+                }
+                _ => None,
+            };
             let mut line = match signer.sign_line(&event) {
                 Ok(line) => line,
                 Err(e) => {
                     tracing::error!(error = %format!("{e:#}"), kind = event.kind(), "could not sign event; dropped");
                     stats.dropped_error.fetch_add(1, Ordering::Relaxed);
+                    stats.sign_failures.fetch_add(1, Ordering::Relaxed);
+                    stats
+                        .oversized_unreported
+                        .fetch_add(reported.unwrap_or(0), Ordering::Relaxed);
                     continue;
                 }
             };
             if !within_event_limit(&line) {
                 stats.dropped_oversized.fetch_add(1, Ordering::Relaxed);
                 oversized.dropped(event.kind(), event.session_id, line.len());
+                let unreported = match reported {
+                    // The session.end itself is lost, and with it the drops it would have reported.
+                    Some(n) => n.saturating_add(1),
+                    None if oversized_by_session.record(event.session_id) => 0,
+                    None => 1,
+                };
+                if unreported > 0 {
+                    stats
+                        .oversized_unreported
+                        .fetch_add(unreported, Ordering::Relaxed);
+                }
                 continue;
             }
             line.push(b'\n');
             if d.len + buf.len() as u64 + line.len() as u64 > config.max_daily_bytes {
                 stats.dropped_cap.fetch_add(1, Ordering::Relaxed);
+                stats
+                    .oversized_unreported
+                    .fetch_add(reported.unwrap_or(0), Ordering::Relaxed);
                 if !d.cap_warned {
                     tracing::warn!(
                         max_daily_bytes = config.max_daily_bytes,
@@ -503,12 +800,21 @@ pub async fn run_writer(
             }
             buf.extend_from_slice(&line);
             stats.written.fetch_add(1, Ordering::Relaxed);
+            stats.count_written(&event.sensor.decoy, event.kind());
         }
         if !buf.is_empty() {
             d.file.write_all(&buf).await?;
             d.file.flush().await?;
             d.len += buf.len() as u64;
+            stats.today_bytes.store(d.len, Ordering::Relaxed);
+            stats
+                .bytes_written
+                .fetch_add(buf.len() as u64, Ordering::Relaxed);
         }
+    }
+    // A last report after the queue is drained, so drops during shutdown are not lost.
+    if let Some(h) = health.as_mut() {
+        write_health(h, &stats, &signer, &mut day, &config, &policy).await?;
     }
     if let Some(mut d) = day {
         d.file.flush().await?;
@@ -520,6 +826,183 @@ pub async fn run_writer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #86 (SIEM rules): one drop reports 1; counts saturate at u32::MAX (2^32-1) and never wrap.
+    #[test]
+    fn oversized_counts_start_at_one_and_saturate_at_u32_max() {
+        let mut t = OversizedBySession::default();
+        let s = uuid::Uuid::now_v7();
+        assert_eq!(t.take(s), None);
+        assert!(t.record(s));
+        assert_eq!(t.take(s).map(|n| n.get()), Some(1));
+        t.counts
+            .insert(s, std::num::NonZeroU32::new(u32::MAX - 1).unwrap());
+        for _ in 0..3 {
+            assert!(t.record(s));
+        }
+        assert_eq!(t.take(s).map(|n| n.get()), Some(u32::MAX));
+    }
+
+    fn health(queue_full: u64) -> Health {
+        Health::new(HealthSettings {
+            interval: Duration::from_secs(60),
+            tenant: "scs".into(),
+            sensor: SensorInfo {
+                sensor_id: "3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93".into(),
+                display_name: None,
+                deployment_id: "scs-lab".into(),
+                environment: chimera_event::Environment::Lab,
+                decoy: "telnet".into(),
+                profile: "generic-router".into(),
+                software: "chimera-sensor 0.0.0".into(),
+            },
+            queue_full: Arc::new(move || queue_full),
+            budget: Arc::new(|| 0),
+        })
+    }
+
+    fn data(event: &Event) -> &SensorHealth {
+        match &event.body {
+            EventBody::SensorHealth(h) => h,
+            _ => unreachable!("a health report"),
+        }
+    }
+
+    /// #123 (SIEM condition 4): counts are deltas since the last written report; an unwritten report's counts carry
+    /// forward into the next one, and only a written report advances `seq`.
+    #[test]
+    fn health_counts_carry_forward_until_a_report_is_written() {
+        let stats = SpoolStats::default();
+        let mut h = health(3);
+        assert!(h.report(&[0; HEALTH_COUNTERS]).is_none(), "nothing lost");
+        let first = h.report(&h.totals(&stats)).unwrap();
+        assert_eq!(
+            data(&first).events_dropped_queue_full.map(|n| n.get()),
+            Some(3)
+        );
+        assert_eq!(first.seq, 0);
+        // `first` could not be written: the next report covers its counts too, with the same seq.
+        stats.dropped_error.store(1, Ordering::Relaxed);
+        let totals = h.totals(&stats);
+        let second = h.report(&totals).unwrap();
+        assert_eq!(second.seq, 0);
+        assert_eq!(
+            data(&second).events_dropped_queue_full.map(|n| n.get()),
+            Some(3)
+        );
+        assert_eq!(data(&second).events_dropped_error.map(|n| n.get()), Some(1));
+        h.written(totals);
+        assert!(h.report(&totals).is_none(), "everything reported");
+        stats.dropped_cap.store(2, Ordering::Relaxed);
+        let third = h.report(&h.totals(&stats)).unwrap();
+        assert_eq!(third.seq, 1);
+        assert_eq!(
+            *data(&third),
+            SensorHealth {
+                events_dropped_daily_cap: NonZeroU32::new(2),
+                ..SensorHealth::default()
+            }
+        );
+        // The sensor-wide envelope, whatever provenance the settings carried.
+        assert_eq!(third.check_envelope(), Ok(()));
+        assert_eq!(third.sensor.decoy, chimera_event::SENSOR_WIDE);
+        assert_eq!(third.session_id, first.session_id);
+    }
+
+    /// #123 (condition 4): every run is its own stream: a fresh session_id, seq from 0.
+    #[test]
+    fn each_run_gets_a_fresh_health_session() {
+        let (a, b) = (health(1), health(1));
+        assert_ne!(a.session_id, b.session_id);
+        assert_eq!((a.seq, b.seq), (0, 0));
+    }
+
+    /// #86: per-session drop tracking is bounded; a session's count is reported once and then forgotten.
+    #[test]
+    fn oversized_tracking_is_bounded_and_reported_once() {
+        let mut t = OversizedBySession::default();
+        let first = uuid::Uuid::now_v7();
+        assert!(t.record(first) && t.record(first));
+        for _ in 1..MAX_TRACKED_SESSIONS {
+            assert!(t.record(uuid::Uuid::now_v7()));
+        }
+        assert!(!t.record(uuid::Uuid::now_v7()), "table full");
+        assert!(t.record(first), "a tracked session still counts");
+        assert_eq!(t.take(first).map(|n| n.get()), Some(3));
+        assert_eq!(t.take(first), None, "0 means absent");
+        assert!(t.record(uuid::Uuid::now_v7()), "room again");
+    }
+
+    /// #21: the spool directory and the spool files already in it get the configured modes at start-up.
+    #[cfg(unix)]
+    #[test]
+    fn spool_directory_and_existing_files_get_the_configured_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("spool");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let old = dir.join("events-2026-11-27.jsonl");
+        let other = dir.join("notes.txt");
+        for p in [&old, &other] {
+            std::fs::write(p, b"{}\n").unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        create_dir(&dir, false).unwrap();
+        assert_eq!((mode(&dir), mode(&old)), (0o700, 0o600));
+        // Only spool files are touched.
+        assert_eq!(mode(&other), 0o644);
+        create_dir(&dir, true).unwrap();
+        assert_eq!((mode(&dir), mode(&old)), (0o750, 0o640));
+        create_dir(&dir, false).unwrap();
+        assert_eq!((mode(&dir), mode(&old)), (0o700, 0o600));
+        // A new directory is created owner-only.
+        let fresh = root.path().join("fresh");
+        create_dir(&fresh, false).unwrap();
+        assert_eq!(mode(&fresh), 0o700);
+    }
+
+    /// #21 on Windows: without share_with_group the spool directory gets a protected owner-only ACL, and spool
+    /// files (existing and new) grant access to nobody else, even when the directory used to allow Everyone.
+    #[cfg(windows)]
+    #[test]
+    fn spool_directory_gets_an_owner_only_acl_on_windows() {
+        use chimera_event::fs_perm::{self, windows};
+        let sid = windows::current_user_sid().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("spool");
+        std::fs::create_dir(&dir).unwrap();
+        let old = dir.join("events-2026-11-27.jsonl");
+        std::fs::write(&old, b"{}\n").unwrap();
+        // Open it up first, as an inherited or hand-made ACL might.
+        let status = std::process::Command::new("icacls")
+            .arg(&dir)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)R", "/T", "/Q"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(!fs_perm::sddl_grants_only_owner(
+            &windows::sddl(&old).unwrap(),
+            &sid
+        ));
+
+        create_dir(&dir, false).unwrap();
+        let dir_sddl = windows::sddl(&dir).unwrap();
+        assert!(fs_perm::sddl_is_owner_only(&dir_sddl, &sid), "{dir_sddl}");
+        let old_sddl = windows::sddl(&old).unwrap();
+        assert!(
+            fs_perm::sddl_grants_only_owner(&old_sddl, &sid),
+            "{old_sddl}"
+        );
+        let new = dir.join("events-2026-11-28.jsonl");
+        std::fs::write(&new, b"{}\n").unwrap();
+        let new_sddl = windows::sddl(&new).unwrap();
+        assert!(
+            fs_perm::sddl_grants_only_owner(&new_sddl, &sid),
+            "{new_sddl}"
+        );
+    }
 
     fn date(s: &str) -> Date {
         chimera_event::timestamp::parse_date(s).unwrap()

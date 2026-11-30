@@ -1,0 +1,60 @@
+name: Fuzz
+
+# Builds every cargo-fuzz target (#29, #78) and replays the committed seed and regression inputs once. It does not
+# fuzz: random fuzzing runs locally (docs/FUZZING.md), because a crash found here would be printed in a public log.
+# Not a required check; it is separate from ci.yml.
+on:
+  pull_request:
+    paths:
+      - "crates/**"
+      - "fuzz/**"
+      - "Cargo.lock"
+      - ".github/workflows/fuzz.yml"
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "fuzz/**"
+      - "Cargo.lock"
+      - ".github/workflows/fuzz.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # cargo-fuzz needs nightly; pinned so the build is reproducible. Bump deliberately.
+  NIGHTLY: nightly-2026-11-29
+  CARGO_FUZZ_VERSION: 0.13.2
+
+# Third-party actions are pinned to full commit SHAs (the release tag is in the comment); update them deliberately.
+jobs:
+  fuzz-build:
+    name: fuzz targets (build and replay)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned nightly toolchain and cargo-fuzz
+        run: |
+          rustup toolchain install "$NIGHTLY" --profile minimal
+          cargo install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
+      - name: Build every target
+        working-directory: fuzz
+        run: cargo +"$NIGHTLY" fuzz build
+      - name: Replay seeds and regression inputs (no fuzzing)
+        working-directory: fuzz
+        run: |
+          for target in $(cargo +"$NIGHTLY" fuzz list); do
+            dirs=("seeds/$target")
+            if [ -d "regressions/$target" ]; then dirs+=("regressions/$target"); fi
+            echo "== $target"
+            cargo +"$NIGHTLY" fuzz run "$target" "${dirs[@]}" -- -runs=0
+          done

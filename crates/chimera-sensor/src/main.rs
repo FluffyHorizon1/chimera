@@ -10,9 +10,10 @@ use chimera_sensor::config::Config;
 use chimera_sensor::http::HttpDecoy;
 use chimera_sensor::identity;
 use chimera_sensor::key::{GENERATED_KEY_BYTES, generate_key_file};
+use chimera_sensor::metrics::SensorMetrics;
 use chimera_sensor::signing;
 use chimera_sensor::sink::EventSink;
-use chimera_sensor::spool::{SpoolStats, run_writer};
+use chimera_sensor::spool::{HealthSettings, SpoolStats, run_writer_with_health};
 use chimera_sensor::telnet::TelnetDecoy;
 use clap::{Parser, Subcommand};
 use std::net::SocketAddr;
@@ -125,8 +126,14 @@ fn signing_key(action: SigningKeyAction) -> Result<()> {
                 );
             }
             print_json(&key.signer.enrolment(&config.sensor.tenant, "active"))?;
-            if let Some(pending) = signing::load_pending(dir, identity.sensor_id)? {
-                print_json(&pending.enrolment(&config.sensor.tenant, "pending"))?;
+            if let Some(pending) = signing::check_pending(dir, identity.sensor_id)? {
+                if pending.stale {
+                    eprintln!(
+                        "warning: {}; `signing-key activate` will refuse it, run `signing-key rotate` to replace it",
+                        pending.stale_reason(&signing::pending_key_path(dir))
+                    );
+                }
+                print_json(&pending.signer.enrolment(&config.sensor.tenant, "pending"))?;
             }
             Ok(())
         }
@@ -137,6 +144,12 @@ fn signing_key(action: SigningKeyAction) -> Result<()> {
                 "this sensor has no identity yet; run `chimera-sensor signing-key show` first",
             )?;
             let pending = signing::rotate(dir, sensor_id)?;
+            if let Some(old) = &pending.replaced_key_id {
+                eprintln!(
+                    "replaced stale pending signing key {old} (older than 7 days, never activated); remove it from \
+                     the SIEM's enrolment"
+                );
+            }
             eprintln!(
                 "{} pending signing key {} ({}). Enrol it in the SIEM alongside the active key, then run                  `chimera-sensor signing-key activate` and restart the sensor",
                 if pending.created {
@@ -218,6 +231,9 @@ fn main() -> Result<()> {
             for exposed in config.exposed_listeners() {
                 eprintln!("WARNING: {}", exposed.warning());
             }
+            if let Some(w) = metrics_exposure_warning(&config) {
+                eprintln!("WARNING: {w}");
+            }
             match &policy {
                 PasswordPolicy::Plain => eprintln!("WARNING: {PLAIN_WARNING}"),
                 PasswordPolicy::HmacSha256(key) => println!(
@@ -247,11 +263,18 @@ fn main() -> Result<()> {
                             signing::key_path(dir).display()
                         ),
                     }
-                    if let Some(key) = signing::load_pending(dir, id)? {
+                    if let Some(pending) = signing::check_pending(dir, id)? {
                         println!(
                             "pending signing key: {} (rotation in progress)",
-                            key.key_id()
+                            pending.signer.key_id()
                         );
+                        if pending.stale {
+                            eprintln!(
+                                "WARNING: {}; `signing-key activate` will refuse it, run `signing-key rotate` to \
+                                 replace it",
+                                pending.stale_reason(&signing::pending_key_path(dir))
+                            );
+                        }
                     }
                 }
                 None => println!(
@@ -323,11 +346,51 @@ fn main() -> Result<()> {
     }
 }
 
+/// The warning for a metrics endpoint on a non-loopback address (`metrics.expose = true`), if any.
+fn metrics_exposure_warning(config: &Config) -> Option<String> {
+    let listen = config.metrics.listen?;
+    (!listen.ip().is_loopback()).then(|| {
+        format!(
+            "METRICS EXPOSED: the metrics endpoint listens on {listen} (metrics.expose = true). It shows the sensor's \
+             activity to anyone who can reach it: restrict it with a host firewall"
+        )
+    })
+}
+
+/// Start the optional metrics endpoint and periodic metric logs (#25). Both only read counters.
+fn start_metrics(config: &Config, metrics: &SensorMetrics, tasks: &mut JoinSet<()>) -> Result<()> {
+    if let Some(listen) = config.metrics.listen {
+        let listener = std::net::TcpListener::bind(listen)
+            .with_context(|| format!("binding the metrics endpoint to {listen}"))?;
+        let local = listener.local_addr()?;
+        let m = metrics.clone();
+        chimera_event::metrics::serve(listener, move || m.render())
+            .context("starting the metrics endpoint")?;
+        tracing::info!(listen = %local, path = chimera_event::metrics::PATH, "metrics endpoint listening");
+        if let Some(w) = metrics_exposure_warning(config) {
+            tracing::warn!("{w}");
+        }
+    }
+    if let Some(every) = config.metrics.log_interval() {
+        let m = metrics.clone();
+        tasks.spawn(async move {
+            let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+            loop {
+                tick.tick().await;
+                tracing::info!(target: "chimera::metrics", metrics = %m.compact(), "metrics");
+            }
+        });
+    }
+    Ok(())
+}
+
 async fn run(config: Config, policy: PasswordPolicy) -> Result<()> {
     // The persisted identity (#13). A missing file is created; a corrupt one stops the sensor (never regenerated).
     let identity = identity::load_or_create(&config.sensor.state_dir)?;
     if config.spool.share_with_group {
         identity::share_with_group(&config.sensor.state_dir)?;
+    } else {
+        identity::enforce_owner_only(&config.sensor.state_dir)?;
     }
     let sensor = config.sensor_info(identity.sensor_id);
     if identity.created {
@@ -352,11 +415,22 @@ async fn run(config: Config, policy: PasswordPolicy) -> Result<()> {
     } else {
         tracing::info!(key_id = key.signer.key_id(), "event-signing key");
     }
-    if let Some(pending) = signing::load_pending(&config.sensor.state_dir, identity.sensor_id)? {
-        tracing::info!(
-            pending_key_id = pending.key_id(),
-            "a rotated signing key is pending; run `chimera-sensor signing-key activate` once the SIEM has enrolled it"
-        );
+    if let Some(pending) = signing::check_pending(&config.sensor.state_dir, identity.sensor_id)? {
+        if pending.stale {
+            // #79: never activated in time. The sensor keeps signing with the active key; `activate` refuses this one.
+            tracing::warn!(
+                pending_key_id = pending.signer.key_id(),
+                "{}. `chimera-sensor signing-key activate` will refuse it: run `chimera-sensor signing-key rotate` \
+                 to replace it, or delete it if the rotation was abandoned",
+                pending.stale_reason(&signing::pending_key_path(&config.sensor.state_dir))
+            );
+        } else {
+            tracing::info!(
+                pending_key_id = pending.signer.key_id(),
+                "a rotated signing key is pending; run `chimera-sensor signing-key activate` once the SIEM has \
+                 enrolled it (pending keys expire after 7 days)"
+            );
+        }
     }
     let signer = Arc::new(key.signer);
     if sensor.environment == Environment::Lab {
@@ -382,15 +456,34 @@ async fn run(config: Config, policy: PasswordPolicy) -> Result<()> {
 
     let (sink, rx) = EventSink::channel(config.sensor.queue_capacity);
     let stats = Arc::new(SpoolStats::default());
-    let mut writer = tokio::spawn(run_writer(
+    // One admission controller for all decoys: per-source limits and event budgets are sensor-wide (#16).
+    let admission = Arc::new(Admission::new(&config.limits));
+    // #123: sensor-wide reports of lost events; on by default (300 s), off with [health] event_interval_secs = 0.
+    let health = config.health.event_interval().map(|interval| {
+        let probe = sink.probe();
+        let budget = Arc::clone(&admission);
+        tracing::info!(
+            interval_secs = interval.as_secs(),
+            "sensor.health events on"
+        );
+        HealthSettings {
+            interval,
+            tenant: config.sensor.tenant.clone(),
+            sensor: sensor.clone(),
+            queue_full: Arc::new(move || probe.dropped()),
+            budget: Arc::new(move || budget.stats().events_dropped_budget.load(Ordering::Relaxed)),
+        }
+    });
+    let mut writer = tokio::spawn(run_writer_with_health(
         config.spool.clone(),
         rx,
         Arc::clone(&stats),
         signer,
+        health,
     ));
-
-    // One admission controller for all decoys: per-source limits and event budgets are sensor-wide (#16).
-    let admission = Arc::new(Admission::new(&config.limits));
+    let metrics = SensorMetrics::new(Arc::clone(&stats), Arc::clone(&admission), sink.probe());
+    let mut metric_tasks = JoinSet::new();
+    start_metrics(&config, &metrics, &mut metric_tasks)?;
     let l = &config.limits;
     tracing::info!(
         max_sessions = l.max_sessions,
@@ -453,6 +546,7 @@ async fn run(config: Config, policy: PasswordPolicy) -> Result<()> {
     }
 
     let _ = stop_tx.send(true);
+    metric_tasks.abort_all();
     while let Some(r) = servers.join_next().await {
         r.context("decoy panicked")?;
     }
@@ -469,11 +563,13 @@ async fn run(config: Config, policy: PasswordPolicy) -> Result<()> {
         dropped_daily_cap = stats.dropped_cap.load(Ordering::Relaxed),
         dropped_error = stats.dropped_error.load(Ordering::Relaxed),
         dropped_oversized = stats.dropped_oversized.load(Ordering::Relaxed),
+        oversized_unreported = stats.oversized_unreported.load(Ordering::Relaxed),
         retention_deleted_files = stats.retention_deleted_files.load(Ordering::Relaxed),
         retention_held_files = stats.retention_held_files.load(Ordering::Relaxed),
         pruned_unshipped_files = stats.pruned_unshipped_files.load(Ordering::Relaxed),
         pruned_unshipped_bytes = stats.pruned_unshipped_bytes.load(Ordering::Relaxed),
         ship_cursor_errors = stats.ship_cursor_errors.load(Ordering::Relaxed),
+        sign_failures = stats.sign_failures.load(Ordering::Relaxed),
         "stopped"
     );
     let a = admission.stats();
@@ -485,6 +581,7 @@ async fn run(config: Config, policy: PasswordPolicy) -> Result<()> {
         events_dropped_budget = a.events_dropped_budget.load(Ordering::Relaxed),
         reject_reports_capped = a.reports_capped.load(Ordering::Relaxed),
         sources_evicted = a.sources_evicted.load(Ordering::Relaxed),
+        rejected_decoy_limit = a.rejected_decoy_limit.load(Ordering::Relaxed),
         "per-source limits: totals"
     );
     Ok(())

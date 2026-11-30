@@ -627,3 +627,43 @@ async fn bodies_cookies_and_secret_parameters_are_never_stored() {
         Validator::new().check_all(&events);
     }
 }
+
+/// Profiles (#23): the selected profile's title and `Server` header are presented, and explicit settings win.
+#[tokio::test]
+async fn profiles_select_title_and_server_header_and_explicit_settings_win() {
+    let h = start(
+        HttpConfig {
+            profile: "generic-camera-web".into(),
+            ..fast()
+        },
+        PasswordPolicy::Plain,
+    )
+    .await;
+    let reply = exchange(h.addr, b"GET / HTTP/1.1\r\nConnection: close\r\n\r\n").await;
+    assert!(reply.contains("\r\nServer: WebServer\r\n"), "{reply}");
+    assert!(reply.contains("<title>Network Camera</title>"), "{reply}");
+    let reply = exchange(h.addr, b"GET /admin HTTP/1.1\r\nConnection: close\r\n\r\n").await;
+    let events = h.stop().await;
+    assert!(
+        events
+            .iter()
+            .all(|e| e.sensor.profile == "generic-camera-web")
+    );
+    drop(reply);
+
+    let h = start(
+        HttpConfig {
+            profile: "generic-printer-web".into(),
+            server_header: Some("srv".into()),
+            title: Some("Front Desk".into()),
+            ..fast()
+        },
+        PasswordPolicy::Plain,
+    )
+    .await;
+    let reply = exchange(h.addr, b"GET / HTTP/1.1\r\nConnection: close\r\n\r\n").await;
+    assert!(reply.contains("\r\nServer: srv\r\n"), "{reply}");
+    assert!(reply.contains("<title>Front Desk</title>"), "{reply}");
+    assert!(!reply.contains("Printer Status"));
+    h.stop().await;
+}

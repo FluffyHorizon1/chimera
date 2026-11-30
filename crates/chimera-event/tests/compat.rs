@@ -19,8 +19,9 @@ use chimera_event::timestamp::parse_rfc3339;
 use chimera_event::{
     AuthAttempt, CapturedText, EndReason, Endpoint, Environment, Event, EventBody, HttpBody,
     HttpHeader, HttpRequest, HttpSummary, KINDS, ParseError, PasswordCapture, PasswordMode,
-    RawCapture, RejectReason, SensorInfo, SessionEnd, SessionRejected, SessionStart, Signature,
-    SignatureAlg, TelnetCommand, TelnetFingerprint, TelnetOption, Transport, json_schema,
+    RawCapture, RejectReason, SensorHealth, SensorInfo, SessionEnd, SessionRejected, SessionStart,
+    Signature, SignatureAlg, TelnetCommand, TelnetFingerprint, TelnetOption, Transport,
+    json_schema,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -112,6 +113,7 @@ fn session_end(reason: EndReason, full: bool) -> SessionEnd {
             options_truncated: true,
         }),
         http: full.then_some(HttpSummary { requests: 2 }),
+        events_dropped_oversized: None,
     }
 }
 
@@ -207,41 +209,68 @@ fn cases() -> Vec<(&'static str, Event)> {
         body: None,
         status: 404,
     }));
+    // Records added after the first release go last, so every earlier record keeps its event_id, seq and bytes;
+    // they are grouped with their kind below.
+    // #86 (agreed, additive): a session.end reporting oversized drops.
+    bodies.push(EventBody::SessionEnd(SessionEnd {
+        events_dropped_oversized: std::num::NonZeroU32::new(2),
+        ..session_end(EndReason::ClientClosed, false)
+    }));
+    // #123 (agreed, field rev 1; additive kind): sensor-wide health reports, every counter, then a single one.
+    bodies.push(EventBody::SensorHealth(SensorHealth {
+        events_dropped_queue_full: std::num::NonZeroU32::new(3),
+        events_dropped_daily_cap: std::num::NonZeroU32::new(1),
+        events_dropped_error: std::num::NonZeroU32::new(2),
+        events_dropped_oversized_unreported: std::num::NonZeroU32::new(u32::MAX),
+        events_dropped_budget: std::num::NonZeroU32::new(17),
+    }));
+    bodies.push(EventBody::SensorHealth(SensorHealth {
+        events_dropped_oversized_unreported: std::num::NonZeroU32::new(1),
+        ..SensorHealth::default()
+    }));
 
     let ts = parse_rfc3339("2026-11-28T18:45:26.014Z").unwrap();
     let session = Uuid::parse_str("01a22379-f95c-710a-8918-45bbf10579c0").unwrap();
-    bodies
+    let mut out = bodies
         .into_iter()
         .enumerate()
         .map(|(i, body)| {
             // Alternate the optional and enumerated envelope fields across records.
             let production = i % 2 == 1;
-            let mut event = Event::new(
-                "scs".into(),
-                sensor(
-                    if production {
-                        Environment::Production
-                    } else {
-                        Environment::Lab
-                    },
-                    (i % 3 != 2).then_some("lab-sensor-01"),
-                ),
-                session,
-                i as u32,
-                Endpoint {
-                    ip: if i % 4 == 3 {
-                        IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7))
-                    } else {
-                        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))
-                    },
-                    port: 51234,
+            let sensor = sensor(
+                if production {
+                    Environment::Production
+                } else {
+                    Environment::Lab
                 },
-                Endpoint {
-                    ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
-                    port: 2323,
-                },
-                body,
+                (i % 3 != 2).then_some("lab-sensor-01"),
             );
+            let mut event = match body {
+                // Sensor-wide: no connection and no decoy (#123).
+                EventBody::SensorHealth(health) => {
+                    Event::sensor_health("scs".into(), sensor, session, i as u32, health).unwrap()
+                }
+                body => Event::new(
+                    "scs".into(),
+                    sensor,
+                    session,
+                    i as u32,
+                    Endpoint {
+                        ip: if i % 4 == 3 {
+                            IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7))
+                        } else {
+                            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))
+                        },
+                        port: 51234,
+                    },
+                    Endpoint {
+                        ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
+                        port: 2323,
+                    },
+                    body,
+                )
+                .unwrap(),
+            };
             event.event_id =
                 Uuid::parse_str(&format!("01a22379-f97e-70d0-aba1-66dd24317{i:03x}")).unwrap();
             event.ts = ts;
@@ -254,7 +283,10 @@ fn cases() -> Vec<(&'static str, Event)> {
             let kind = KINDS.iter().copied().find(|k| *k == event.kind()).unwrap();
             (kind, event)
         })
-        .collect()
+        .collect::<Vec<_>>();
+    // Stable: within a kind, records keep their order, so appended records come last in their file.
+    out.sort_by_key(|(kind, _)| KINDS.iter().position(|k| k == kind));
+    out
 }
 
 fn generated() -> BTreeMap<&'static str, String> {

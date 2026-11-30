@@ -178,5 +178,6 @@ mod mod_common {
                 transport: Transport::Tcp,
             }),
         )
+        .unwrap()
     }
 }

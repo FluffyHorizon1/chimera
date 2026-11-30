@@ -39,7 +39,9 @@ pub const SCHEMA: &str = SCHEMA_VERSION;
 pub const JSON_SCHEMA_ID: &str =
     "https://github.com/FluffyHorizon1/chimera/blob/main/schemas/chimera.event.v1.schema.json";
 
+pub mod fs_perm;
 pub mod identity;
+pub mod metrics;
 pub mod siem_mapping;
 pub mod signing;
 pub mod timestamp;
@@ -51,7 +53,16 @@ pub const KINDS: &[&str] = &[
     "auth.attempt",
     "session.end",
     "http.request",
+    "sensor.health",
 ];
+
+/// `sensor.decoy` and `sensor.profile` of a sensor-wide event ([`SensorHealth`]), which no decoy produced. Reserved:
+/// no decoy event may use it (see [`Event::check_envelope`]).
+pub const SENSOR_WIDE: &str = "sensor";
+
+/// Field revision of the `sensor.health` counter set ([`SensorHealth`]), agreed with the SIEM (#123): the five
+/// `events_dropped_*` counters, each an integer from 1 to 2^32-1, absent when 0, saturating.
+pub const SENSOR_HEALTH_FIELD_REV: u32 = 1;
 
 /// SecureSeaHorse agent-protocol message type that carries `chimera.event/1` records to the SIEM
 /// (`MSG_DECEPTION`, reserved in FluffyHorizon1/SecureSeaHorseSIEM#28; `0x0C` is the SIEM's `MSG_LOG_BATCH`).
@@ -256,6 +267,9 @@ pub enum ParseError {
     /// A `chimera.event/1` record with a `kind` this crate version does not know (a newer producer added it).
     /// Under the compatibility rule this is not fatal: consumers skip the record (and should count it).
     UnknownKind(String),
+    /// A well-formed record whose envelope does not fit its kind ([`Event::check_envelope`]), for example a
+    /// `sensor.health` with connection addresses or a decoy event using the reserved [`SENSOR_WIDE`] name.
+    Envelope(EnvelopeError),
 }
 
 impl std::fmt::Display for ParseError {
@@ -267,6 +281,7 @@ impl std::fmt::Display for ParseError {
                 "unsupported event schema {s:?}, expected {SCHEMA_VERSION:?}"
             ),
             Self::UnknownKind(k) => write!(f, "unknown event kind {k:?} in {SCHEMA_VERSION}"),
+            Self::Envelope(e) => write!(f, "invalid event envelope: {e}"),
         }
     }
 }
@@ -275,10 +290,43 @@ impl std::error::Error for ParseError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Invalid(e) => Some(e),
+            Self::Envelope(e) => Some(e),
             Self::UnsupportedSchema(_) | Self::UnknownKind(_) => None,
         }
     }
 }
+
+/// Why an event's envelope does not fit its kind (#123, agreed with the SIEM). A `sensor.health` is sensor-wide:
+/// `src` and `dst` are exactly `0.0.0.0:0`, `sensor.decoy` and `sensor.profile` are exactly [`SENSOR_WIDE`], and
+/// at least one counter is present. Every other kind comes from a decoy and never uses [`SENSOR_WIDE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvelopeError {
+    /// A decoy event (any kind but `sensor.health`) with `sensor.decoy` or `sensor.profile` set to [`SENSOR_WIDE`].
+    ReservedDecoyName,
+    /// A `sensor.health` whose `sensor.decoy` or `sensor.profile` is not [`SENSOR_WIDE`].
+    HealthWithDecoyProvenance,
+    /// A `sensor.health` whose `src` or `dst` is not `0.0.0.0:0`.
+    HealthWithAddress,
+    /// A `sensor.health` with no counter.
+    EmptyHealth,
+}
+
+impl std::fmt::Display for EnvelopeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ReservedDecoyName => {
+                "sensor.decoy and sensor.profile \"sensor\" are reserved for sensor.health"
+            }
+            Self::HealthWithDecoyProvenance => {
+                "sensor.health must have sensor.decoy and sensor.profile \"sensor\""
+            }
+            Self::HealthWithAddress => "sensor.health must have src and dst 0.0.0.0:0",
+            Self::EmptyHealth => "sensor.health must carry at least one counter",
+        })
+    }
+}
+
+impl std::error::Error for EnvelopeError {}
 
 /// Where an event was produced. Only `production` events are eligible as training data; `lab` covers development,
 /// tests, CI and demonstrations, so that synthetic traffic can never be mistaken for real attacker behaviour. The SIEM
@@ -337,6 +385,14 @@ pub struct Endpoint {
     pub port: u16,
 }
 
+impl Endpoint {
+    /// `0.0.0.0:0`: `src` and `dst` of a sensor-wide event, which involves no connection.
+    pub const UNSPECIFIED: Self = Self {
+        ip: IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+        port: 0,
+    };
+}
+
 impl From<SocketAddr> for Endpoint {
     fn from(addr: SocketAddr) -> Self {
         Self {
@@ -360,6 +416,16 @@ impl From<SocketAddr> for Endpoint {
             "required": ["sensor"]
         },
         "then": {"required": ["sig"]}
+    }, {
+        "if": {"properties": {"kind": {"const": "sensor.health"}}, "required": ["kind"]},
+        "then": {"properties": {
+            "src": {"properties": {"ip": {"const": "0.0.0.0"}, "port": {"const": 0}}},
+            "dst": {"properties": {"ip": {"const": "0.0.0.0"}, "port": {"const": 0}}},
+            "sensor": {"properties": {"decoy": {"const": "sensor"}, "profile": {"const": "sensor"}}}
+        }},
+        "else": {"properties": {
+            "sensor": {"properties": {"decoy": {"not": {"const": "sensor"}}, "profile": {"not": {"const": "sensor"}}}}
+        }}
     }])
 )]
 pub struct Event {
@@ -399,8 +465,76 @@ pub struct Event {
 }
 
 impl Event {
-    /// Build an unsigned event stamped with the current time (millisecond precision) and a fresh identifier.
+    /// Build an unsigned decoy event stamped with the current time (millisecond precision) and a fresh identifier.
+    ///
+    /// Decoy events only: a [`EventBody::SensorHealth`] body is refused (build it with [`Event::sensor_health`]), as
+    /// is a `sensor.decoy` or `sensor.profile` of [`SENSOR_WIDE`] ([`Event::check_envelope`]).
     pub fn new(
+        tenant: String,
+        sensor: SensorInfo,
+        session_id: Uuid,
+        seq: u32,
+        src: Endpoint,
+        dst: Endpoint,
+        body: EventBody,
+    ) -> Result<Self, EnvelopeError> {
+        if matches!(body, EventBody::SensorHealth(_)) {
+            return Err(EnvelopeError::HealthWithDecoyProvenance);
+        }
+        let event = Self::build(tenant, sensor, session_id, seq, src, dst, body);
+        event.check_envelope()?;
+        Ok(event)
+    }
+
+    /// Build an unsigned sensor-wide `sensor.health` event (#123): `src` and `dst` are `0.0.0.0:0` and
+    /// `sensor.decoy` and `sensor.profile` are [`SENSOR_WIDE`], whatever `sensor` held. `session_id` identifies the
+    /// sensor run and `seq` counts its reports from 0. A report without any counter is refused.
+    pub fn sensor_health(
+        tenant: String,
+        mut sensor: SensorInfo,
+        session_id: Uuid,
+        seq: u32,
+        body: SensorHealth,
+    ) -> Result<Self, EnvelopeError> {
+        SENSOR_WIDE.clone_into(&mut sensor.decoy);
+        SENSOR_WIDE.clone_into(&mut sensor.profile);
+        let event = Self::build(
+            tenant,
+            sensor,
+            session_id,
+            seq,
+            Endpoint::UNSPECIFIED,
+            Endpoint::UNSPECIFIED,
+            EventBody::SensorHealth(body),
+        );
+        event.check_envelope()?;
+        Ok(event)
+    }
+
+    /// Check that the envelope fits the kind (agreed with the SIEM in #123). [`Event::from_json`] applies it, so a
+    /// record that fails it is never accepted.
+    pub fn check_envelope(&self) -> Result<(), EnvelopeError> {
+        let wide = |s: &str| s == SENSOR_WIDE;
+        match &self.body {
+            EventBody::SensorHealth(health) => {
+                if !wide(&self.sensor.decoy) || !wide(&self.sensor.profile) {
+                    Err(EnvelopeError::HealthWithDecoyProvenance)
+                } else if self.src != Endpoint::UNSPECIFIED || self.dst != Endpoint::UNSPECIFIED {
+                    Err(EnvelopeError::HealthWithAddress)
+                } else if health.is_empty() {
+                    Err(EnvelopeError::EmptyHealth)
+                } else {
+                    Ok(())
+                }
+            }
+            _ if wide(&self.sensor.decoy) || wide(&self.sensor.profile) => {
+                Err(EnvelopeError::ReservedDecoyName)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn build(
         tenant: String,
         sensor: SensorInfo,
         session_id: Uuid,
@@ -434,10 +568,13 @@ impl Event {
     /// Unknown fields are ignored (see the crate-level forward-compatibility policy). A `schema` other than
     /// [`SCHEMA_VERSION`] is [`ParseError::UnsupportedSchema`], a `chimera.event/1` record with a `kind` this crate does
     /// not know is [`ParseError::UnknownKind`] (skip it), and anything else that does not fit is
-    /// [`ParseError::Invalid`].
+    /// [`ParseError::Invalid`]. A record whose envelope does not fit its kind is [`ParseError::Envelope`].
     pub fn from_json(line: &str) -> Result<Self, ParseError> {
         match serde_json::from_str::<Self>(line) {
-            Ok(event) if event.is_supported() => Ok(event),
+            Ok(event) if event.is_supported() => match event.check_envelope() {
+                Ok(()) => Ok(event),
+                Err(e) => Err(ParseError::Envelope(e)),
+            },
             Ok(event) => Err(ParseError::UnsupportedSchema(event.schema)),
             Err(e) => Err(classify(line).unwrap_or(ParseError::Invalid(e))),
         }
@@ -766,6 +903,10 @@ pub enum EventBody {
     /// One HTTP request received by an HTTP decoy, and the status it was answered with.
     #[serde(rename = "http.request")]
     HttpRequest(HttpRequest),
+    /// Sensor-wide health counters, not tied to any connection (#123, agreed with the SIEM, field rev 1). Never
+    /// produced by a decoy: see [`Event::sensor_health`].
+    #[serde(rename = "sensor.health")]
+    SensorHealth(SensorHealth),
 }
 
 impl EventBody {
@@ -776,6 +917,7 @@ impl EventBody {
             Self::AuthAttempt(_) => "auth.attempt",
             Self::SessionEnd(_) => "session.end",
             Self::HttpRequest(_) => "http.request",
+            Self::SensorHealth(_) => "sensor.health",
         }
     }
 }
@@ -1024,6 +1166,63 @@ pub struct SessionEnd {
     /// Present for HTTP sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http: Option<HttpSummary>,
+    /// Events of this session the sensor dropped because their signed line exceeded the 64 KiB per-event limit
+    /// (#71), agreed with the SIEM side (#86) as an informational counter with no severity effect. Only on
+    /// `session.end`. An integer from 1 to 4294967295 (2^32-1): absent when no event was dropped (never 0), and
+    /// saturating at 2^32-1 (never wrapping). Set by the spool writer, which drops oversized events whole (never
+    /// truncated), so the SIEM sees the loss without the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 4_294_967_295u32))]
+    pub events_dropped_oversized: Option<std::num::NonZeroU32>,
+}
+
+/// A sensor-wide health report of events the sensor lost that no `session.end` can report, so that the loss is
+/// visible in the event stream (#123; agreed with the SIEM, counter set field rev 1, [`SENSOR_HEALTH_FIELD_REV`]).
+/// A sensor-health signal, not a security one: the SIEM maps it to `low` in its health view and never uses it for
+/// severity, correlation, alerts or response.
+///
+/// Envelope (enforced by [`Event::sensor_health`], [`Event::check_envelope`] and [`Event::from_json`]):
+/// `session_id` identifies one sensor run (a new UUIDv7 at every start) and `seq` counts the run's `sensor.health`
+/// events from 0, so a gap in `seq` shows a lost report. `src` and `dst` are exactly `0.0.0.0:0` (no connection is
+/// involved) and `sensor.decoy` and `sensor.profile` are exactly `sensor`.
+///
+/// Every counter is the number of events lost **since the previous written `sensor.health` of the same run** (or
+/// since the start), an integer from 1 to 4294967295 (2^32-1), absent when 0 and saturating at 2^32-1. A report that
+/// could not be written is not lost: its counts carry forward into the next one. At least one counter is present.
+/// The sensor sends one only when at least one counter is non-zero, at most once per configured interval (60 s or
+/// more), and once more at shutdown.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(extend("minProperties" = 1))]
+pub struct SensorHealth {
+    /// Events dropped because the queue between the decoys and the spool writer was full.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 4_294_967_295u32))]
+    pub events_dropped_queue_full: Option<std::num::NonZeroU32>,
+    /// Events dropped because the day's spool file reached its size cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 4_294_967_295u32))]
+    pub events_dropped_daily_cap: Option<std::num::NonZeroU32>,
+    /// Events dropped because they could not be serialised, signed or written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 4_294_967_295u32))]
+    pub events_dropped_error: Option<std::num::NonZeroU32>,
+    /// Events dropped for exceeding the 64 KiB per-event limit (#71) that no `session.end` reports
+    /// (`events_dropped_oversized`, #86): the `session.end` was itself lost, or too many sessions had unreported
+    /// drops at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 4_294_967_295u32))]
+    pub events_dropped_oversized_unreported: Option<std::num::NonZeroU32>,
+    /// Events dropped because their source's event budget was exhausted (#16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 4_294_967_295u32))]
+    pub events_dropped_budget: Option<std::num::NonZeroU32>,
+}
+
+impl SensorHealth {
+    /// Whether every counter is absent (such a report is never sent).
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// HTTP part of a session summary.
@@ -1183,6 +1382,7 @@ mod tests {
                 success: false,
             }),
         )
+        .unwrap()
     }
 
     #[test]
@@ -1262,8 +1462,10 @@ mod tests {
                     options_truncated: false,
                 }),
                 http: None,
+                events_dropped_oversized: None,
             }),
-        );
+        )
+        .unwrap();
         let line = serde_json::to_string(&event).unwrap();
         let back: Event = serde_json::from_str(&line).unwrap();
         assert_eq!(back, event);

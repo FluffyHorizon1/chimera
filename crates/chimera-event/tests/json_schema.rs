@@ -9,12 +9,14 @@ use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
+use std::num::NonZeroU32;
+
 use chimera_event::{
-    AuthAttempt, CapturedText, EndReason, Endpoint, Environment, Event, EventBody, HttpBody,
-    HttpHeader, HttpRequest, HttpSummary, JSON_SCHEMA_ID, KINDS, MAX_EVENT_BYTES, MSG_DECEPTION,
-    ParseError, PasswordCapture, PasswordMode, RawCapture, RejectReason, SensorInfo, SessionEnd,
-    SessionRejected, SessionStart, TelnetCommand, TelnetFingerprint, TelnetOption, Transport,
-    json_schema,
+    AuthAttempt, CapturedText, EndReason, Endpoint, EnvelopeError, Environment, Event, EventBody,
+    HttpBody, HttpHeader, HttpRequest, HttpSummary, JSON_SCHEMA_ID, KINDS, MAX_EVENT_BYTES,
+    MSG_DECEPTION, ParseError, PasswordCapture, PasswordMode, RawCapture, RejectReason,
+    SENSOR_HEALTH_FIELD_REV, SENSOR_WIDE, SensorHealth, SensorInfo, SessionEnd, SessionRejected,
+    SessionStart, TelnetCommand, TelnetFingerprint, TelnetOption, Transport, json_schema,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -225,6 +227,7 @@ fn built_events() -> Vec<Event> {
                 options_truncated: true,
             }),
             http: Some(HttpSummary { requests: 1 }),
+            events_dropped_oversized: std::num::NonZeroU32::new(u32::MAX),
         }),
         EventBody::HttpRequest(HttpRequest {
             request: 1,
@@ -269,6 +272,7 @@ fn built_events() -> Vec<Event> {
             },
             telnet: None,
             http: None,
+            events_dropped_oversized: None,
         }));
     }
     for mode in [
@@ -302,6 +306,7 @@ fn built_events() -> Vec<Event> {
                 endpoint(1, 2323),
                 body,
             )
+            .expect("a valid decoy event")
         })
         .collect()
 }
@@ -657,4 +662,263 @@ fn signature_test_vectors_validate() {
             .check(&serde_json::from_str(line).unwrap())
             .unwrap_or_else(|e| panic!("vector {name}: {e}"));
     }
+}
+
+/// #86 as agreed with the SIEM: `events_dropped_oversized` is an integer from 1 to 2^32-1 on `session.end` only;
+/// 0 is never emitted (absent instead), and both the schema and the reader refuse 0 and 2^32.
+#[test]
+fn events_dropped_oversized_is_1_to_u32_max_and_absent_when_0() {
+    let v = Validator::new();
+    let with = |n: Value| {
+        let mut e = session_end_example();
+        e.as_object_mut().unwrap().remove("sig");
+        e["sensor"]["environment"] = "lab".into();
+        e["data"]["events_dropped_oversized"] = n;
+        e
+    };
+    for ok in [json!(1), json!(2), json!(4_294_967_295u64)] {
+        let e = with(ok.clone());
+        v.check(&e).unwrap_or_else(|err| panic!("{ok}: {err}"));
+        let parsed = Event::from_json(&e.to_string()).unwrap();
+        let EventBody::SessionEnd(end) = &parsed.body else {
+            panic!()
+        };
+        assert_eq!(
+            end.events_dropped_oversized.map(|n| u64::from(n.get())),
+            ok.as_u64()
+        );
+    }
+    for bad in [json!(0), json!(4_294_967_296u64), json!(-1), json!(1.5)] {
+        let e = with(bad.clone());
+        assert!(v.check(&e).is_err(), "schema must reject {bad}");
+        assert!(
+            Event::from_json(&e.to_string()).is_err(),
+            "reader must reject {bad}"
+        );
+    }
+    // None serialises as absent, never as 0.
+    for event in built_events() {
+        let value = serde_json::to_value(&event).unwrap();
+        let present = value["data"].get("events_dropped_oversized");
+        match &event.body {
+            EventBody::SessionEnd(end) => match end.events_dropped_oversized {
+                None => assert!(present.is_none(), "{value}"),
+                Some(n) => assert_eq!(present.unwrap(), n.get()),
+            },
+            _ => assert!(present.is_none(), "only on session.end: {value}"),
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// sensor.health as agreed with the SIEM (#123): every condition holds in the schema and in strict parsing.
+// ------------------------------------------------------------------------------------------------------------------
+
+fn example(kind: &str) -> Value {
+    read_json(&schemas_dir().join("examples").join(format!("{kind}.json")))
+}
+
+/// Both the JSON Schema and `Event::from_json` accept `v`.
+fn accepted(validator: &Validator, v: &Value) {
+    validator
+        .check(v)
+        .unwrap_or_else(|e| panic!("schema rejects {v}: {e}"));
+    Event::from_json(&v.to_string()).unwrap_or_else(|e| panic!("parse rejects {v}: {e}"));
+}
+
+/// Both the JSON Schema and `Event::from_json` reject `v`; returns the parse error.
+fn rejected(validator: &Validator, v: &Value) -> ParseError {
+    assert!(validator.check(v).is_err(), "schema accepts {v}");
+    match Event::from_json(&v.to_string()) {
+        Ok(_) => panic!("parse accepts {v}"),
+        Err(e) => e,
+    }
+}
+
+/// Condition 1: each counter is a JSON integer from 1 to 2^32-1; 0 (never sent) and anything else fail.
+#[test]
+fn sensor_health_counters_are_integers_from_1_to_u32_max() {
+    let validator = Validator::new();
+    for field in [
+        "events_dropped_queue_full",
+        "events_dropped_daily_cap",
+        "events_dropped_error",
+        "events_dropped_oversized_unreported",
+        "events_dropped_budget",
+    ] {
+        for ok in [json!(1), json!(4_294_967_295u64)] {
+            let mut v = example("sensor.health");
+            v["data"] = json!({ field: ok });
+            accepted(&validator, &v);
+        }
+        for bad in [
+            json!(0),
+            json!(-1),
+            json!(4_294_967_296u64),
+            json!(1.5),
+            json!("1"),
+        ] {
+            let mut v = example("sensor.health");
+            v["data"] = json!({ field: bad });
+            assert!(
+                matches!(rejected(&validator, &v), ParseError::Invalid(_)),
+                "{field} = {bad}"
+            );
+        }
+        // `null` is not a count either (optional fields are absent, never null).
+        let mut v = example("sensor.health");
+        v["data"] = json!({ field: null });
+        rejected(&validator, &v);
+    }
+}
+
+/// Condition 2: a report carries at least one counter, and the counter set is field rev 1.
+#[test]
+fn sensor_health_without_any_counter_is_refused_everywhere() {
+    let validator = Validator::new();
+    let mut v = example("sensor.health");
+    v["data"] = json!({});
+    assert!(matches!(
+        rejected(&validator, &v),
+        ParseError::Envelope(EnvelopeError::EmptyHealth)
+    ));
+    let built = Event::sensor_health(
+        "scs".into(),
+        sensor(),
+        Uuid::now_v7(),
+        0,
+        SensorHealth::default(),
+    );
+    assert_eq!(built.unwrap_err(), EnvelopeError::EmptyHealth);
+    assert_eq!(SENSOR_HEALTH_FIELD_REV, 1);
+}
+
+/// Condition 3, health side: the envelope is exactly `0.0.0.0:0` both ways and decoy = profile = `sensor`.
+#[test]
+fn sensor_health_envelope_is_exact() {
+    let validator = Validator::new();
+    accepted(&validator, &example("sensor.health"));
+    let cases: [(&str, Value, EnvelopeError); 7] = [
+        (
+            "/src/ip",
+            json!("203.0.113.7"),
+            EnvelopeError::HealthWithAddress,
+        ),
+        ("/src/port", json!(1), EnvelopeError::HealthWithAddress),
+        ("/dst/ip", json!("::"), EnvelopeError::HealthWithAddress),
+        ("/dst/port", json!(2323), EnvelopeError::HealthWithAddress),
+        (
+            "/sensor/decoy",
+            json!("telnet"),
+            EnvelopeError::HealthWithDecoyProvenance,
+        ),
+        (
+            "/sensor/profile",
+            json!("generic-router"),
+            EnvelopeError::HealthWithDecoyProvenance,
+        ),
+        (
+            "/sensor/decoy",
+            json!("Sensor"),
+            EnvelopeError::HealthWithDecoyProvenance,
+        ),
+    ];
+    for (path, value, want) in cases {
+        let mut v = example("sensor.health");
+        *v.pointer_mut(path).unwrap() = value;
+        assert_eq!(
+            match rejected(&validator, &v) {
+                ParseError::Envelope(e) => e,
+                other => panic!("{path}: {other}"),
+            },
+            want,
+            "{path}"
+        );
+    }
+    // The constructor forces the envelope, whatever provenance it is given.
+    let e = Event::sensor_health(
+        "scs".into(),
+        sensor(),
+        Uuid::now_v7(),
+        0,
+        SensorHealth {
+            events_dropped_error: NonZeroU32::new(1),
+            ..SensorHealth::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        (e.src, e.dst),
+        (Endpoint::UNSPECIFIED, Endpoint::UNSPECIFIED)
+    );
+    assert_eq!(
+        (e.sensor.decoy.as_str(), e.sensor.profile.as_str()),
+        (SENSOR_WIDE, SENSOR_WIDE)
+    );
+    assert_eq!(e.check_envelope(), Ok(()));
+    validator.check(&serde_json::to_value(&e).unwrap()).unwrap();
+}
+
+/// Condition 3, decoy side: no decoy event is a `sensor.health`, and none uses the reserved name.
+#[test]
+fn decoy_events_never_use_the_sensor_wide_envelope() {
+    let validator = Validator::new();
+    let health = SensorHealth {
+        events_dropped_budget: NonZeroU32::new(2),
+        ..SensorHealth::default()
+    };
+    let new = |sensor: SensorInfo, body: EventBody| {
+        Event::new(
+            "scs".into(),
+            sensor,
+            Uuid::now_v7(),
+            0,
+            endpoint(7, 51234),
+            endpoint(1, 2323),
+            body,
+        )
+    };
+    let start = || {
+        EventBody::SessionStart(SessionStart {
+            transport: Transport::Tcp,
+        })
+    };
+    // A decoy cannot build a sensor.health, even with the sensor-wide envelope values.
+    assert!(new(sensor(), EventBody::SensorHealth(health.clone())).is_err());
+    let mut wide = sensor();
+    wide.decoy = SENSOR_WIDE.into();
+    wide.profile = SENSOR_WIDE.into();
+    assert!(new(wide, EventBody::SensorHealth(health)).is_err());
+    for (decoy, profile) in [(SENSOR_WIDE, "generic-router"), ("telnet", SENSOR_WIDE)] {
+        let mut s = sensor();
+        s.decoy = decoy.into();
+        s.profile = profile.into();
+        assert_eq!(
+            new(s, start()).unwrap_err(),
+            EnvelopeError::ReservedDecoyName
+        );
+    }
+    assert!(new(sensor(), start()).is_ok());
+    // On the wire, for every decoy kind.
+    for kind in KINDS.iter().filter(|k| **k != "sensor.health") {
+        for field in ["/sensor/decoy", "/sensor/profile"] {
+            let mut v = example(kind);
+            *v.pointer_mut(field).unwrap() = json!(SENSOR_WIDE);
+            assert!(
+                matches!(
+                    rejected(&validator, &v),
+                    ParseError::Envelope(EnvelopeError::ReservedDecoyName)
+                ),
+                "{kind} {field}"
+            );
+        }
+        accepted(&validator, &example(kind));
+    }
+    // A sensor.health body under a decoy's provenance fails as a health record.
+    let mut v = example("sensor.health");
+    v["sensor"]["decoy"] = json!("telnet");
+    v["sensor"]["profile"] = json!("generic-router");
+    v["src"] = json!({"ip": "203.0.113.7", "port": 51234});
+    v["dst"] = json!({"ip": "198.51.100.2", "port": 2323});
+    assert!(matches!(rejected(&validator, &v), ParseError::Envelope(_)));
 }

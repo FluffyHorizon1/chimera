@@ -96,19 +96,68 @@ fn generate() -> Result<Uuid> {
 pub(crate) fn prepare_dir(dir: &Path) -> Result<()> {
     let shown = dir.display();
     let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder
-        .create(dir)
-        .with_context(|| format!("creating sensor.state_dir {shown}"))?;
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        builder
+            .recursive(true)
+            .create(parent)
+            .with_context(|| format!("creating the parent of sensor.state_dir {shown}"))?;
+    }
+    // Created here (not by a concurrent start, nor earlier): only then is it restricted below, once.
+    let created = match builder.recursive(false).create(dir) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(e) => return Err(e).with_context(|| format!("creating sensor.state_dir {shown}")),
+    };
     let meta =
         std::fs::metadata(dir).with_context(|| format!("reading sensor.state_dir {shown}"))?;
     ensure!(meta.is_dir(), "sensor.state_dir {shown} is not a directory");
-    check_unsafe(dir, &meta).map_err(anyhow::Error::new)
+    check_unsafe(dir, &meta).map_err(anyhow::Error::new)?;
+    // A new directory is owner-only from the start on Windows too (Unix: the mode above).
+    if created {
+        chimera_event::fs_perm::restrict_dir(dir)
+            .with_context(|| format!("restricting access to sensor.state_dir {shown}"))?;
+    }
+    Ok(())
+}
+
+/// Without `[spool] share_with_group` (#80): make an existing state directory owner-only again. On Unix the
+/// directory becomes `0700` and `sensor-id` `0600` (a directory other users can write is refused earlier, never
+/// repaired, because its contents can no longer be trusted); on Windows the directory gets an owner-only access
+/// control list that everything in it inherits ([`chimera_event::fs_perm::restrict_dir`]). Key files keep their own
+/// owner-only checks.
+pub fn enforce_owner_only(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let fix = |p: &Path, mode: u32| -> Result<()> {
+            let current = std::fs::metadata(p)
+                .with_context(|| format!("reading {}", p.display()))?
+                .permissions()
+                .mode()
+                & 0o777;
+            if current & 0o077 != 0 {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode))
+                    .with_context(|| format!("setting mode {mode:04o} on {}", p.display()))?;
+                tracing::info!(path = %p.display(), from = format!("{current:04o}"), to = format!("{mode:04o}"),
+                    "state: restricted permissions to the owner");
+            }
+            Ok(())
+        };
+        fix(dir, 0o700)?;
+        let id = sensor_id_path(dir);
+        if id.exists() {
+            fix(&id, 0o600)?;
+        }
+    }
+    #[cfg(not(unix))]
+    chimera_event::fs_perm::restrict_dir(dir)
+        .with_context(|| format!("restricting access to sensor.state_dir {}", dir.display()))?;
+    Ok(())
 }
 
 /// Write `id` to a temporary file, flush it, and link it into place as `sensor-id`. `Ok(false)` if the file already
@@ -175,7 +224,8 @@ pub(crate) fn sync_dir(_dir: &Path) -> Result<()> {
 
 /// With `[spool] share_with_group` (#17): make the state directory (`0750`) and `sensor-id` (`0640`) readable by the
 /// sensor account's group, so a shipper in that group can derive its `device_id` (#74). Every other file in the
-/// directory (the signing key) keeps its own owner-only mode. A no-op off Unix.
+/// directory (the signing key) keeps its own owner-only mode. A no-op off Unix: on Windows the directory then keeps
+/// the access control list the operator gives it (docs/DEPLOYMENT.md).
 pub fn share_with_group(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {

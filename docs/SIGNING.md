@@ -15,8 +15,10 @@ against a key enrolled for that event's `sensor.sensor_id` and `tenant`.
   key from the operating system's random number generator and stores it in `<state_dir>/signing-key`
   (`[sensor] state_dir`, default `state`), next to `sensor-id`.
 - **Storage.** The file is created owner-only (`0600`, in a `0700` directory) with an atomic, no-clobber write. On
-  Unix a key file that any group or other user can read or write is refused (`chmod 600` fixes it). On Windows,
-  restrict the state directory's ACL to the service account. Run the sensor as an unprivileged user.
+  Unix a key file that any group or other user can read or write is refused (`chmod 600` fixes it). On Windows the
+  state directory gets an owner-only access control list at every start, which the key inherits (unless
+  `[spool] share_with_group = true`, when the operator's ACL is kept; see
+  [DEPLOYMENT.md](DEPLOYMENT.md#storage-permissions-on-every-platform-80-21)). Run the sensor as an unprivileged user.
 - **Binding.** The file records the `sensor_id` it belongs to. A key file from another sensor, or one left over after
   the identity was reset, stops the sensor; so does a corrupt file. Neither is ever replaced automatically.
 - **Handling.** The private key is never printed, logged or written to events. In memory it is held only by the
@@ -70,7 +72,8 @@ does not know.
    ```
 
    creates `<state_dir>/signing-key.next` and prints its enrolment record (`"status":"pending"`). The running sensor
-   keeps signing with the active key. Running `rotate` again prints the same pending key.
+   keeps signing with the active key. Running `rotate` again prints the same pending key, unless it has expired (see
+   [Pending-key age limit](#pending-key-age-limit-79)).
 
 2. **Enrol the new key** at the SIEM as above, *alongside* the old one. Both are now accepted.
 
@@ -92,6 +95,26 @@ does not know.
      (`[spool] unshipped_max_days`), after which no older record can arrive.
 
    `chimera-sensor verify --public-key <old key> FILE...` checks old spool files against a retired key.
+
+### Pending-key age limit (#79)
+
+A pending key must be activated within **7 days** of `rotate` creating it. The file records when it was created
+(a `created_at=` line in UTC); for a pending key created by an older version, which has no such line, the file's
+modification time is used instead.
+
+- **`signing-key activate`** refuses a pending key older than 7 days, with an error naming the file, its `key_id`
+  and its age. Nothing changes: the active key stays in use.
+- **`signing-key rotate`** replaces an expired pending key with a new one and prints that it did so. Enrol the new
+  key, remove the expired `key_id` from the SIEM's enrolment (it never signed anything), then activate.
+- **At start-up** the sensor logs a warning if the pending key has expired. `signing-key show` and `check-config`
+  warn too. The sensor keeps signing with the active key.
+- A `created_at` more than one day in the future (a clock error or an edited file) also counts as expired, so a
+  pending key can never stay usable indefinitely. A malformed `created_at` makes the file corrupt, like any other
+  bad line, and the sensor stops until it is fixed or removed.
+- To abandon a rotation, delete `signing-key.next` and remove its `key_id` from the SIEM.
+- **Downgrade.** Binaries from before #79 reject a key file that carries a `created_at=` line (`unexpected content
+  after the seed`). After a rotation — and after `activate`, which keeps the line on the new active key — remove
+  that line by hand from `signing-key` and/or `signing-key.next` before running an older binary.
 
 Rotate on a schedule chosen by the deployment owner, when an operator with access to the state directory leaves, and
 whenever the key may have been exposed (then follow revocation instead).

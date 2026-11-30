@@ -15,8 +15,8 @@ use std::sync::Arc;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use chimera_event::{
-    AuthAttempt, CapturedText, EndReason, Endpoint, Event, EventBody, HttpBody, HttpHeader,
-    HttpRequest, HttpSummary, SensorInfo, SessionEnd, SessionStart, Transport,
+    AuthAttempt, CapturedText, EndReason, Endpoint, EventBody, HttpBody, HttpHeader, HttpRequest,
+    HttpSummary, SensorInfo, SessionEnd, SessionStart, Transport,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -434,7 +434,7 @@ impl HttpDecoy {
             config.max_sessions,
             config.max_sessions_per_source,
         );
-        let pages = Pages::new(&config.title);
+        let pages = Pages::new(config.title());
         Self {
             config,
             policy,
@@ -518,17 +518,14 @@ impl<'a> Session<'a> {
     }
 
     fn emit(&mut self, body: EventBody) {
-        let event = Event::new(
-            self.decoy.common.tenant.clone(),
-            self.decoy.common.sensor.clone(),
-            self.id,
-            self.seq,
-            self.src,
-            self.dst,
-            body,
-        );
+        let event = self
+            .decoy
+            .common
+            .event(self.id, self.seq, self.src, self.dst, body);
         self.seq += 1;
-        self.decoy.common.emit(event);
+        if let Some(event) = event {
+            self.decoy.common.emit(event);
+        }
     }
 
     async fn send(&mut self, stream: &mut TcpStream, bytes: &[u8]) -> Step {
@@ -571,6 +568,8 @@ impl<'a> Session<'a> {
             http: Some(HttpSummary {
                 requests: self.requests,
             }),
+            // Filled in by the spool writer (#86).
+            events_dropped_oversized: None,
         };
         self.emit(EventBody::SessionEnd(end));
     }
@@ -635,7 +634,7 @@ impl<'a> Session<'a> {
                         body: &decoy.pages.bad_request,
                         extra: Vec::new(),
                     };
-                    self.send(stream, &render(&resp, &cfg.server_header, false, false))
+                    self.send(stream, &render(&resp, cfg.server_header(), false, false))
                         .await?;
                     return Err(EndReason::ProtocolError);
                 }
@@ -645,7 +644,7 @@ impl<'a> Session<'a> {
                         body: &decoy.pages.too_large,
                         extra: Vec::new(),
                     };
-                    self.send(stream, &render(&resp, &cfg.server_header, false, false))
+                    self.send(stream, &render(&resp, cfg.server_header(), false, false))
                         .await?;
                     return Err(EndReason::ProtocolError);
                 }
@@ -658,7 +657,7 @@ impl<'a> Session<'a> {
                     body: &decoy.pages.bad_request,
                     extra: Vec::new(),
                 };
-                self.send(stream, &render(&resp, &cfg.server_header, false, false))
+                self.send(stream, &render(&resp, cfg.server_header(), false, false))
                     .await?;
                 return Err(EndReason::ProtocolError);
             };
@@ -671,7 +670,7 @@ impl<'a> Session<'a> {
                     body: &decoy.pages.bad_request,
                     extra: Vec::new(),
                 };
-                self.send(stream, &render(&resp, &cfg.server_header, false, false))
+                self.send(stream, &render(&resp, cfg.server_header(), false, false))
                     .await?;
                 return Err(EndReason::ProtocolError);
             };
@@ -708,7 +707,7 @@ impl<'a> Session<'a> {
             let head_only = head.method == b"HEAD";
             self.send(
                 stream,
-                &render(&resp, &cfg.server_header, head_only, keep_alive),
+                &render(&resp, cfg.server_header(), head_only, keep_alive),
             )
             .await?;
 
@@ -733,7 +732,7 @@ impl<'a> Session<'a> {
         let realm = || {
             vec![(
                 "WWW-Authenticate",
-                format!("Basic realm=\"{}\"", decoy.config.title),
+                format!("Basic realm=\"{}\"", decoy.config.title()),
             )]
         };
         let mut creds = Vec::new();

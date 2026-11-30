@@ -502,6 +502,48 @@
         }
       ]
     },
+    "SensorHealth": {
+      "description": "A sensor-wide health report of events the sensor lost that no `session.end` can report, so that the loss is\nvisible in the event stream (#123; agreed with the SIEM, counter set field rev 1, [`SENSOR_HEALTH_FIELD_REV`]).\nA sensor-health signal, not a security one: the SIEM maps it to `low` in its health view and never uses it for\nseverity, correlation, alerts or response.\n\nEnvelope (enforced by [`Event::sensor_health`], [`Event::check_envelope`] and [`Event::from_json`]):\n`session_id` identifies one sensor run (a new UUIDv7 at every start) and `seq` counts the run's `sensor.health`\nevents from 0, so a gap in `seq` shows a lost report. `src` and `dst` are exactly `0.0.0.0:0` (no connection is\ninvolved) and `sensor.decoy` and `sensor.profile` are exactly `sensor`.\n\nEvery counter is the number of events lost **since the previous written `sensor.health` of the same run** (or\nsince the start), an integer from 1 to 4294967295 (2^32-1), absent when 0 and saturating at 2^32-1. A report that\ncould not be written is not lost: its counts carry forward into the next one. At least one counter is present.\nThe sensor sends one only when at least one counter is non-zero, at most once per configured interval (60 s or\nmore), and once more at shutdown.",
+      "minProperties": 1,
+      "properties": {
+        "events_dropped_budget": {
+          "description": "Events dropped because their source's event budget was exhausted (#16).",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "events_dropped_daily_cap": {
+          "description": "Events dropped because the day's spool file reached its size cap.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "events_dropped_error": {
+          "description": "Events dropped because they could not be serialised, signed or written.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "events_dropped_oversized_unreported": {
+          "description": "Events dropped for exceeding the 64 KiB per-event limit (#71) that no `session.end` reports\n(`events_dropped_oversized`, #86): the `session.end` was itself lost, or too many sessions had unreported\ndrops at once.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "events_dropped_queue_full": {
+          "description": "Events dropped because the queue between the decoys and the spool writer was full.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "SensorInfo": {
       "description": "Provenance: which sensor, deployment, decoy and software version produced the event.\n\nPart of `chimera.event/1` as agreed with the SIEM side in #8.",
       "properties": {
@@ -572,6 +614,13 @@
         "duration_ms": {
           "format": "uint64",
           "minimum": 0,
+          "type": "integer"
+        },
+        "events_dropped_oversized": {
+          "description": "Events of this session the sensor dropped because their signed line exceeded the 64 KiB per-event limit\n(#71), agreed with the SIEM side (#86) as an informational counter with no severity effect. Only on\n`session.end`. An integer from 1 to 4294967295 (2^32-1): absent when no event was dropped (never 0), and\nsaturating at 2^32-1 (never wrapping). Set by the spool writer, which drops oversized events whole (never\ntruncated), so the SIEM sees the loss without the record.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 1,
           "type": "integer"
         },
         "http": {
@@ -760,6 +809,70 @@
           "sig"
         ]
       }
+    },
+    {
+      "else": {
+        "properties": {
+          "sensor": {
+            "properties": {
+              "decoy": {
+                "not": {
+                  "const": "sensor"
+                }
+              },
+              "profile": {
+                "not": {
+                  "const": "sensor"
+                }
+              }
+            }
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "sensor.health"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "properties": {
+          "dst": {
+            "properties": {
+              "ip": {
+                "const": "0.0.0.0"
+              },
+              "port": {
+                "const": 0
+              }
+            }
+          },
+          "sensor": {
+            "properties": {
+              "decoy": {
+                "const": "sensor"
+              },
+              "profile": {
+                "const": "sensor"
+              }
+            }
+          },
+          "src": {
+            "properties": {
+              "ip": {
+                "const": "0.0.0.0"
+              },
+              "port": {
+                "const": 0
+              }
+            }
+          }
+        }
+      }
     }
   ],
   "description": "One Chimera decoy event (chimera.event/1, agreed with the SIEM side in #8).",
@@ -840,6 +953,23 @@
         },
         "kind": {
           "const": "http.request",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Sensor-wide health counters, not tied to any connection (#123, agreed with the SIEM, field rev 1). Never\nproduced by a decoy: see [`Event::sensor_health`].",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/SensorHealth"
+        },
+        "kind": {
+          "const": "sensor.health",
           "type": "string"
         }
       },

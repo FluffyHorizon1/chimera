@@ -49,8 +49,11 @@ Agreed with the SIEM side (#8) and enforced by the sensor since #71:
 - **Dropped, never truncated.** An event over the limit is dropped and counted (`dropped_oversized` in the sensor's
   `stopped` summary, for the metrics endpoint in #25), with a rate-limited warning (at most one a minute, with the
   number dropped) that names the kind, the session and the size, never the content. Cutting a signed line would
-  invalidate its signature, and there is no `chimera.event/1` field to report the drop in the event stream; see
-  the TODO below.
+  invalidate its signature. The session's `session.end` reports the drops in the event stream as
+  `events_dropped_oversized` (**agreed for 0.1.0, field rev 1**; #86, PR #121). Sessions that never emit
+  `session.end` do not report their drops there; those, and other unreportable drops, are counted locally
+  as `oversized_unreported`. The sensor-wide `sensor.health` event (**agreed, counter set field rev 1**; #123) reports
+  those as `events_dropped_oversized_unreported`; it is on by default every 300 s.
 - **Bounded at capture, so drops should not happen.** Each decoy bounds what it puts in an event so that even
   hostile input stays within the limit, using the existing `truncated` flags:
   - `auth.attempt`: credentials are cut at the Telnet line limit (`telnet.max_line_bytes`, at most 4096) or 256
@@ -96,6 +99,10 @@ optional field does not break older consumers of `chimera.event/1`. (`deny_unkno
 it is also incompatible with the flattened `kind`/`data` body.) The JSON Schema allows unknown fields for the same
 reason.
 
+SIEM v5.2 strict parse is tighter: unknown keys are rejected, except for provisional fields that have been
+whitelisted by a field-rev marker, as agreed for #120 (`events_dropped_oversized`, field rev 1). See
+[SIEM_MAPPING.md](SIEM_MAPPING.md).
+
 ### Severity and the SIEM
 
 `chimera.event/1` carries no severity field. Severity is assigned on the SIEM side when an event is mapped to the
@@ -105,7 +112,7 @@ Neither the sensor nor the shipper assigns or implies a severity. When the SIEM 
 event is at most `high` (credential submission and command execution are `high`), never `critical`: `critical` is
 reserved for the SIEM's own escalation of activity across several decoys or devices.
 
-The proposed field-by-field mapping to the SIEM's `CorrEvent`, with categories, severities per kind, deduplication
+The agreed field-by-field mapping to the SIEM's `CorrEvent`, with categories, severities per kind, deduplication
 keys and the fields the SIEM may index or must drop, is in [SIEM_MAPPING.md](SIEM_MAPPING.md) (#12).
 
 ### Golden files (#11)
@@ -380,6 +387,7 @@ raises the alert for the attempt (SecureSeaHorseSIEM#28).
 | `telnet.options` | array of `{command, option}` | Negotiations the client sent, in order. `command` is one of `will`, `wont`, `do`, `dont` or `sb`; `option` is the code (0–255). At most 64 entries. |
 | `telnet.options_truncated` | `true`, optional | The client sent more than 64 negotiations |
 | `http.requests` | integer | HTTP sessions only: complete requests answered |
+| `events_dropped_oversized` | integer, optional | **Agreed for 0.1.0, field rev 1** (#86, PR #121). A sensor-health signal, not a security one. An informational counter: indexed, shown in detail only when non-zero, and never used to change severity or to feed correlation, alerts or response. Valid only on `session.end`, as a JSON integer from 1 to 2^32−1. Absent means 0. An explicit 0, a negative, a float, a string or an out-of-range value fails strict parse and is not coerced. Counts events of this session the sensor dropped because their signed line exceeded the 64 KiB per-event limit (#71); dropped whole, never truncated. Omitted when 0. Set by the spool writer and covered by the signature. Drops that cannot be reported here — the `session.end` itself was dropped, too many sessions had unreported drops at once, or the session never emitted `session.end` (for example a crash or a killed connection) — are only counted on the sensor (`oversized_unreported`). The sensor-wide `sensor.health` event (**agreed, counter set field rev 1**; #123, PRs #128 and #131) reports those as `events_dropped_oversized_unreported`. Additive within `chimera.event/1`: readers that ignore unknown members are unaffected. |
 
 ### `http.request`
 
@@ -433,6 +441,57 @@ log pipelines, such as script tags, template expressions, JNDI lookups and SQL. 
 these events must treat every captured field as untrusted text. It must escape the fields on display and never
 evaluate or interpolate them.
 
+### `sensor.health`
+
+**Agreed with the SIEM (#123, PR #128), counter set field rev 1.** A sensor-wide report of events the sensor lost
+that no `session.end` can report, so that the loss is visible in the event stream and not only in local counters.
+The SIEM whitelists the counter set by revision (as for `events_dropped_oversized`). **On by default** every 300 s
+(`[health] event_interval_secs`, 60 to 86400; a value under 60 is refused; 0 turns it off). Nothing is sent while
+nothing is lost.
+
+It is a sensor-health signal, not a security one. The SIEM maps it as `low`, category `deception.sensor.health`. It
+updates only the per-sensor health view (lab and production, labelled by `environment`) and never feeds correlation,
+alerts, response, or the source-prefix and fingerprint stores. An enrolled-key verification is required to update
+that view, as for every other event (see [SIEM_MAPPING.md](SIEM_MAPPING.md)).
+
+Envelope (exact; enforced when the sensor builds the event, by the JSON Schema and by strict parsing in
+`chimera-event`; any other combination with `kind: sensor.health` fails SIEM v5.2 strict parse):
+
+- `session_id`: one per sensor run (a new UUIDv7 at every start), shared by all of the run's `sensor.health`
+  events. `seq` counts them from 0. The SIEM tracks `seq` per (`tenant`, `sensor_id`, `session_id`): a gap is shown
+  as lost health report(s); a new `session_id` is shown as a sensor restart. Dedup is on `event_id` as usual.
+- `src` and `dst`: exactly `0.0.0.0:0`, because no connection is involved.
+- `sensor.decoy` and `sensor.profile`: exactly `sensor`. This value is reserved: no decoy event uses it (a decoy
+  `profile` of `sensor` is refused by the configuration), and no decoy can emit `sensor.health`. A record that
+  breaks either rule fails validation.
+- Signed like every event (#57).
+
+When it is sent: at most once per `event_interval_secs`, only if at least one counter is non-zero, and once more at
+shutdown after the queue is drained. It is written even when the day's spool file has reached `max_daily_bytes`
+(it is small and at most one per interval), so that size-cap drops are reported too. The SIEM stores at most one
+`sensor.health` per sensor per 60 s; excess reports are counted, flagged as a sensor-health anomaly, and not stored.
+
+`data` must have at least one of the five known counters below: the sensor never sends a report without one, and
+an empty `data`, or one with only unknown members, fails validation and SIEM v5.2 strict parse. Unknown members
+alongside known ones are ignored and noted in the health view, never stored as values.
+
+Each counter is the number of events lost **since the previous written `sensor.health` of the same run** (or since
+the start), a JSON integer from 1 to 2^32−1. Absent means 0 (never sent as 0). An explicit 0, a negative, a float, a
+string or an out-of-range value fails strict parse and is not coerced. The counter saturates at 2^32−1 rather than
+wrapping; the SIEM shows a value of exactly 2^32−1 as saturated (`>= 4294967295`), not as an exact count. Counts are
+summed as deltas, which matches the sensor's carry-forward rule for lost reports:
+
+| Field | Events dropped because |
+| --- | --- |
+| `events_dropped_queue_full` | the queue between the decoys and the spool writer was full |
+| `events_dropped_daily_cap` | the day's spool file reached `spool.max_daily_bytes` |
+| `events_dropped_error` | they could not be serialised, signed or written |
+| `events_dropped_oversized_unreported` | they exceeded 64 KiB (#71) and no `session.end` reports them (`events_dropped_oversized`): the `session.end` was itself lost, too many sessions had unreported drops at once, or the session never ended |
+| `events_dropped_budget` | their source's event budget was exhausted (#16) |
+
+A report that is itself lost (for example it could not be signed) is not repeated as such: its counts are carried
+into the next report, because each report covers everything since the last one that was **written**.
+
 ## Reconciliation with the SIEM-side draft field specification
 
 A draft field specification for `chimera.event/1` was proposed from the SIEM side on 29 Nov 2026. It was reconciled
@@ -441,7 +500,7 @@ capture), then the SIEM transport (SecureSeaHorseSIEM#28), then wire compatibili
 
 | Draft proposal | Decision | Why |
 | --- | --- | --- |
-| `schema`, `event_id` (UUIDv7), JSON Lines, `snake_case`, unknown keys ignored, breaking change → `/2` | Already the case; kept | Same rules |
+| `schema`, `event_id` (UUIDv7), JSON Lines, `snake_case`, unknown keys ignored, breaking change → `/2` | Kept for the JSON Schema and the typed reader, which ignore unknown members. SIEM v5.2 strict parse rejects unknown keys, except for provisional fields whitelisted by field revision, as agreed for #120 (`events_dropped_oversized`, field rev 1). | The schema stays additive for older Chimera readers; the SIEM's strict parser is tighter. See [SIEM_MAPPING.md](SIEM_MAPPING.md). |
 | `ts` RFC 3339 UTC with milliseconds | Adopted: producers write milliseconds with `Z`; readers accept any precision | Compatible with existing records |
 | Max 64 KiB per event | Adopted (`MAX_EVENT_BYTES`), measured on the signed line. The sensor bounds captured input and drops (never truncates) anything still over the limit (#71); the shipper also counts and skips larger records | Truncating a signed record would break its signature |
 | `sensor.id` (operator string such as `chm-lab-01`) | `sensor.sensor_id` kept, defined as the persisted random UUID; `sensor.display_name` added | Owner decision #13 overrides the draft |
@@ -471,10 +530,7 @@ capture), then the SIEM transport (SecureSeaHorseSIEM#28), then wire compatibili
 - **Training labels** (`malicious`, `synthetic`, scanner allowlists, reviewer). `environment` already separates lab
   traffic from production; analyst labels belong downstream of the sensor. Pseudonymising usernames for training is
   part of the data-protection work (#39).
-- **Reporting size-limit drops in the event stream.** Today an oversized event is only logged and counted on the
-  sensor (#71). Proposal for a later schema revision, to agree with the SIEM side first: a sensor health event, or a
-  `session.rejected`-style counter such as `events_dropped_oversized` on `session.end`, so the SIEM sees the loss.
-  **End-to-end validation of the sensor's own output against the JSON Schema**: #31.
+- **End-to-end validation of the sensor's own output against the JSON Schema**: #31.
 
 ## Example
 

@@ -1,0 +1,132 @@
+# Example chimera-sensor configuration. Copy to chimera.toml (git-ignored) and edit.
+# Every setting below except name, deployment_id and tenant is optional and shows its default.
+
+[sensor]
+# Required. Display name shown in the SIEM (sensor.display_name in events): 1-64 characters of
+# A-Z, a-z, 0-9, space and . _ - : / # ( ). Display only; the SIEM keys the sensor by its sensor_id.
+name = "lab-sensor-01"
+# The sensor's own state. On first run the sensor generates a random UUID sensor_id and keeps it in
+# <state_dir>/sensor-id (owner-only). Keep and back up this directory: losing the file gives the
+# sensor a new identity, which must be enrolled in the SIEM again. A corrupt file stops the sensor
+# rather than being replaced. Print the sensor_id for enrolment with:
+#   chimera-sensor sensor-id --config chimera.toml
+# sensor_id itself is not configurable (issue #13).
+# The same directory holds the sensor's event-signing key (<state_dir>/signing-key, owner-only,
+# issue #57). Every event is signed with it. Print the enrolment record for the SIEM with:
+#   chimera-sensor signing-key show --config chimera.toml
+# Rotate with `signing-key rotate`, enrol the new key, then `signing-key activate` (docs/SIGNING.md).
+state_dir = "state"
+deployment_id = "scs-lab"
+# Required. SIEM tenant written into every event: 1-63 characters of a-z, 0-9 and "-",
+# starting and ending with a letter or digit (docs/EVENT_SCHEMA.md).
+tenant = "scs"
+# "lab" (default) or "production". Only production events are eligible as training data,
+# so leave this as "lab" for development, tests and demonstrations. The SIEM ingests production
+# events only when their signature verifies against the key enrolled for this sensor and tenant,
+# so enrol the signing key before switching to "production" (docs/SIGNING.md).
+environment = "lab"
+queue_capacity = 4096
+
+[spool]
+dir = "spool"
+# Identifiable raw events are kept this many days (UTC file date), then deleted.
+retention_days = 30
+max_daily_bytes = 268435456   # 256 MiB
+# Shipping-aware retention (docs/SHIPPING.md, "Retention and the shipper cursor"). Unset by default:
+# retention is then by age only, as above. When chimera-ship runs, set this to its [ship] state_dir so
+# retention never deletes spool files the shipper has not sent yet; the sensor only reads the cursor.
+# ship_state_dir = "ship-state"
+# Hard ceiling, used only with ship_state_dir, so that a stopped shipper cannot fill the disk. Beyond it
+# unshipped files ARE deleted, logged at error level and counted (pruned_unshipped_files).
+unshipped_max_days = 60          # at least retention_days
+max_total_bytes = 4294967296     # 4 GiB, at least max_daily_bytes; today's file is never deleted
+# Give the sensor account's group read access to the spool (0750/0640) and to sensor-id (0640), for a shipper
+# running as its own account in that group (docs/DEPLOYMENT.md, packaging/systemd). The signing key and the capture
+# key always stay owner-only. Off: everything owner-only (0700/0600).
+share_with_group = false
+
+[limits]
+# Sensor-wide per-source limits (issue #16), shared by every decoy and applied before each decoy's own
+# max_sessions / max_sessions_per_source. A "source" is the peer address aggregated to a prefix: one IPv4
+# address (/32) and one IPv6 /64 by default, so a host with a routed IPv6 prefix cannot rotate addresses to
+# escape its limits. Rejected connections are closed at once with nothing sent.
+max_sessions = 512                 # concurrent sessions, all decoys together
+max_sessions_per_source = 8        # concurrent sessions of one source, all decoys together
+connect_burst_per_source = 20      # new connections one source may open back to back ...
+connect_per_minute_per_source = 30 # ... then this many per minute (token bucket)
+# Event budget per source, in bytes of events as written to the spool (token bucket). Events over budget are
+# dropped and counted, and new connections from that source are refused (reason "event_budget") until it
+# refills. One source can add at most burst + per_day to any day's spool; the sum must be at most half of
+# spool.max_daily_bytes, so one source can never use up the day for everyone else.
+source_burst_bytes = 1048576       # 1 MiB, at least 65536
+source_bytes_per_day = 8388608     # 8 MiB
+max_tracked_sources = 16384        # memory bound; least recently used idle sources are forgotten beyond it
+ipv4_prefix_len = 32               # 8..=32
+ipv6_prefix_len = 64               # 16..=128
+# session.rejected reporting: at most one event per source per interval (the rest are counted in its
+# "suppressed" field), and at most this many per minute for the whole sensor.
+reject_report_interval_secs = 60
+max_reject_reports_per_minute = 120
+
+[capture]
+# How captured passwords are recorded (issue #24; docs/EVENT_SCHEMA.md, "Password modes"):
+#   "hmac_sha256" (default): HMAC-SHA256 of the password under a per-deployment secret key, plus its length in
+#                 bytes. Needs key_file and key_id. The sensor refuses to start without a usable key.
+#   "none":       the length only (remove key_file and key_id).
+#   "plain":      the password in clear text. Needs allow_plain = true and logs a warning at every start.
+#   ("sha256", unkeyed, is deprecated and refused.)
+# Raw session input contains the passwords, so it follows the same mode: raw bytes are kept only under "plain".
+password = "hmac_sha256"
+# Create the key once per deployment (32 random bytes as hex, owner-only permissions, never overwritten):
+#   chimera-sensor gen-key --out chimera-capture.key
+# On Unix the sensor refuses a key file other users can read (chmod 600). Recommended: one key per tenant. Copy
+# the same file and key_id to every sensor of the tenant (the SIEM matches credentials across decoys only within
+# one key) and use a different key for each tenant. Keep it out of version control and never send it to the SIEM.
+key_file = "chimera-capture.key"
+# Label recorded with every hash (never key material). Use a new key file AND a new key_id to rotate.
+key_id = "lab-2026-11"
+# allow_plain = false
+raw_input_max_bytes = 4096   # used only with "plain", and never for HTTP; at most 32768 (64 KiB event limit)
+
+[telnet]
+# Loopback only by default. "listen" must be an IP address with a port; hostnames are rejected.
+# Any non-loopback address (0.0.0.0, ::, a LAN, link-local or public address, or an IPv4-mapped form
+# of one) is refused unless this table also sets expose = true. Exposing a decoy invites hostile
+# traffic: read "Exposing a decoy" in README.md first (isolated host, unprivileged user, default-deny
+# egress, port forwarding instead of running as root/Administrator). Example opt-in, shown commented:
+# EXPOSE: listen = "192.0.2.10:2323"
+# EXPOSE: expose = true
+listen = "127.0.0.1:2323"
+# Persona name recorded in every event: 1-64 characters of A-Z, a-z, 0-9 and . _ : -
+profile = "generic-router"
+hostname = "router"
+banner = ""
+max_attempts = 3
+idle_timeout_secs = 30
+session_timeout_secs = 120
+max_sessions = 256
+max_sessions_per_source = 4
+max_line_bytes = 256
+max_session_bytes = 16384
+failure_delay_ms = 1000
+
+[http]
+# Loopback only by default; exposure works as for [telnet] above and needs expose = true here too.
+# EXPOSE: listen = "192.0.2.10:8080"
+# EXPOSE: expose = true
+listen = "127.0.0.1:8080"
+profile = "generic-router-admin"
+server_header = "httpd"
+title = "Router Login"
+max_requests = 8
+idle_timeout_secs = 15
+session_timeout_secs = 60
+max_sessions = 256
+max_sessions_per_source = 8
+max_head_bytes = 8192
+max_headers = 64
+# Bytes of body read per request (to find login form credentials). Bodies are never stored: an
+# http.request event carries only the body's declared length and whether it was cut short.
+max_body_bytes = 8192
+max_session_bytes = 65536
+failure_delay_ms = 500
