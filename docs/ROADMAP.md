@@ -17,14 +17,14 @@ money. Contributors prepare options and evidence for those items; they do not ca
 | --- | --- |
 | Crates | `chimera-event` (schema types, no I/O), `chimera-sensor` (decoys, spool, config, binary) and `chimera-ship` (outbound-only shipper, off by default; #7, PR #60). Layout in [ADR 0001](adr/0001-crate-layout.md). Rust 2024, `unsafe_code` forbidden. |
 | Decoys | Low-interaction **Telnet** and **HTTP admin-panel** decoys behind a shared decoy server (HTTP re-landed in #52). |
-| Event schema | `chimera.event/1`: Rust types, Markdown spec, JSON Schema and one example per kind (PR #56). Required `tenant` and per-event `sig` fields added (PR #65); persisted UUID `sensor_id` and `display_name` (#13, PR #72). `sensor_id` is a lowercase v4 UUID (#75, PR #88). Per-event signing landed (#57, PR #76). Schema and payload contract agreed with the SIEM ([#8 review](https://github.com/FluffyHorizon1/chimera/issues/8#issuecomment-7260864345); #10, PR #88). Production ingest now waits only on SIEM-side verification, key store and tenant binding. |
+| Event schema | `chimera.event/1`: Rust types, Markdown spec, JSON Schema and one example per kind (PR #56). Required `tenant` and per-event `sig` fields added (PR #65); persisted UUID `sensor_id` and `display_name` (#13, PR #72). `sensor_id` is a lowercase v4 UUID (#75, PR #88). Per-event signing landed (#57, PR #76). Schema and payload contract agreed with the SIEM ([#8 review](https://github.com/FluffyHorizon1/chimera/issues/8#issuecomment-7260864345); #10, PR #88). Production ingest now waits only on SIEM-side verification, key store and tenant binding. `command.attempt` field rev 1 is **implemented** (#103, PR #146) and off by default (`telnet.command_events = false`). |
 | Storage | Local JSON Lines spool, one file per UTC day, owner-only permissions on Unix, daily size cap, retention pruning. Shipping-aware retention when `[spool] ship_state_dir` is set (#62, PR #66): expiry waits for the shipper cursor; a missing or corrupt cursor keeps everything; a disk-safety ceiling (`unshipped_max_days = 60`, `max_total_bytes = 4 GiB` by default) prunes oldest first. |
-| Config | TOML, validated at load (`check-config`), loopback defaults with per-listener `expose = true` opt-in for non-loopback binds (#15, PR #67), documented by example file only. |
+| Config | TOML, validated at load (`check-config`), loopback defaults with per-listener `expose = true` opt-in for non-loopback binds (#15, PR #67), documented by example file only. The `toml` crate is 1.x (#100 closed by PR #148). |
 | Logging | `tracing` with `RUST_LOG` filter, human-readable format only. Local Prometheus-text `/metrics` endpoints and periodic metric logs for the sensor and shipper, off by default (#25, PR #128). See [`METRICS.md`](METRICS.md). |
 | Tests | Unit tests plus loopback end-to-end tests for the Telnet and HTTP decoys. Eight cargo-fuzz targets with synthetic seeds, and a non-required CI workflow that builds them and replays those seeds only (#29, #78, PR #129). See [`FUZZING.md`](FUZZING.md). The flaky Windows loopback test is fixed (#133, PR #138). No coverage or property tests. |
-| CI | GitHub Actions: rustfmt, clippy (`-D warnings`), tests on Ubuntu and Windows, cargo-audit, cargo-deny (#50), and an `msrv` job that builds with `rust-version` 1.89 (#9, PR #91). All seven are required checks on `main`. |
-| Docs | README, CONTRIBUTING, DESIGN (safety model, GDPR, phases, open questions), EVENT_SCHEMA, [SIGNING.md](SIGNING.md), [SIEM_MAPPING.md](SIEM_MAPPING.md), [METRICS.md](METRICS.md), [FUZZING.md](FUZZING.md), [PROFILES.md](PROFILES.md), [RELEASING.md](RELEASING.md), [ADR 0002](adr/0002-event-signing.md), [ADR 0005](adr/0005-decoy-artifacts.md) (proposed). |
-| Packaging | Release workflow (PR #126) builds Linux and Windows binaries, CycloneDX 1.5 SBOMs and `SHA256SUMS`, and uploads them to an existing published release. **v0.1.0** is a GitHub pre-release at `03d40de`; **v0.1.1** is a GitHub pre-release at `ee69731`. The workspace version is `0.2.0`; there is no v0.2.0 tag or release yet. No container image yet. Artefact signing (#45) and automated draft creation (#46) remain open. |
+| CI | GitHub Actions: rustfmt, clippy (`-D warnings`), tests on Ubuntu and Windows, cargo-audit, cargo-deny (#50), and an `msrv` job that builds with `rust-version` 1.89 (#9, PR #91). All seven are required checks on `main`. A non-required `secret-scan (gitleaks)` job was added (#147). The seven required checks are unchanged. |
+| Docs | README, CONTRIBUTING, DESIGN (safety model, GDPR, phases, open questions), EVENT_SCHEMA, [SIGNING.md](SIGNING.md), [SIEM_MAPPING.md](SIEM_MAPPING.md), [METRICS.md](METRICS.md), [FUZZING.md](FUZZING.md), [PROFILES.md](PROFILES.md), [RELEASING.md](RELEASING.md), [ADR 0002](adr/0002-event-signing.md), [ADR 0005](adr/0005-decoy-artifacts.md) (proposed), and ADR 0006 (signing and provenance) proposed only (draft [PR #149](https://github.com/FluffyHorizon1/chimera/pull/149), not accepted). |
+| Packaging | Release workflow (PR #126) builds Linux and Windows binaries, CycloneDX 1.5 SBOMs and `SHA256SUMS`, and uploads them to an existing published release. **v0.1.0** is a GitHub pre-release at `03d40de`; **v0.1.1** is a GitHub pre-release at `ee69731`. The workspace version is `0.2.0`; there is no v0.2.0 tag or release yet. No container image yet. Artefact signing (#45) and automated draft creation (#46) remain open. ADR 0006 (signing and provenance) is proposed (draft [PR #149](https://github.com/FluffyHorizon1/chimera/pull/149)) and not accepted. |
 | SIEM integration | `chimera-ship` sends batches over message type 0x0D within the agreed limits (PR #60). The 0x0D batch format is agreed and strict; unknown header keys are rejected (#10, PR #88). The shipper skips and counts unsigned or malformed-signature production records (#14, PR #87). The SIEM-side handler is not shipped yet. The SIEM reserved message type 0x0D (`MSG_DECEPTION`) for Chimera events ([FluffyHorizon1/SecureSeaHorseSIEM#28](https://github.com/FluffyHorizon1/SecureSeaHorseSIEM/issues/28)). |
 
 ## 2. Architecture (target)
@@ -289,7 +289,7 @@ Issues: #42–#49 (label `M6 Packaging & release-ready`).
 - Container image: minimal, non-root, read-only root filesystem.
 - Linux packaging with the hardened service unit.
 - SBOM generation and artefact signing. **SBOM done (PR #126):** the release workflow writes a CycloneDX 1.5 SBOM
-  per binary. **Artefact signing remains open (#45).**
+  per binary. **Artefact signing remains open (#45).** ADR 0006 (signing and provenance) is proposed (draft [PR #149](https://github.com/FluffyHorizon1/chimera/pull/149)) and not accepted.
 - Release workflow. **Done for build, SBOM and checksums (PR #126):** [`.github/workflows/release.yml`](../.github/workflows/release.yml)
   runs on a pushed `vX.Y.Z` tag (or `workflow_dispatch` with a tag), builds Linux and Windows `chimera-sensor` and
   `chimera-ship`, writes CycloneDX 1.5 SBOMs and `SHA256SUMS`, and uploads them only to an existing release, after
@@ -342,6 +342,7 @@ Milestone **Post-0.1.0 features** (GitHub milestone 8). Feature work deferred pa
 - Decoy profiles and fingerprint resistance. **Done (#23, PR #135);** see [`PROFILES.md`](PROFILES.md).
 - Artifacts: capture, size limits and storage (#58). **[ADR 0005](adr/0005-decoy-artifacts.md) proposed
   (PR #132), not yet implemented.**
-- `command.attempt` event kind (#103): **agreed, field rev 1** (`COMMAND_ATTEMPT_FIELD_REV`),
-  implementation pending and off by default (`telnet.command_events = false`). See
-  [`EVENT_SCHEMA.md`](EVENT_SCHEMA.md) and [`SIEM_MAPPING.md`](SIEM_MAPPING.md).
+- `command.attempt` event kind. **Done (#103, PR #146):** agreed field rev 1
+  (`COMMAND_ATTEMPT_FIELD_REV`), implemented and off by default
+  (`telnet.command_events = false`). See [`EVENT_SCHEMA.md`](EVENT_SCHEMA.md) and
+  [`SIEM_MAPPING.md`](SIEM_MAPPING.md).
