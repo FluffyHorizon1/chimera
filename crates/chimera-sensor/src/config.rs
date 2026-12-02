@@ -626,6 +626,9 @@ pub struct TelnetConfig {
     pub max_session_bytes: u64,
     /// Delay before `Login incorrect`, as real systems do.
     pub failure_delay_ms: u64,
+    /// Emit a `command.attempt` event for each line typed at the username prompt that looks like a shell command
+    /// (#103, agreed with the SIEM as field rev 1; ADR 0005). Off by default.
+    pub command_events: bool,
 }
 
 impl Default for TelnetConfig {
@@ -644,6 +647,7 @@ impl Default for TelnetConfig {
             max_line_bytes: 256,
             max_session_bytes: 16 * 1024,
             failure_delay_ms: 1000,
+            command_events: false,
         }
     }
 }
