@@ -81,7 +81,8 @@ Crates:
 
 The layout, dependency direction and the spool-to-shipper boundary are recorded in
 [ADR 0001: crate layout](adr/0001-crate-layout.md). Per-event signing is recorded in
-[ADR 0002: event signing](adr/0002-event-signing.md). Operator notes are in [SHIPPING.md](SHIPPING.md) and
+[ADR 0002: event signing](adr/0002-event-signing.md). ADR 0006 (signing and provenance) is proposed
+(draft [PR #149](https://github.com/FluffyHorizon1/chimera/pull/149)) and not accepted. Operator notes are in [SHIPPING.md](SHIPPING.md) and
 [SIGNING.md](SIGNING.md).
 
 The sensor writes to a local spool first, so a network or collector outage never loses data or stalls a decoy.
@@ -143,8 +144,8 @@ Kinds in v1:
   counts, on by default every 300 s (`[health] event_interval_secs`, 60–86400; 0 turns it off). The SIEM mapping
   is agreed (`low`, `deception.sensor.health`, health view only). See [`EVENT_SCHEMA.md`](EVENT_SCHEMA.md) and
   [`METRICS.md`](METRICS.md).
-- `command.attempt` (**agreed, field rev 1**, `COMMAND_ATTEMPT_FIELD_REV`; #103): a command line captured by a
-  decoy. Implementation pending and off by default (`telnet.command_events = false`). The SIEM mapping is
+- `command.attempt` (**implemented**, agreed field rev 1, `COMMAND_ATTEMPT_FIELD_REV`; #103, PR #146): a
+  command line captured by a decoy, off by default (`telnet.command_events = false`). The SIEM mapping is
   agreed (`medium`, `deception.command.attempt`). See [`EVENT_SCHEMA.md`](EVENT_SCHEMA.md) and
   [`SIEM_MAPPING.md`](SIEM_MAPPING.md).
 
