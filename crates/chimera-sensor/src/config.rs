@@ -1198,7 +1198,9 @@ mod tests {
         let policy = c.capture.password_policy().unwrap();
         match &policy {
             PasswordPolicy::HmacSha256(key) => assert_eq!(key.key_id(), "k1"),
-            other => panic!("{other:?}"),
+            PasswordPolicy::LengthOnly | PasswordPolicy::Plain => {
+                panic!("unexpected capture policy")
+            }
         }
         // The default config produces keyed-hash captures.
         let p = policy.password(b"hunter2", 7, false);
@@ -1480,10 +1482,7 @@ mod tests {
             assert!(log.contains("credential capture"), "{log}");
             assert!(!log.contains(key_hex.trim()), "key material logged: {log}");
             let debug = format!("{c:?} {policy:?}");
-            assert!(
-                !debug.contains(key_hex.trim()),
-                "key material in Debug: {debug}"
-            );
+            assert!(!debug.contains(key_hex.trim()), "key material in Debug");
         }
     }
 
