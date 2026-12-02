@@ -75,6 +75,8 @@ For each record of a `0x0D` batch, the SIEM:
   never feeds correlation, alerts, response, or the source-prefix and fingerprint stores. An enrolled-key
   verification is required to update that view. It involves no connection, so `machine_ip` and `indicator` are
   empty and `src_port`/`dst_port` are 0. Strict parse is in [sensor.health](#sensorhealth).
+- `command.attempt` (**agreed, field rev 1**; #103): `context`, `command` (the number) and `url_count`. **Never
+  the line or the URLs**, which are attacker text and stay in the stored event.
 - `http.request`: `method`, `target` and `status`. `target` is the path only (at most 256 bytes): user
   information, query, fragment and path parameters are removed, so no parameter value reaches correlation. Never
   header values or the body (which sensors no longer store).
@@ -90,13 +92,13 @@ For each record of a `0x0D` batch, the SIEM:
 | `session.end` | | `deception.session.end` | `low` | Session summary |
 | `http.request` | | `deception.http.request` | `low` | Request to an HTTP decoy |
 | `sensor.health` | | `deception.sensor.health` | `low` | Sensor-wide counts of lost events (#123, agreed, field rev 1); health view only, never correlated |
+| `command.attempt` | | `deception.command.attempt` | `medium` | A shell-like command line sent to a decoy (#103, agreed, field rev 1); `high` only through HIGH-A / HIGH-B; off by default on sensors |
 
 - The condition uses `password.length`, which is present in every password mode, so the result does not depend on
   how the sensor captures passwords.
-- **Command or exploit attempts** have no kind of their own yet: decoys never grant access, so there is no command
-  execution to report. The SIEM may raise a single `http.request` with its own content rules (for example its Sigma
-  rules), **at most to `medium`**. A future command kind would also be `medium` per event, with repeat rules for
-  `high`.
+- **Command attempts** have their own kind, `command.attempt` (#103, agreed, field rev 1, below). Exploit attempts over HTTP have
+  none: the SIEM may raise a single `http.request` with its own content rules (for example its Sigma rules), **at
+  most to `medium`**.
 - New kinds are additive (EVENT_SCHEMA.md). Until a mapping is agreed for one, the SIEM stores it and maps it as
   `deception.<kind>` at `low`.
 
@@ -128,6 +130,27 @@ Unknown keys in any event fail SIEM v5.2 strict parse, except for provisional fi
 by field revision, as agreed for #120 (`events_dropped_oversized`, field rev 1). The JSON Schema and the typed
 Chimera reader still ignore unknown members; that tolerance does not apply to the SIEM's strict parser.
 
+### `command.attempt`
+
+The SIEM has agreed this kind (#103), **field rev 1** (`COMMAND_ATTEMPT_FIELD_REV` in `chimera-event`, `field_rev`
+in `schemas/siem-mapping.v1.json`). Fields and strict types are in
+[EVENT_SCHEMA.md](EVENT_SCHEMA.md#commandattempt-103-agreed-field-rev-1). Sensors emit it only when
+`telnet.command_events = true` (off by default).
+
+- `category` `deception.command.attempt`, **`medium`** per event. `target_user` is empty and `indicator` is
+  `src.ip`.
+- SIEM v5.2 strict parse rejects an unknown kind or revision (`unknown_kind` / `unknown_rev`) and anything over a
+  rev 1 limit: `context` outside the closed set (`telnet_login`), `command` outside 1 to 2^32−1, a `line` over 1024
+  bytes after JSON unescaping, a `truncated` or `urls_truncated` that is not `true`, an empty `urls` or one with more
+  than 8 entries, and any entry over 256 bytes, not absolute, with a scheme outside `http`, `https`, `ftp`, `tftp`, or
+  with user information, query or fragment.
+- The sensor strips user information, query and fragment from every URL inside `line` before recording it; the
+  SIEM strips them again.
+- `line` and `urls` may be stored and searched. URLs are shown **defanged** and are **never fetched, resolved or
+  followed**, by the SIEM or by any enrichment (ADR 0005).
+- `high` only through the repeat rules **HIGH-A** and **HIGH-B** ([Correlation and rules](#correlation-and-rules)).
+  **Never `critical`**: command `high`s are kept out of the critical escalation feed.
+
 ## Correlation and rules
 
 ### What every rule counts
@@ -153,6 +176,8 @@ The SIEM decides "repeated"; sensors stay stateless about severity. The values a
 | --- | --- | --- | --- | --- |
 | HIGH 1: `deception_credential_spray` | (`tenant`, source), source aggregated to IPv4 `/32` or IPv6 `/64` | 3 or more distinct `event_id`s of `deception.auth.credential`, on any of the tenant's sensors | 600 s (sliding) | `high` |
 | HIGH 2: `deception_credential_reuse` | (`tenant`, `password.key_id`, `password.hmac_sha256`), never the value | the same fingerprint on 2 or more distinct enrolled sensors (`sensor_id`s) | 86400 s (24 h) (sliding) | `high` |
+| HIGH-A: `deception_command_multi_sensor` (#103) | (`tenant`, source), source aggregated to IPv4 `/32` or IPv6 `/64` | `deception.command.attempt` from the same source on 2 or more distinct enrolled sensors | 3600 s (sliding) | `high`, never fed to the escalation |
+| HIGH-B: `deception_command_url_reuse` (#103) | (`tenant`, normalised URL from `data.urls`); the URL is never fetched or resolved | the same URL from 3 or more distinct source prefixes (`/32` or `/64`) | 86400 s (24 h) (sliding) | `high`, never fed to the escalation |
 
 - HIGH 1 counts attempts **before** the per-session collapse used for the escalation feed, so one session making 3
   attempts is "repeated". Its cooldown is per (`tenant`, source), not global. Its result is fed back into
@@ -165,11 +190,14 @@ The SIEM decides "repeated"; sensors stay stateless about severity. The values a
   two deployments of a tenant with different keys produce different HMACs for the same password and never match.
   Give every sensor of a tenant the same key file and `key_id`, and give each tenant its own key, never shared
   across tenants. The SIEM records the `key_id`s seen per tenant and flags a `key_id` that appears under two tenants.
-- Neither rule ever gives `critical`.
+- HIGH-A and HIGH-B (agreed with `command.attempt` field rev 1, #103) are fed back as `deception.command.repeated`
+  and `deception.command.url_reuse`. Their `high`s are **kept out of the critical escalation feed**
+  (`feeds_critical: false` in the table).
+- No repeat rule ever gives `critical`.
 
 ### Escalation to `critical`
 
-- **Coordinated attack (`multi_device_campaign`, `critical`):** 2 or more distinct enrolled sensors (`sensor_id`s, equivalently bound `device_id`s) of the same tenant, each contributing a verified `high`, within 300 s
+- **Coordinated attack (`multi_device_campaign`, `critical`):** 2 or more distinct enrolled sensors (`sensor_id`s, equivalently bound `device_id`s) of the same tenant, each contributing a verified `high` from HIGH 1 or HIGH 2 (never HIGH-A or HIGH-B), within 300 s
   (the SIEM's campaign window). The rule and its cooldown are per tenant; the correlation-feed deduplication
   applies, so one session counts once. A decoy plus a real host of the same tenant counts as two devices.
 - Single events (at most `medium`) never feed the escalation directly.

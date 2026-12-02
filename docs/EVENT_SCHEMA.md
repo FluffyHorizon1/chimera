@@ -100,7 +100,8 @@ it is also incompatible with the flattened `kind`/`data` body.) The JSON Schema 
 reason.
 
 SIEM v5.2 strict parse is tighter: unknown keys are rejected, except for provisional fields that have been
-whitelisted by a field-rev marker, as agreed for #120 (`events_dropped_oversized`, field rev 1). See
+whitelisted by a field-rev marker, as agreed for #120 (`events_dropped_oversized`, field rev 1), #123/#128
+(`sensor.health`, counter set field rev 1) and #103 (`command.attempt`, field rev 1). See
 [SIEM_MAPPING.md](SIEM_MAPPING.md).
 
 ### Severity and the SIEM
@@ -492,6 +493,39 @@ summed as deltas, which matches the sensor's carry-forward rule for lost reports
 A report that is itself lost (for example it could not be signed) is not repeated as such: its counts are carried
 into the next report, because each report covers everything since the last one that was **written**.
 
+### `command.attempt` (#103, agreed, field rev 1)
+
+**Agreed with the SIEM (#103), field rev 1** (`COMMAND_ATTEMPT_FIELD_REV` in `chimera-event`, `field_rev` in
+`schemas/siem-mapping.v1.json`). SIEM v5.2 strict parse rejects an unknown kind or revision (`unknown_kind` /
+`unknown_rev`), so any change to these fields or bounds needs a new revision agreed first. Sensors emit this kind only
+when the operator sets `telnet.command_events = true` (**off by default**). Artifact handling follows
+[ADR 0005](adr/0005-decoy-artifacts.md).
+
+A line that looks like a shell command, typed at a decoy that never runs anything. Bots send these blind, at the
+login prompt, expecting a shell. The decoy still answers with the profile's failure message, and the line is still
+recorded as the username of the `auth.attempt` that follows.
+
+| Field | Type (rev 1, strict) | Meaning |
+| --- | --- | --- |
+| `command` | integer, 1 to 2^32−1 | 1-based number of this command in the session. Sensors emit at most 16 per session |
+| `context` | closed enum: `telnet_login` | Where the line was received. `telnet_login`: a Telnet username prompt. Never a password prompt, so a password is never recorded as a command. A new value needs a new field revision |
+| `line` | string, UTF-8, at most 1024 bytes measured on the unescaped string | The line as received (invalid UTF-8 replaced with U+FFFD), cut on a character boundary. User information, query and fragment are removed from every URL inside it before it is recorded. Control characters are JSON-escaped (`\u001b`) |
+| `truncated` | `true`, optional | The line was cut (by the decoy's line limit or the 1024-byte bound). Omitted otherwise, never `false` |
+| `urls` | array of 1 to 8 strings, optional | URLs named in the line, in order. Each is absolute, at most 256 bytes, with a lowercase scheme from `http`, `https`, `ftp`, `tftp`, and no user information, query or fragment. **Data only: never resolved or fetched.** Omitted when there are none, never an empty array |
+| `urls_truncated` | `true`, optional | The line named more than 8 URLs. Omitted otherwise, never `false` |
+
+Anything over a limit fails parse: `Event::from_json` (through `CommandAttempt::check`) and the JSON Schema reject
+it, as does the SIEM's strict parser. The JSON Schema's `maxLength` counts characters, so the 1024-byte bound on
+`line` is enforced by the reader and the SIEM, not by the schema alone.
+
+A line is a command when its first word (after any leading directory path, case-insensitive) is one of a fixed list of
+shell names, the words bots send to reach a shell (`enable`, `system`, `shell`, `sh`, ...), and common download, file
+and recon tools. It is also a command when it contains a shell operator (`;`, `&&`, `||`, `|`, `$(`, a backquote)
+together with one of those words. The list is `COMMAND_WORDS` in `crates/chimera-sensor/src/command.rs`.
+
+Like every captured field, `line` and `urls` are attacker-controlled text: never execute, interpret, resolve or
+fetch them.
+
 ## Reconciliation with the SIEM-side draft field specification
 
 A draft field specification for `chimera.event/1` was proposed from the SIEM side on 29 Nov 2026. It was reconciled
@@ -524,8 +558,8 @@ capture), then the SIEM transport (SecureSeaHorseSIEM#28), then wire compatibili
 
 ## TODO (out of scope for this version of the document)
 
-- **Artifacts.** Download URLs and uploaded payload metadata only become relevant once a decoy accepts commands or
-  uploads (for example the SSH decoy, #22). Decoys must never fetch attacker-supplied URLs. Needs its own issue.
+- **Artifacts.** Decided in [ADR 0005](adr/0005-decoy-artifacts.md) (proposed, #58): URLs named in commands are
+  recorded as data in `command.attempt` (#103); uploads and payloads are never captured or fetched.
 - **ATT&CK tagging.** Whether the sensor or the SIEM tags techniques is part of the mapping in #12.
 - **Training labels** (`malicious`, `synthetic`, scanner allowlists, reviewer). `environment` already separates lab
   traffic from production; analyst labels belong downstream of the sensor. Pseudonymising usernames for training is
