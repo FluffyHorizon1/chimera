@@ -4,7 +4,19 @@ All notable changes to this project are recorded here.
 
 ## Unreleased
 
-Nothing yet.
+### Added
+
+- `command.attempt` event kind (#103), **agreed with the SIEM as field rev 1** (`COMMAND_ATTEMPT_FIELD_REV`):
+  shell-like lines typed at the Telnet username prompt, with the URLs they name recorded as data only (never
+  fetched; user information, query and fragment removed, also inside the line). Off by default
+  (`telnet.command_events`). `medium`; `high` only through the new SIEM repeat rules HIGH-A and HIGH-B, which never
+  feed the `critical` escalation. See `docs/EVENT_SCHEMA.md`, `docs/SIEM_MAPPING.md` and ADR 0005.
+
+### Changed (Rust API)
+
+- `EventBody::CommandAttempt` is a new variant: exhaustive matches on `EventBody` need an arm.
+- `EnvelopeError::InvalidCommand` is a new variant, and `siem_mapping::RepeatRule` has a new `feeds_critical`
+  field; `REPEAT_RULES` now has four entries.
 
 ## 0.2.0 — 2026-11-30
 
