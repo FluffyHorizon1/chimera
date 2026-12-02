@@ -1,6 +1,6 @@
 # Chimera production-readiness roadmap
 
-Status: draft for review. Owner: Chimera PM. Last updated 2026-11-29.
+Status: draft for review. Owner: Chimera PM. Last updated 2026-12-02.
 
 This roadmap takes Chimera (codename Lure) from its current Phase 0 foundation to a release-ready sensor. It
 complements [`DESIGN.md`](DESIGN.md), which stays the source of truth for architecture, the safety model and data
@@ -21,10 +21,10 @@ money. Contributors prepare options and evidence for those items; they do not ca
 | Storage | Local JSON Lines spool, one file per UTC day, owner-only permissions on Unix, daily size cap, retention pruning. Shipping-aware retention when `[spool] ship_state_dir` is set (#62, PR #66): expiry waits for the shipper cursor; a missing or corrupt cursor keeps everything; a disk-safety ceiling (`unshipped_max_days = 60`, `max_total_bytes = 4 GiB` by default) prunes oldest first. |
 | Config | TOML, validated at load (`check-config`), loopback defaults with per-listener `expose = true` opt-in for non-loopback binds (#15, PR #67), documented by example file only. |
 | Logging | `tracing` with `RUST_LOG` filter, human-readable format only. Local Prometheus-text `/metrics` endpoints and periodic metric logs for the sensor and shipper, off by default (#25, PR #128). See [`METRICS.md`](METRICS.md). |
-| Tests | Unit tests plus loopback end-to-end tests for the Telnet and HTTP decoys. Eight cargo-fuzz targets with synthetic seeds, and a non-required CI workflow that builds them and replays those seeds only (#29, #78, PR #129). See [`FUZZING.md`](FUZZING.md). No coverage or property tests. |
+| Tests | Unit tests plus loopback end-to-end tests for the Telnet and HTTP decoys. Eight cargo-fuzz targets with synthetic seeds, and a non-required CI workflow that builds them and replays those seeds only (#29, #78, PR #129). See [`FUZZING.md`](FUZZING.md). The flaky Windows loopback test is fixed (#133, PR #138). No coverage or property tests. |
 | CI | GitHub Actions: rustfmt, clippy (`-D warnings`), tests on Ubuntu and Windows, cargo-audit, cargo-deny (#50), and an `msrv` job that builds with `rust-version` 1.89 (#9, PR #91). All seven are required checks on `main`. |
-| Docs | README, CONTRIBUTING, DESIGN (safety model, GDPR, phases, open questions), EVENT_SCHEMA, [SIGNING.md](SIGNING.md), [SIEM_MAPPING.md](SIEM_MAPPING.md), [METRICS.md](METRICS.md), [FUZZING.md](FUZZING.md), [RELEASING.md](RELEASING.md), [ADR 0002](adr/0002-event-signing.md). |
-| Packaging | Release workflow (PR #126) builds Linux and Windows binaries, CycloneDX 1.5 SBOMs and `SHA256SUMS`, and uploads them to an existing published release. **v0.1.0** is a GitHub pre-release at `03d40de`. No container image yet. Artefact signing (#45) and automated draft creation (#46) remain open. |
+| Docs | README, CONTRIBUTING, DESIGN (safety model, GDPR, phases, open questions), EVENT_SCHEMA, [SIGNING.md](SIGNING.md), [SIEM_MAPPING.md](SIEM_MAPPING.md), [METRICS.md](METRICS.md), [FUZZING.md](FUZZING.md), [PROFILES.md](PROFILES.md), [RELEASING.md](RELEASING.md), [ADR 0002](adr/0002-event-signing.md), [ADR 0005](adr/0005-decoy-artifacts.md) (proposed). |
+| Packaging | Release workflow (PR #126) builds Linux and Windows binaries, CycloneDX 1.5 SBOMs and `SHA256SUMS`, and uploads them to an existing published release. **v0.1.0** is a GitHub pre-release at `03d40de`; **v0.1.1** is a GitHub pre-release at `ee69731`. The workspace version is `0.2.0`; there is no v0.2.0 tag or release yet. No container image yet. Artefact signing (#45) and automated draft creation (#46) remain open. |
 | SIEM integration | `chimera-ship` sends batches over message type 0x0D within the agreed limits (PR #60). The 0x0D batch format is agreed and strict; unknown header keys are rejected (#10, PR #88). The shipper skips and counts unsigned or malformed-signature production records (#14, PR #87). The SIEM-side handler is not shipped yet. The SIEM reserved message type 0x0D (`MSG_DECEPTION`) for Chimera events ([FluffyHorizon1/SecureSeaHorseSIEM#28](https://github.com/FluffyHorizon1/SecureSeaHorseSIEM/issues/28)). |
 
 ## 2. Architecture (target)
@@ -58,7 +58,7 @@ Crate layout (agreed in #7, [ADR 0001](adr/0001-crate-layout.md)):
 | Telnet (login prompt, option negotiation, always refuses) | On `main`; M2 hardening done | — |
 | HTTP admin panel (login form, Basic auth, always refuses) | On `main` (#52); M2 hardening done | — |
 | SSH auth-only (version, KEX fingerprint, credentials, always refuses) | Planned (DESIGN Phase 1) | Post-0.1.0 features (#22) |
-| Decoy profiles / personas | Partial (`profile` field) | Post-0.1.0 features (#23) |
+| Decoy profiles / personas | **Done** (#23, PR #135); see [`PROFILES.md`](PROFILES.md) | — |
 
 All decoys stay **low-interaction**. A medium-interaction emulated shell is out of scope until the owner decides
 otherwise (DESIGN Q6).
@@ -234,7 +234,7 @@ Issues: #15–#24 (label `M2 Decoy hardening & isolation`).
   `show` and `check-config`. A future-dated `created_at` counts as expired. See
   [`SIGNING.md`](SIGNING.md#pending-key-age-limit-79).
 - SSH auth-only decoy. **Deferred** to [Post-0.1.0 features](#10-post-010-features) (#22).
-- Decoy profiles and fingerprint resistance. **Deferred** to [Post-0.1.0 features](#10-post-010-features) (#23).
+- Decoy profiles and fingerprint resistance. **Done (#23, PR #135):** built-in Telnet and HTTP profiles; see [`PROFILES.md`](PROFILES.md).
 - Default credential capture: keyed hash by default, `plain` only by explicit opt-in. **Done (#24, PR #68).**
 
 ### M3 Observability & configuration
@@ -259,6 +259,7 @@ Issues: #29–#34 (label `M4 Testing & fuzzing`).
 - `cargo-fuzz` targets. **Done (#29, #78, PR #129):** eight targets with synthetic seeds, plus
   [`FUZZING.md`](FUZZING.md). Public CI (`fuzz.yml`) is not required and only builds the targets and replays
   committed seeds.
+- Flaky Windows loopback test. **Done (#133, PR #138).**
 - Scheduled fuzzing in CI with a stored corpus. **Open (#30):** an owner decision, because the repository is
   public and scheduled or live fuzzing needs a private runner or private crash storage.
 - End-to-end test of the sensor binary: start, connect, check spool output against the JSON Schema.
@@ -338,6 +339,9 @@ These are repository settings, so they are not tracked as issues. They are liste
 Milestone **Post-0.1.0 features** (GitHub milestone 8). Feature work deferred past v0.1.0 by owner decision (29 Nov 2026):
 
 - SSH auth-only decoy (#22).
-- Decoy profiles and fingerprint resistance (#23).
-- Artifacts: capture, size limits and storage (#58).
-- Event kind for commands and exploit attempts (#103).
+- Decoy profiles and fingerprint resistance. **Done (#23, PR #135);** see [`PROFILES.md`](PROFILES.md).
+- Artifacts: capture, size limits and storage (#58). **[ADR 0005](adr/0005-decoy-artifacts.md) proposed
+  (PR #132), not yet implemented.**
+- `command.attempt` event kind (#103): **agreed, field rev 1** (`COMMAND_ATTEMPT_FIELD_REV`),
+  implementation pending and off by default (`telnet.command_events = false`). See
+  [`EVENT_SCHEMA.md`](EVENT_SCHEMA.md) and [`SIEM_MAPPING.md`](SIEM_MAPPING.md).
