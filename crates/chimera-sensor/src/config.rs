@@ -1059,6 +1059,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn toml_parser_stays_strict() {
+        // Pins the parser behaviour the sensor relies on across toml crate upgrades (#100).
+        let base = "[sensor]\nname = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n";
+        assert!(
+            parse(&format!("{base}name = \"c\"\n[telnet]\n")).is_err(),
+            "duplicate key"
+        );
+        assert!(
+            parse(&format!("{base}[telnet]\n[telnet]\n")).is_err(),
+            "duplicate table"
+        );
+        assert!(
+            parse(&format!("{base}[telnet]\nmax_attempts = \"3\"\n")).is_err(),
+            "wrong type"
+        );
+        assert!(
+            parse(&format!("{base}[telnet]\nmax_attempts = 3.0\n")).is_err(),
+            "float for int"
+        );
+        assert!(
+            parse(&format!("{base}[telnet]\nhostname = \"a\"")).is_ok(),
+            "no final newline"
+        );
+        assert!(
+            parse(&format!("{base}[telnet\n")).is_err(),
+            "unterminated table header"
+        );
+        // The example config survives a parse, print, parse round trip unchanged.
+        let text = include_str!("../../../chimera.example.toml");
+        let value: toml::Table = toml::from_str(text).unwrap();
+        let again: toml::Table = toml::from_str(&toml::to_string(&value).unwrap()).unwrap();
+        assert_eq!(value, again);
+    }
+
     const SENSOR: &str =
         "[sensor]\nname = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n[telnet]\n";
 
