@@ -14,6 +14,7 @@
 pub mod admission;
 pub mod bind;
 pub mod capture;
+pub mod command;
 pub mod config;
 pub mod http;
 pub mod identity;

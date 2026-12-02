@@ -2,7 +2,7 @@
   "correlation": {
     "critical": {
       "min_distinct_devices": 2,
-      "requires": "at least min_distinct_devices distinct enrolled sensor_ids (bound device_ids) of the same tenant, each contributing a verified high, within window_secs",
+      "requires": "at least min_distinct_devices distinct enrolled sensor_ids (bound device_ids) of the same tenant, each contributing a verified high from a repeat rule with feeds_critical, within window_secs; command-attempt highs (HIGH-A, HIGH-B) never count",
       "rule": "multi_device_campaign",
       "scope": "per tenant, including the cooldown",
       "window_secs": 300
@@ -28,6 +28,7 @@
         "alert_once_per": "(tenant, source) cooldown",
         "category": "deception.auth.credential",
         "count": "distinct event_ids, on any of the tenant's sensors, before the per-session collapse",
+        "feeds_critical": true,
         "group_by": "(tenant, source): indicator aggregated to the prefix lengths in indicator_prefix_len",
         "id": "HIGH 1",
         "name": "deception_credential_spray",
@@ -40,12 +41,39 @@
         "alert_once_per": "(tenant, password.key_id, password.hmac_sha256) per 24 h",
         "category": "deception.auth.credential",
         "count": "distinct enrolled sensor_ids",
+        "feeds_critical": true,
         "group_by": "(tenant, password.key_id, password.hmac_sha256); never the value",
         "id": "HIGH 2",
         "name": "deception_credential_reuse",
         "result_category": "deception.credential.reuse",
         "severity": "high",
         "threshold": 2,
+        "window_secs": 86400
+      },
+      {
+        "alert_once_per": "(tenant, source) per hour",
+        "category": "deception.command.attempt",
+        "count": "distinct enrolled sensor_ids",
+        "feeds_critical": false,
+        "group_by": "(tenant, source): indicator aggregated to the prefix lengths in indicator_prefix_len",
+        "id": "HIGH-A",
+        "name": "deception_command_multi_sensor",
+        "result_category": "deception.command.repeated",
+        "severity": "high",
+        "threshold": 2,
+        "window_secs": 3600
+      },
+      {
+        "alert_once_per": "(tenant, URL) per 24 h",
+        "category": "deception.command.attempt",
+        "count": "distinct sources, indicator aggregated to the prefix lengths in indicator_prefix_len",
+        "feeds_critical": false,
+        "group_by": "(tenant, normalised URL from data.urls: scheme and host lowercased, default port dropped, userinfo, query and fragment stripped); the URL is never fetched or resolved",
+        "id": "HIGH-B",
+        "name": "deception_command_url_reuse",
+        "result_category": "deception.command.url_reuse",
+        "severity": "high",
+        "threshold": 3,
         "window_secs": 86400
       }
     ],
@@ -185,6 +213,21 @@
       },
       "device_id": 1988090721,
       "input": "schemas/examples/sensor.health.json"
+    },
+    {
+      "corr_event": {
+        "category": "deception.command.attempt",
+        "detail": "{\"command\":1,\"context\":\"telnet_login\",\"decoy\":\"telnet\",\"dst_port\":2323,\"event_id\":\"01a22379-f9a0-7c11-8d2e-3f405162738a\",\"kind\":\"command.attempt\",\"profile\":\"generic-router\",\"sensor_id\":\"3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93\",\"session_id\":\"01a22379-f95c-710a-8918-45bbf10579c0\",\"src_port\":51234,\"tenant\":\"scs\"}",
+        "device_id": 1988090721,
+        "indicator": "203.0.113.7",
+        "machine_ip": "198.51.100.2",
+        "severity": "medium",
+        "source": "chimera",
+        "target_user": "",
+        "timestamp_ms": 1795891527500
+      },
+      "device_id": 1988090721,
+      "input": "schemas/examples/command.attempt.json"
     }
   ],
   "fields": {
@@ -243,6 +286,13 @@
       "kind": "sensor.health",
       "meaning": "sensor-wide counts of events the sensor lost (#123, agreed, counter set field rev 1); a sensor-health signal for the SIEM's health view that never feeds correlation, alerts or response; machine_ip and indicator are empty",
       "severity": "low"
+    },
+    {
+      "category": "deception.command.attempt",
+      "field_rev": 1,
+      "kind": "command.attempt",
+      "meaning": "a line that looks like a shell command, sent to a decoy that never runs anything (#103, agreed, field rev 1); off by default on sensors; detail carries context, command number and the truncated / urls_truncated flags when present, never the line or URLs; URLs are shown defanged and never fetched; high only through repeat rules HIGH-A and HIGH-B, never critical, and command highs stay out of the critical escalation feed",
+      "severity": "medium"
     }
   ],
   "max_event_severity": "medium",

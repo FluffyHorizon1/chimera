@@ -7,8 +7,8 @@
 use std::sync::Arc;
 
 use chimera_event::{
-    AuthAttempt, EndReason, Endpoint, EventBody, SensorInfo, SessionEnd, SessionStart,
-    TelnetCommand, TelnetFingerprint, TelnetOption, Transport,
+    AuthAttempt, EndReason, Endpoint, EventBody, MAX_COMMANDS_PER_SESSION, SensorInfo, SessionEnd,
+    SessionStart, TelnetCommand, TelnetFingerprint, TelnetOption, Transport,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::admission::Admission;
 use crate::capture::{self, PasswordPolicy, RawRecorder};
+use crate::command;
 use crate::config::{TelnetConfig, TelnetPersona};
 use crate::server::{self, Common, Decoy, io_end_reason, pause_until, stopped, write_bounded};
 use crate::sink::EventSink;
@@ -301,6 +302,8 @@ struct Session<'a> {
     dst: Endpoint,
     bytes_out: u64,
     attempts: u32,
+    /// `command.attempt` events emitted (#103), at most [`MAX_COMMANDS_PER_SESSION`].
+    commands: u32,
 }
 
 /// Result of handling input: keep going, or end the session for a reason.
@@ -323,6 +326,7 @@ impl<'a> Session<'a> {
             dst,
             bytes_out: 0,
             attempts: 0,
+            commands: 0,
         }
     }
 
@@ -456,6 +460,7 @@ impl<'a> Session<'a> {
             for line in lines.drain(..) {
                 match prompt {
                     Prompt::Username => {
+                        self.record_command(&line);
                         username = Some(line);
                         prompt = Prompt::Password;
                         self.send(stream, decoy.persona.password_prompt.as_bytes())
@@ -487,6 +492,25 @@ impl<'a> Session<'a> {
             if take < n || raw.total() >= cfg.max_session_bytes {
                 return Err(EndReason::ByteLimit);
             }
+        }
+    }
+
+    /// A `command.attempt` for a username line that looks like a shell command, when turned on (#103). Never for a
+    /// password line: passwords are never recorded as commands.
+    fn record_command(&mut self, line: &Line) {
+        if !self.decoy.config.command_events || self.commands >= MAX_COMMANDS_PER_SESSION {
+            return;
+        }
+        let Some(number) = std::num::NonZeroU32::new(self.commands + 1) else {
+            return;
+        };
+        if let Some(body) = command::telnet_login(&line.bytes, line.truncated, number) {
+            self.commands += 1;
+            tracing::info!(
+                src = %self.src.ip, session = %self.id, command = self.commands,
+                urls = body.urls.as_ref().map_or(0, Vec::len), "telnet: command attempt"
+            );
+            self.emit(EventBody::CommandAttempt(body));
         }
     }
 

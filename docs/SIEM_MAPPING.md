@@ -83,8 +83,7 @@ For each record of a `0x0D` batch, the SIEM:
 - `http.request`: `method`, `target` and `status`. `target` is the path only (at most 256 bytes): user
   information, query, fragment and path parameters are removed, so no parameter value reaches correlation. Never
   header values or the body (which sensors no longer store).
-- `command.attempt` (**agreed, field rev 1**, `COMMAND_ATTEMPT_FIELD_REV`; #103; implementation pending,
-  off by default): `context`, `command` and `truncated` / `urls_truncated` when present. Never `line` or
+- `command.attempt` (**agreed, field rev 1**, `COMMAND_ATTEMPT_FIELD_REV`; #103; off by default): `context`, `command` and `truncated` / `urls_truncated` when present. Never `line` or
   `urls`.
 
 ## Category and severity per kind
@@ -98,7 +97,7 @@ For each record of a `0x0D` batch, the SIEM:
 | `session.end` | | `deception.session.end` | `low` | Session summary |
 | `http.request` | | `deception.http.request` | `low` | Request to an HTTP decoy |
 | `sensor.health` | | `deception.sensor.health` | `low` | Sensor-wide counts of lost events (#123, agreed, field rev 1); health view only, never correlated |
-| `command.attempt` | | `deception.command.attempt` | `medium` | Command line captured by a decoy (#103, agreed, field rev 1; implementation pending, off by default). `high` only through HIGH-A and HIGH-B, which never escalate to `critical` |
+| `command.attempt` | | `deception.command.attempt` | `medium` | Command line captured by a decoy (#103, agreed, field rev 1; off by default). `high` only through HIGH-A and HIGH-B, which never escalate to `critical` |
 
 - The condition uses `password.length`, which is present in every password mode, so the result does not depend on
   how the sensor captures passwords.
@@ -141,8 +140,8 @@ members; that tolerance does not apply to the SIEM's strict parser.
 ### `command.attempt`
 
 The SIEM has agreed this kind as **field rev 1** (#103, `COMMAND_ATTEMPT_FIELD_REV` in `chimera-event`,
-and `field_rev` in `schemas/siem-mapping.v1.json`, when implemented). Implementation on the sensor is
-pending and **off by default** (`telnet.command_events = false`). A single event maps to category
+and `field_rev` in `schemas/siem-mapping.v1.json`). The sensor emits it only when turned on; it is
+**off by default** (`telnet.command_events = false`). A single event maps to category
 `deception.command.attempt` at `medium`. Only verified `production` events feed rules.
 
 SIEM v5.2 strict parse (rev 1):
