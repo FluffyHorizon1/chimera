@@ -232,7 +232,8 @@ fn repeat_rules_are_in_the_table() {
         assert_eq!(t["name"], r.name);
         assert_eq!(t["threshold"], r.threshold);
         assert_eq!(t["window_secs"], r.window_secs);
-        assert_eq!(t["category"], CATEGORY_CREDENTIAL);
+        assert_eq!(t["category"], r.category);
+        assert_eq!(t["feeds_critical"], r.feeds_critical);
         assert_eq!(
             r.severity,
             Severity::High,
@@ -252,6 +253,28 @@ fn repeat_rules_are_in_the_table() {
     );
     assert!(REPEAT_RULES[1].group_by.contains("hmac_sha256"));
     assert!(!REPEAT_RULES[1].group_by.contains("value\""));
+    for r in &REPEAT_RULES[..2] {
+        assert_eq!(r.category, CATEGORY_CREDENTIAL);
+        assert!(r.feeds_critical);
+    }
+    // #103 (agreed, field rev 1): HIGH-A, one source on 2 sensors in an hour; HIGH-B, one URL from 3 source
+    // prefixes in 24 hours. Neither feeds the critical escalation.
+    let (a, b) = (&REPEAT_RULES[2], &REPEAT_RULES[3]);
+    assert_eq!((a.id, a.threshold, a.window_secs), ("HIGH-A", 2, 3_600));
+    assert_eq!((b.id, b.threshold, b.window_secs), ("HIGH-B", 3, 86_400));
+    for r in [a, b] {
+        assert_eq!(r.category, chimera_event::siem_mapping::CATEGORY_COMMAND);
+        assert!(
+            !r.feeds_critical,
+            "command highs stay out of the critical feed"
+        );
+    }
+    assert!(
+        c["critical"]["requires"]
+            .as_str()
+            .unwrap()
+            .contains("never count")
+    );
     assert_eq!(
         c["critical"]["min_distinct_devices"],
         CRITICAL_MIN_DISTINCT_DEVICES
@@ -450,7 +473,7 @@ fn siem_review_values_match_code_table_and_doc() {
     assert_eq!(row["severity"], "medium");
 
     // (2) HIGH 1, HIGH 2 and CRITICAL exactly as defined.
-    let [h1, h2] = REPEAT_RULES;
+    let [h1, h2, ..] = REPEAT_RULES;
     assert_eq!(
         (h1.id, h1.name, h1.threshold, h1.window_secs),
         ("HIGH 1", "deception_credential_spray", 3, 600)
@@ -489,7 +512,9 @@ fn siem_review_values_match_code_table_and_doc() {
     for line in [
         "| HIGH 1: `deception_credential_spray` | (`tenant`, source), source aggregated to IPv4 `/32` or IPv6 `/64` | 3 or more distinct `event_id`s",
         "| HIGH 2: `deception_credential_reuse` | (`tenant`, `password.key_id`, `password.hmac_sha256`), never the value | the same fingerprint on 2 or more distinct enrolled sensors (`sensor_id`s) | 86400 s (24 h)",
-        "2 or more distinct enrolled sensors (`sensor_id`s, equivalently bound `device_id`s) of the same tenant, each contributing a verified `high`, within 300 s",
+        "2 or more distinct enrolled sensors (`sensor_id`s, equivalently bound `device_id`s) of the same tenant, each contributing a verified `high` from HIGH 1 or HIGH 2 (never HIGH-A or HIGH-B), within 300 s",
+        "| HIGH-A: `deception_command_multi_sensor` (#103) | (`tenant`, source), source aggregated to IPv4 `/32` or IPv6 `/64` | `deception.command.attempt` from the same source on 2 or more distinct enrolled sensors | 3600 s",
+        "| HIGH-B: `deception_command_url_reuse` (#103) | (`tenant`, normalised URL from `data.urls`); the URL is never fetched or resolved | the same URL from 3 or more distinct source prefixes (`/32` or `/64`) | 86400 s",
     ] {
         assert!(doc.contains(line), "SIEM_MAPPING.md must say: {line}");
     }
