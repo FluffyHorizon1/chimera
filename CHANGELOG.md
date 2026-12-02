@@ -4,18 +4,23 @@ All notable changes to this project are recorded here.
 
 ## Unreleased
 
-Nothing yet.
-
-## 0.2.0 — 2026-11-30
-
-GitHub pre-release. Nothing published to crates.io or other registries. The workspace crate version is now
-`0.2.0` (it stayed at `0.1.0` through v0.1.1), so `sensor.software` reads `chimera-sensor 0.2.0`.
+The workspace crate version is `0.2.0` (it stayed at `0.1.0` through v0.1.1), so `sensor.software` reads
+`chimera-sensor 0.2.0`. There is no v0.2.0 tag or GitHub release yet.
 
 ### Added
 
-- Built-in decoy profiles (#23): four generic profiles each for Telnet and HTTP, selected by `profile`, with
-  explicit `hostname`, `banner`, `server_header` and `title` settings winning. See
+- Built-in decoy profiles (#23, PR #135): four generic profiles each for Telnet and HTTP, selected by
+  `profile`, with explicit `hostname`, `banner`, `server_header` and `title` settings winning. See
   [`docs/PROFILES.md`](docs/PROFILES.md). Existing configurations behave as before.
+- Docs record `command.attempt` (#103) as **agreed, field rev 1** (`COMMAND_ATTEMPT_FIELD_REV`),
+  implementation pending and off by default (`telnet.command_events = false`). See
+  [`docs/EVENT_SCHEMA.md`](docs/EVENT_SCHEMA.md) and [`docs/SIEM_MAPPING.md`](docs/SIEM_MAPPING.md).
+
+### Changed
+
+- Docs mark decoy profiles (#23, PR #135) done, record [ADR 0005](docs/adr/0005-decoy-artifacts.md)
+  for artifacts (#58, PR #132) as proposed (not yet implemented), and record the flaky Windows test
+  fix (#133, PR #138).
 
 ### Changed (Rust API)
 
