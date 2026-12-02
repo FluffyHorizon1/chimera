@@ -2,23 +2,40 @@
 
 All notable changes to this project are recorded here.
 
-## Unreleased
+## 0.2.0 — 2026-12-02 (pre-release)
 
-Nothing yet.
-
-## 0.2.0 — 2026-11-30
-
-GitHub pre-release. Nothing published to crates.io or other registries. The workspace crate version is now
-`0.2.0` (it stayed at `0.1.0` through v0.1.1), so `sensor.software` reads `chimera-sensor 0.2.0`.
+GitHub pre-release; the tag and the release are created separately, after this heading is merged. Nothing is
+published to crates.io or other registries. The workspace crate version is `0.2.0` (it stayed at `0.1.0`
+through v0.1.1), so `sensor.software` reads `chimera-sensor 0.2.0`.
 
 ### Added
 
-- Built-in decoy profiles (#23): four generic profiles each for Telnet and HTTP, selected by `profile`, with
-  explicit `hostname`, `banner`, `server_header` and `title` settings winning. See
+- Built-in decoy profiles (#23, PR #135): four generic profiles each for Telnet and HTTP, selected by
+  `profile`, with explicit `hostname`, `banner`, `server_header` and `title` settings winning. See
   [`docs/PROFILES.md`](docs/PROFILES.md). Existing configurations behave as before.
+- `command.attempt` event kind (#103), **agreed with the SIEM as field rev 1** (`COMMAND_ATTEMPT_FIELD_REV`):
+  shell-like lines typed at the Telnet username prompt, with the URLs they name recorded as data only (never
+  fetched; userinfo, query and fragment removed, also inside the line). Off by default
+  (`telnet.command_events = false`). `medium`; `high` only through the SIEM repeat rules HIGH-A and HIGH-B,
+  which never feed the `critical` escalation. See [`docs/EVENT_SCHEMA.md`](docs/EVENT_SCHEMA.md),
+  [`docs/SIEM_MAPPING.md`](docs/SIEM_MAPPING.md) and ADR 0005.
+
+### Changed
+
+- Dependency and CI updates: `base64` 0.23 without its SIMD default feature (PR #140), `actions/checkout` v7
+  (PR #96), `sha2` 0.11.3 and `pin-project-lite` 0.2.19 in place of yanked versions (PRs #137 and #143), and CI
+  aligned with the SCS CI and Security Standard v1.0 (PR #136), plus a non-required `secret-scan (gitleaks)` job
+  (PR #147). The seven required checks are unchanged.
+- Docs mark decoy profiles (#23, PR #135) done, record [ADR 0005](docs/adr/0005-decoy-artifacts.md)
+  for artifacts (#58, PR #132) as proposed (not yet implemented), and record the flaky Windows test
+  fix (#133, PR #138).
+- The `toml` config parser is now 1.x (replaces Dependabot #100). Configuration files that parsed before
+  parse the same way; duplicate keys and tables, wrong types and unknown fields are still rejected.
 
 ### Changed (Rust API)
 
+- `EventBody::CommandAttempt` and `EnvelopeError::InvalidCommand` are new variants: exhaustive matches need an
+  arm. `siem_mapping::RepeatRule` has a new `feeds_critical` field, and `REPEAT_RULES` now has four entries.
 - `TelnetConfig::hostname` and `banner`, and `HttpConfig::server_header` and `title`, are now `Option<String>`
   (unset means the profile's value). Use `TelnetConfig::persona()`, `HttpConfig::server_header()` and
   `HttpConfig::title()` for the effective values.

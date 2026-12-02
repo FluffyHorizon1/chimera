@@ -54,6 +54,7 @@ pub const KINDS: &[&str] = &[
     "session.end",
     "http.request",
     "sensor.health",
+    "command.attempt",
 ];
 
 /// `sensor.decoy` and `sensor.profile` of a sensor-wide event ([`SensorHealth`]), which no decoy produced. Reserved:
@@ -309,6 +310,8 @@ pub enum EnvelopeError {
     HealthWithAddress,
     /// A `sensor.health` with no counter.
     EmptyHealth,
+    /// A `command.attempt` outside the agreed rev 1 bounds (#103).
+    InvalidCommand(&'static str),
 }
 
 impl std::fmt::Display for EnvelopeError {
@@ -322,6 +325,7 @@ impl std::fmt::Display for EnvelopeError {
             }
             Self::HealthWithAddress => "sensor.health must have src and dst 0.0.0.0:0",
             Self::EmptyHealth => "sensor.health must carry at least one counter",
+            Self::InvalidCommand(why) => return write!(f, "command.attempt: {why}"),
         })
     }
 }
@@ -530,6 +534,7 @@ impl Event {
             _ if wide(&self.sensor.decoy) || wide(&self.sensor.profile) => {
                 Err(EnvelopeError::ReservedDecoyName)
             }
+            EventBody::CommandAttempt(command) => command.check(),
             _ => Ok(()),
         }
     }
@@ -907,6 +912,10 @@ pub enum EventBody {
     /// produced by a decoy: see [`Event::sensor_health`].
     #[serde(rename = "sensor.health")]
     SensorHealth(SensorHealth),
+    /// A line that looks like a shell command, sent to a decoy that never runs anything. Agreed with the SIEM (#103,
+    /// field rev 1, [`COMMAND_ATTEMPT_FIELD_REV`]); sensors emit it only when the operator turns it on.
+    #[serde(rename = "command.attempt")]
+    CommandAttempt(CommandAttempt),
 }
 
 impl EventBody {
@@ -918,6 +927,7 @@ impl EventBody {
             Self::SessionEnd(_) => "session.end",
             Self::HttpRequest(_) => "http.request",
             Self::SensorHealth(_) => "sensor.health",
+            Self::CommandAttempt(_) => "command.attempt",
         }
     }
 }
@@ -1223,6 +1233,119 @@ impl SensorHealth {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+}
+
+/// Most `command.attempt` events one session emits (sensor-side bound, ADR 0005).
+pub const MAX_COMMANDS_PER_SESSION: u32 = 16;
+/// Most bytes of [`CommandAttempt::line`], measured on the unescaped UTF-8 string (agreed rev 1, #103).
+pub const MAX_COMMAND_LINE_BYTES: usize = 1024;
+/// Most entries in [`CommandAttempt::urls`] (agreed rev 1, #103).
+pub const MAX_COMMAND_URLS: usize = 8;
+/// Most bytes of one entry of [`CommandAttempt::urls`] (agreed rev 1, #103).
+pub const MAX_COMMAND_URL_BYTES: usize = 256;
+/// URL schemes recorded in [`CommandAttempt::urls`] (agreed rev 1, #103), lowercase.
+pub const COMMAND_URL_SCHEMES: &[&str] = &["http", "https", "ftp", "tftp"];
+
+/// Field revision of `command.attempt` ([`CommandAttempt`]), agreed with the SIEM (#103). The SIEM's strict parser
+/// rejects an unknown kind or revision, so any change to the field set or bounds needs a new revision agreed first.
+pub const COMMAND_ATTEMPT_FIELD_REV: u32 = 1;
+
+/// Where a `command.attempt` line was received. A closed set per field revision: rev 1 has only `telnet_login`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandContext {
+    /// Typed at a Telnet username prompt (never a password prompt).
+    TelnetLogin,
+}
+
+/// A line that looks like a shell command, received by a decoy that never runs anything (`command.attempt`).
+///
+/// Agreed with the SIEM (#103), field rev 1 ([`COMMAND_ATTEMPT_FIELD_REV`]): category `deception.command.attempt`,
+/// `medium`. Bounds and handling follow ADR 0005 (`docs/adr/0005-decoy-artifacts.md`): the line and the URLs are
+/// inert data, never executed, resolved or fetched. [`CommandAttempt::check`] enforces the rev 1 bounds, and
+/// [`Event::check_envelope`] applies it on read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CommandAttempt {
+    /// 1-based command number within the session, an integer from 1 to 2^32-1.
+    #[schemars(range(min = 1, max = 4_294_967_295u32))]
+    pub command: std::num::NonZeroU32,
+    /// Where the line was received (closed set, see [`CommandContext`]).
+    pub context: CommandContext,
+    /// The line as received, as UTF-8 (invalid sequences replaced with U+FFFD) of at most 1024 bytes measured on the
+    /// unescaped string, cut on a character boundary. User information, query and fragment are removed from every
+    /// URL in it. Control characters are JSON-escaped. Attacker input: never execute or interpret it.
+    #[schemars(length(max = 1024))]
+    pub line: String,
+    /// `true` when the line was cut (by the decoy's line limit or [`MAX_COMMAND_LINE_BYTES`]); omitted otherwise,
+    /// never `false`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[schemars(schema_with = "true_or_omitted")]
+    pub truncated: bool,
+    /// The URLs named in the line, in order, as data only: never resolved or fetched. 1 to 8 entries, omitted when
+    /// there are none. Each is absolute, with a scheme in [`COMMAND_URL_SCHEMES`], no user information, query or
+    /// fragment, and at most 256 bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        length(min = 1, max = 8),
+        inner(
+            length(min = 1, max = 256),
+            regex(pattern = r"^(http|https|ftp|tftp)://[^/?#@\s]+(/[^?#\s]*)?$")
+        )
+    )]
+    pub urls: Option<Vec<String>>,
+    /// `true` when the line named more URLs than are recorded; omitted otherwise, never `false`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[schemars(schema_with = "true_or_omitted")]
+    pub urls_truncated: bool,
+}
+
+/// Whether one `urls` entry fits rev 1.
+fn command_url_ok(url: &str) -> bool {
+    if url.is_empty() || url.len() > MAX_COMMAND_URL_BYTES {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    COMMAND_URL_SCHEMES.contains(&scheme)
+        && !authority.is_empty()
+        && !url.contains(['?', '#'])
+        && !authority.contains('@')
+        && !url.chars().any(char::is_whitespace)
+}
+
+impl CommandAttempt {
+    /// Check the agreed rev 1 bounds: `line` at most [`MAX_COMMAND_LINE_BYTES`], `urls` absent or 1 to
+    /// [`MAX_COMMAND_URLS`] valid entries.
+    pub fn check(&self) -> Result<(), EnvelopeError> {
+        if self.line.len() > MAX_COMMAND_LINE_BYTES {
+            return Err(EnvelopeError::InvalidCommand(
+                "line is longer than 1024 bytes",
+            ));
+        }
+        if let Some(urls) = &self.urls {
+            if urls.is_empty() || urls.len() > MAX_COMMAND_URLS {
+                return Err(EnvelopeError::InvalidCommand(
+                    "urls must have 1 to 8 entries",
+                ));
+            }
+            if !urls.iter().all(|u| command_url_ok(u)) {
+                return Err(EnvelopeError::InvalidCommand(
+                    "a url is not an absolute http, https, ftp or tftp URL of at most 256 bytes without user information, query or fragment",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn true_or_omitted(_: &mut SchemaGenerator) -> Schema {
+    schema!({
+        "type": "boolean",
+        "const": true,
+        "description": "Present only when true; never false"
+    })
 }
 
 /// HTTP part of a session summary.

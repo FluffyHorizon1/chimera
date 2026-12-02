@@ -143,6 +143,10 @@ Kinds in v1:
   counts, on by default every 300 s (`[health] event_interval_secs`, 60–86400; 0 turns it off). The SIEM mapping
   is agreed (`low`, `deception.sensor.health`, health view only). See [`EVENT_SCHEMA.md`](EVENT_SCHEMA.md) and
   [`METRICS.md`](METRICS.md).
+- `command.attempt` (**agreed, field rev 1**, `COMMAND_ATTEMPT_FIELD_REV`; #103): a command line captured by a
+  decoy. Implementation pending and off by default (`telnet.command_events = false`). The SIEM mapping is
+  agreed (`medium`, `deception.command.attempt`). See [`EVENT_SCHEMA.md`](EVENT_SCHEMA.md) and
+  [`SIEM_MAPPING.md`](SIEM_MAPPING.md).
 
 Design choices:
 
@@ -160,16 +164,19 @@ Design choices:
   - `source = "chimera"`
   - `category` is under `deception.*` (`deception.session.start`, `deception.session.rejected`,
     `deception.session.end`, `deception.http.request`, `deception.auth.attempt`,
-    `deception.auth.credential` for an `auth.attempt` that includes a password, and
+    `deception.auth.credential` for an `auth.attempt` that includes a password,
+    `deception.command.attempt` for `command.attempt`, and
     `deception.sensor.health` for `sensor.health`)
   - Severity: `session.*`, `session.rejected`, `http.request` and `sensor.health` are `low`. A single event
-    is at most `medium`: an `auth.attempt`, including one with a password, is `medium`. `high` comes only
-    from the two SIEM repeat rules in [`SIEM_MAPPING.md`](SIEM_MAPPING.md) (`deception_credential_spray`
-    and `deception_credential_reuse`). `critical` needs a verified `high` from at least two enrolled
-    sensors of the same tenant within 300 s. Nothing from the sensor is `critical`. Lab events never feed
-    correlation. `events_dropped_oversized` is informational and never changes severity. `sensor.health`
-    is a sensor-health signal: health view only, never correlation, alerts or response; agreed, field rev 1,
-    and on by default (#123, PR #131).
+    is at most `medium`: an `auth.attempt`, including one with a password, is `medium`, and so is a
+    `command.attempt` (**agreed, field rev 1**; #103). `high` comes only from the SIEM repeat rules in
+    [`SIEM_MAPPING.md`](SIEM_MAPPING.md) (`deception_credential_spray`,
+    `deception_credential_reuse`, and the `command.attempt` HIGH-A and HIGH-B rules). The command
+    `high`s are kept out of the `critical` escalation feed. `critical` needs a verified `high` from at
+    least two enrolled sensors of the same tenant within 300 s. Nothing from the sensor is `critical`.
+    Lab events never feed correlation. `events_dropped_oversized` is informational and never changes
+    severity. `sensor.health` is a sensor-health signal: health view only, never correlation, alerts or
+    response; agreed, field rev 1, and on by default (#123, PR #131).
   - `machine_ip` is the decoy address (`dst.ip`), not the attacker (`src.ip` is `indicator`)
   - `target_user` is the username on `auth.attempt`, otherwise empty
   - `detail` is a bounded safe summary, not the full event

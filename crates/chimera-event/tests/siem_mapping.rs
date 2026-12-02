@@ -232,7 +232,8 @@ fn repeat_rules_are_in_the_table() {
         assert_eq!(t["name"], r.name);
         assert_eq!(t["threshold"], r.threshold);
         assert_eq!(t["window_secs"], r.window_secs);
-        assert_eq!(t["category"], CATEGORY_CREDENTIAL);
+        assert_eq!(t["category"], r.category);
+        assert_eq!(t["feeds_critical"], r.feeds_critical);
         assert_eq!(
             r.severity,
             Severity::High,
@@ -252,6 +253,28 @@ fn repeat_rules_are_in_the_table() {
     );
     assert!(REPEAT_RULES[1].group_by.contains("hmac_sha256"));
     assert!(!REPEAT_RULES[1].group_by.contains("value\""));
+    for r in &REPEAT_RULES[..2] {
+        assert_eq!(r.category, CATEGORY_CREDENTIAL);
+        assert!(r.feeds_critical);
+    }
+    // #103 (agreed, field rev 1): HIGH-A, one source on 2 sensors in an hour; HIGH-B, one URL from 3 source
+    // prefixes in 24 hours. Neither feeds the critical escalation.
+    let (a, b) = (&REPEAT_RULES[2], &REPEAT_RULES[3]);
+    assert_eq!((a.id, a.threshold, a.window_secs), ("HIGH-A", 2, 3_600));
+    assert_eq!((b.id, b.threshold, b.window_secs), ("HIGH-B", 3, 86_400));
+    for r in [a, b] {
+        assert_eq!(r.category, chimera_event::siem_mapping::CATEGORY_COMMAND);
+        assert!(
+            !r.feeds_critical,
+            "command highs stay out of the critical feed"
+        );
+    }
+    assert!(
+        c["critical"]["requires"]
+            .as_str()
+            .unwrap()
+            .contains("never count")
+    );
     assert_eq!(
         c["critical"]["min_distinct_devices"],
         CRITICAL_MIN_DISTINCT_DEVICES
@@ -450,7 +473,7 @@ fn siem_review_values_match_code_table_and_doc() {
     assert_eq!(row["severity"], "medium");
 
     // (2) HIGH 1, HIGH 2 and CRITICAL exactly as defined.
-    let [h1, h2] = REPEAT_RULES;
+    let [h1, h2, ..] = REPEAT_RULES;
     assert_eq!(
         (h1.id, h1.name, h1.threshold, h1.window_secs),
         ("HIGH 1", "deception_credential_spray", 3, 600)
@@ -490,6 +513,9 @@ fn siem_review_values_match_code_table_and_doc() {
         "| HIGH 1: `deception_credential_spray` | (`tenant`, source), source aggregated to IPv4 `/32` or IPv6 `/64` | 3 or more distinct `event_id`s",
         "| HIGH 2: `deception_credential_reuse` | (`tenant`, `password.key_id`, `password.hmac_sha256`), never the value | the same fingerprint on 2 or more distinct enrolled sensors (`sensor_id`s) | 86400 s (24 h)",
         "2 or more distinct enrolled sensors (`sensor_id`s, equivalently bound `device_id`s) of the same tenant, each contributing a verified `high`, within 300 s",
+        "HIGH-A and HIGH-B `command.attempt` highs are kept out of this feed.",
+        "| HIGH-A: `deception_command_multi_sensor` | (`tenant`, source), source aggregated to IPv4 `/32` or IPv6 `/64` | `deception.command.attempt` on 2 or more distinct enrolled sensors (`sensor_id`s) | 3600 s (sliding) | `high` |",
+        "| HIGH-B: `deception_command_url_reuse` | (`tenant`, normalised URL) | the same normalised URL from 3 or more distinct source prefixes | 86400 s (24 h) (sliding) | `high` |",
     ] {
         assert!(doc.contains(line), "SIEM_MAPPING.md must say: {line}");
     }
@@ -636,4 +662,32 @@ fn detail_target_is_the_path_only() {
             assert!(!target.contains(['?', '#', ';', '@']), "{target}");
         }
     }
+}
+
+/// #103 (agreed, field rev 1): `detail` carries `context`, `command` and the flags when present, never the line or
+/// the URLs; the event is `medium` and `target_user` is empty.
+#[test]
+fn command_attempt_detail_never_carries_the_line_or_urls() {
+    let (_, event) = examples()
+        .into_iter()
+        .find(|(rel, _)| rel.ends_with("/command.attempt.json"))
+        .unwrap();
+    let mut event = event;
+    if let EventBody::CommandAttempt(c) = &mut event.body {
+        c.truncated = true;
+        c.urls_truncated = true;
+    }
+    let corr = to_corr_event(&event, 7);
+    assert_eq!(corr.category, "deception.command.attempt");
+    assert_eq!(corr.severity, Severity::Medium);
+    assert_eq!(corr.target_user, "");
+    let detail: Value = serde_json::from_str(&corr.detail).unwrap();
+    assert_eq!(detail["context"], "telnet_login");
+    assert_eq!(detail["command"], 1);
+    assert_eq!(detail["truncated"], true);
+    assert_eq!(detail["urls_truncated"], true);
+    for absent in ["line", "urls", "url_count"] {
+        assert!(detail.get(absent).is_none(), "{absent}");
+    }
+    assert!(!corr.detail.contains("192.0.2.44"), "{}", corr.detail);
 }

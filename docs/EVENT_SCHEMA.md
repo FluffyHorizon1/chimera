@@ -99,18 +99,24 @@ optional field does not break older consumers of `chimera.event/1`. (`deny_unkno
 it is also incompatible with the flattened `kind`/`data` body.) The JSON Schema allows unknown fields for the same
 reason.
 
-SIEM v5.2 strict parse is tighter: unknown keys are rejected, except for provisional fields that have been
-whitelisted by a field-rev marker, as agreed for #120 (`events_dropped_oversized`, field rev 1). See
-[SIEM_MAPPING.md](SIEM_MAPPING.md).
+SIEM v5.2 strict parse is tighter: unknown keys are rejected, except for kinds and fields that have been
+whitelisted by a field-rev marker, as agreed for #120 (`events_dropped_oversized`, field rev 1), #123
+(`sensor.health`, field rev 1, `SENSOR_HEALTH_FIELD_REV`) and #103 (`command.attempt`, field rev 1,
+`COMMAND_ATTEMPT_FIELD_REV`). A kind the SIEM does not know is rejected as `unknown_kind`; a rev higher
+than the SIEM knows is rejected as `unknown_rev`. In both cases the SIEM still verifies the record, stores
+it as rejected, counts it per sensor on the health view, and never maps, alerts on, correlates or partially
+parses it. See [SIEM_MAPPING.md](SIEM_MAPPING.md).
 
 ### Severity and the SIEM
 
 `chimera.event/1` carries no severity field. Severity is assigned on the SIEM side when an event is mapped to the
 SIEM's correlation event (#12). `environment` drives it: `lab` events must not raise production alerts.
 
-Neither the sensor nor the shipper assigns or implies a severity. When the SIEM maps decoy events, a single sensor's
-event is at most `high` (credential submission and command execution are `high`), never `critical`: `critical` is
-reserved for the SIEM's own escalation of activity across several decoys or devices.
+Neither the sensor nor the shipper assigns or implies a severity. When the SIEM maps decoy events, a single
+event is at most `medium` (an `auth.attempt` and a `command.attempt` are `medium`), never `critical`:
+`high` comes only from the SIEM's repeat rules, and `critical` is reserved for the SIEM's own escalation
+of activity across several decoys or devices. The `command.attempt` HIGH-A and HIGH-B rules are kept out
+of that escalation feed (see [SIEM_MAPPING.md](SIEM_MAPPING.md)).
 
 The agreed field-by-field mapping to the SIEM's `CorrEvent`, with categories, severities per kind, deduplication
 keys and the fields the SIEM may index or must drop, is in [SIEM_MAPPING.md](SIEM_MAPPING.md) (#12).
@@ -441,6 +447,37 @@ log pipelines, such as script tags, template expressions, JNDI lookups and SQL. 
 these events must treat every captured field as untrusted text. It must escape the fields on display and never
 evaluate or interpolate them.
 
+### `command.attempt`
+
+**Agreed with the SIEM (#103), field rev 1** (`COMMAND_ATTEMPT_FIELD_REV` in `chimera-event`, and `field_rev`
+in `schemas/siem-mapping.v1.json`). The sensor emits this kind only when it is turned on; it is **off by default**
+(`telnet.command_events = false`). A command line is attacker input that a decoy captured; decoys never execute
+it. Artifact handling follows [ADR 0005](adr/0005-decoy-artifacts.md).
+
+The Telnet decoy records a line typed at the username prompt (never the password prompt, so a password is never
+recorded as a command) when its first word, after any leading directory path and ignoring case, is a shell name,
+a word bots send to reach a shell (`enable`, `system`, `shell`, `sh`, ...) or a common download, file or recon
+tool, or when it contains a shell operator (`;`, `&&`, `||`, `|`, `$(`, a backquote) together with one of those
+words. The list is `COMMAND_WORDS` in `crates/chimera-sensor/src/command.rs`. At most 16 per session. The line
+is still recorded as the username of the `auth.attempt` that follows.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `context` | string | Closed enum. Rev 1 allows only `telnet_login`. New values need a new field rev. |
+| `command` | integer | Command number within the session. A JSON integer from 1 to 2^32−1. An explicit 0, a negative, a float, a string or an out-of-range value fails strict parse and is not coerced. |
+| `line` | string | UTF-8 text of at most 1024 bytes, measured after JSON unescaping, cut on a character boundary (invalid UTF-8 is replaced with U+FFFD). Control characters are JSON-escaped. The sensor strips userinfo, query and fragment from any URL inside `line`. |
+| `truncated` | `true`, optional | The line was cut: it exceeded 1024 bytes, or the decoy's line limit (`telnet.max_line_bytes`). `true` or omitted, never `false`. |
+| `urls` | array of strings, optional | Absolute URLs taken from the command, 1 to 8 entries, omitted when empty. Each entry is at most 256 bytes, has no userinfo, query or fragment, and is an absolute URL whose scheme is lowercase and one of `http`, `https`, `ftp` or `tftp`. |
+| `urls_truncated` | `true`, optional | More URLs were present than the 8-entry cap. `true` or omitted, never `false`. |
+
+Anything over a limit fails SIEM v5.2 strict parse; the SIEM does not truncate or coerce it. The Chimera reader
+(`Event::from_json`, through `CommandAttempt::check`) and the JSON Schema reject it too; the schema's `maxLength`
+counts characters, so the 1024-byte bound on `line` is enforced by the reader and the SIEM. A rev higher
+than the SIEM knows is rejected as `unknown_rev` and is never partially parsed. URLs are stored as text
+only: the sensor never fetches or resolves them.
+
+The SIEM mapping is in [SIEM_MAPPING.md](SIEM_MAPPING.md#commandattempt).
+
 ### `sensor.health`
 
 **Agreed with the SIEM (#123, PR #128), counter set field rev 1.** A sensor-wide report of events the sensor lost
@@ -500,7 +537,7 @@ capture), then the SIEM transport (SecureSeaHorseSIEM#28), then wire compatibili
 
 | Draft proposal | Decision | Why |
 | --- | --- | --- |
-| `schema`, `event_id` (UUIDv7), JSON Lines, `snake_case`, unknown keys ignored, breaking change → `/2` | Kept for the JSON Schema and the typed reader, which ignore unknown members. SIEM v5.2 strict parse rejects unknown keys, except for provisional fields whitelisted by field revision, as agreed for #120 (`events_dropped_oversized`, field rev 1). | The schema stays additive for older Chimera readers; the SIEM's strict parser is tighter. See [SIEM_MAPPING.md](SIEM_MAPPING.md). |
+| `schema`, `event_id` (UUIDv7), JSON Lines, `snake_case`, unknown keys ignored, breaking change → `/2` | Kept for the JSON Schema and the typed reader, which ignore unknown members. SIEM v5.2 strict parse rejects unknown keys, except for kinds and fields whitelisted by field revision, as agreed for #120 (`events_dropped_oversized`, field rev 1), #123 (`sensor.health`, field rev 1, `SENSOR_HEALTH_FIELD_REV`) and #103 (`command.attempt`, field rev 1, `COMMAND_ATTEMPT_FIELD_REV`). Unknown kinds and higher revs are rejected as `unknown_kind` / `unknown_rev` and never partially parsed. | The schema stays additive for older Chimera readers; the SIEM's strict parser is tighter. See [SIEM_MAPPING.md](SIEM_MAPPING.md). |
 | `ts` RFC 3339 UTC with milliseconds | Adopted: producers write milliseconds with `Z`; readers accept any precision | Compatible with existing records |
 | Max 64 KiB per event | Adopted (`MAX_EVENT_BYTES`), measured on the signed line. The sensor bounds captured input and drops (never truncates) anything still over the limit (#71); the shipper also counts and skips larger records | Truncating a signed record would break its signature |
 | `sensor.id` (operator string such as `chm-lab-01`) | `sensor.sensor_id` kept, defined as the persisted random UUID; `sensor.display_name` added | Owner decision #13 overrides the draft |
@@ -525,7 +562,8 @@ capture), then the SIEM transport (SecureSeaHorseSIEM#28), then wire compatibili
 ## TODO (out of scope for this version of the document)
 
 - **Artifacts.** Download URLs and uploaded payload metadata only become relevant once a decoy accepts commands or
-  uploads (for example the SSH decoy, #22). Decoys must never fetch attacker-supplied URLs. Needs its own issue.
+  uploads (for example the SSH decoy, #22). Decoys must never fetch attacker-supplied URLs.
+  [ADR 0005](adr/0005-decoy-artifacts.md) is proposed (#58, PR #132) and not yet implemented.
 - **ATT&CK tagging.** Whether the sensor or the SIEM tags techniques is part of the mapping in #12.
 - **Training labels** (`malicious`, `synthetic`, scanner allowlists, reviewer). `environment` already separates lab
   traffic from production; analyst labels belong downstream of the sensor. Pseudonymising usernames for training is

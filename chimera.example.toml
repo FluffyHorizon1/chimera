@@ -112,6 +112,9 @@ max_sessions_per_source = 4
 max_line_bytes = 256
 max_session_bytes = 16384
 failure_delay_ms = 1000
+# Emit command.attempt (#103, field rev 1) for username-prompt lines that look like shell commands.
+# Off by default; see docs/EVENT_SCHEMA.md. Commands are never run and URLs are never fetched.
+command_events = false
 
 [http]
 # Loopback only by default; exposure works as for [telnet] above and needs expose = true here too.

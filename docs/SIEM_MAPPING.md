@@ -31,9 +31,14 @@ The SIEM's severity scale is fixed: exactly the lowercase strings `low`, `medium
 
 For each record of a `0x0D` batch, the SIEM:
 
-1. parses it strictly and drops unsupported versions and unknown kinds (counted), as in EVENT_SCHEMA.md.
-   Unknown keys fail SIEM v5.2 strict parse, except for provisional fields whitelisted by field revision, as
-   agreed for #120 (`events_dropped_oversized`, field rev 1);
+1. parses it strictly and rejects unsupported versions. A kind the SIEM does not know is rejected as
+   `unknown_kind`; a field rev higher than the SIEM knows is rejected as `unknown_rev`. In both cases the
+   SIEM still verifies the record, stores it as rejected, counts it per sensor on the health view, and
+   never maps, alerts on, correlates or partially parses it. Unknown keys fail SIEM v5.2 strict parse,
+   except for kinds and fields whitelisted by field revision, as agreed for #120
+   (`events_dropped_oversized`, field rev 1), #123 (`sensor.health`, field rev 1,
+   `SENSOR_HEALTH_FIELD_REV`) and #103 (`command.attempt`, field rev 1, `COMMAND_ATTEMPT_FIELD_REV`).
+   Each rev the SIEM supports is listed explicitly;
 2. verifies the signature and the enrolment binding **on the received bytes** (see [SIGNING.md](SIGNING.md) and
    #75); a record that fails is rejected, not mapped. Verification comes before stripping because the signature
    covers the unstripped record; for a stripped record the SIEM stores the verification result;
@@ -78,6 +83,8 @@ For each record of a `0x0D` batch, the SIEM:
 - `http.request`: `method`, `target` and `status`. `target` is the path only (at most 256 bytes): user
   information, query, fragment and path parameters are removed, so no parameter value reaches correlation. Never
   header values or the body (which sensors no longer store).
+- `command.attempt` (**agreed, field rev 1**, `COMMAND_ATTEMPT_FIELD_REV`; #103; off by default): `context`, `command` and `truncated` / `urls_truncated` when present. Never `line` or
+  `urls`.
 
 ## Category and severity per kind
 
@@ -90,15 +97,15 @@ For each record of a `0x0D` batch, the SIEM:
 | `session.end` | | `deception.session.end` | `low` | Session summary |
 | `http.request` | | `deception.http.request` | `low` | Request to an HTTP decoy |
 | `sensor.health` | | `deception.sensor.health` | `low` | Sensor-wide counts of lost events (#123, agreed, field rev 1); health view only, never correlated |
+| `command.attempt` | | `deception.command.attempt` | `medium` | Command line captured by a decoy (#103, agreed, field rev 1; off by default). `high` only through HIGH-A and HIGH-B, which never escalate to `critical` |
 
 - The condition uses `password.length`, which is present in every password mode, so the result does not depend on
   how the sensor captures passwords.
-- **Command or exploit attempts** have no kind of their own yet: decoys never grant access, so there is no command
-  execution to report. The SIEM may raise a single `http.request` with its own content rules (for example its Sigma
-  rules), **at most to `medium`**. A future command kind would also be `medium` per event, with repeat rules for
-  `high`.
-- New kinds are additive (EVENT_SCHEMA.md). Until a mapping is agreed for one, the SIEM stores it and maps it as
-  `deception.<kind>` at `low`.
+- The SIEM may still raise a single `http.request` with its own content rules (for example its Sigma
+  rules), **at most to `medium`**.
+- New kinds are additive (EVENT_SCHEMA.md). A kind or field rev the SIEM does not know is rejected
+  (`unknown_kind` / `unknown_rev`) as in [Ingest order](#ingest-order), and is never mapped at a default
+  severity.
 
 ### `sensor.health`
 
@@ -124,9 +131,42 @@ SIEM v5.2 strict parse:
 - The SIEM stores at most one `sensor.health` per sensor per 60 s. Excess reports are counted, flagged as a
   sensor-health anomaly, and not stored.
 
-Unknown keys in any event fail SIEM v5.2 strict parse, except for provisional fields that have been whitelisted
-by field revision, as agreed for #120 (`events_dropped_oversized`, field rev 1). The JSON Schema and the typed
-Chimera reader still ignore unknown members; that tolerance does not apply to the SIEM's strict parser.
+Unknown keys in any event fail SIEM v5.2 strict parse, except for kinds and fields that have been
+whitelisted by field revision, as agreed for #120 (`events_dropped_oversized`, field rev 1), #123
+(`sensor.health`, field rev 1, `SENSOR_HEALTH_FIELD_REV`) and #103 (`command.attempt`, field rev 1,
+`COMMAND_ATTEMPT_FIELD_REV`). The JSON Schema and the typed Chimera reader still ignore unknown
+members; that tolerance does not apply to the SIEM's strict parser.
+
+### `command.attempt`
+
+The SIEM has agreed this kind as **field rev 1** (#103, `COMMAND_ATTEMPT_FIELD_REV` in `chimera-event`,
+and `field_rev` in `schemas/siem-mapping.v1.json`). The sensor emits it only when turned on; it is
+**off by default** (`telnet.command_events = false`). A single event maps to category
+`deception.command.attempt` at `medium`. Only verified `production` events feed rules.
+
+SIEM v5.2 strict parse (rev 1):
+
+- `context` is a closed enum: only `telnet_login` in rev 1. Any other value, and any new value, needs a
+  new field rev; an unknown value fails parse.
+- `command` is a JSON integer from 1 to 2^32−1. An explicit 0, a negative, a float, a string or an
+  out-of-range value fails parse and is not coerced.
+- `line` is UTF-8 text of at most 1024 bytes, measured after JSON unescaping, with control characters
+  JSON-escaped. A longer value fails parse; the SIEM does not truncate it.
+- `truncated` is `true` or omitted, never `false`.
+- `urls` is an array of 1 to 8 entries and is omitted when empty. Each entry is at most 256 bytes, has
+  no userinfo, query or fragment, and is an absolute URL whose scheme is lowercase and one of `http`,
+  `https`, `ftp` or `tftp`. Anything outside those rules fails parse; the SIEM does not truncate the
+  array or the entries.
+- `urls_truncated` is `true` or omitted, never `false`.
+- A rev higher than the SIEM knows is rejected as `unknown_rev` and is never partially parsed.
+
+The SIEM re-applies userinfo, query and fragment stripping to `urls` and to any URL found inside
+`line`. `line` is stored and searchable for analysts, always escaped, and never placed in `detail` or
+in SIEM log lines. `urls` are shown only as defanged text (`hxxp`, `[.]`), never as links. The SIEM
+never fetches or resolves them and never sends them to outside services. Matching against locally
+loaded indicator lists is allowed, with no network access.
+
+Alerts are deduplicated to one per (`tenant`, `sensor_id`, source, `category`) per hour.
 
 ## Correlation and rules
 
@@ -153,6 +193,8 @@ The SIEM decides "repeated"; sensors stay stateless about severity. The values a
 | --- | --- | --- | --- | --- |
 | HIGH 1: `deception_credential_spray` | (`tenant`, source), source aggregated to IPv4 `/32` or IPv6 `/64` | 3 or more distinct `event_id`s of `deception.auth.credential`, on any of the tenant's sensors | 600 s (sliding) | `high` |
 | HIGH 2: `deception_credential_reuse` | (`tenant`, `password.key_id`, `password.hmac_sha256`), never the value | the same fingerprint on 2 or more distinct enrolled sensors (`sensor_id`s) | 86400 s (24 h) (sliding) | `high` |
+| HIGH-A: `deception_command_multi_sensor` | (`tenant`, source), source aggregated to IPv4 `/32` or IPv6 `/64` | `deception.command.attempt` on 2 or more distinct enrolled sensors (`sensor_id`s) | 3600 s (sliding) | `high` |
+| HIGH-B: `deception_command_url_reuse` | (`tenant`, normalised URL) | the same normalised URL from 3 or more distinct source prefixes | 86400 s (24 h) (sliding) | `high` |
 
 - HIGH 1 counts attempts **before** the per-session collapse used for the escalation feed, so one session making 3
   attempts is "repeated". Its cooldown is per (`tenant`, source), not global. Its result is fed back into
@@ -165,13 +207,24 @@ The SIEM decides "repeated"; sensors stay stateless about severity. The values a
   two deployments of a tenant with different keys produce different HMACs for the same password and never match.
   Give every sensor of a tenant the same key file and `key_id`, and give each tenant its own key, never shared
   across tenants. The SIEM records the `key_id`s seen per tenant and flags a `key_id` that appears under two tenants.
-- Neither rule ever gives `critical`.
+- Neither HIGH 1 nor HIGH 2 ever gives `critical`.
+- HIGH-A (#103, `command.attempt`): the same (`tenant`, source /32 or /64) with `command.attempt` on 2
+  or more distinct enrolled sensors within a 3600 s sliding window. One alert per (`tenant`, source)
+  per hour. Late-arrival clamping applies as for the other rules. This `high` is **kept out of** the
+  `critical` escalation feed.
+- HIGH-B (#103, `command.attempt`): the same (`tenant`, normalised URL) from 3 or more distinct source
+  prefixes within 86400 s. Normalising means lower-casing the scheme and host, dropping the default
+  port, and stripping userinfo, query and fragment as above. One alert per (`tenant`, URL) per 24 h.
+  Never across tenants. Late-arrival clamping applies. This `high` is **kept out of** the `critical`
+  escalation feed.
+- HIGH-A and HIGH-B never give `critical`.
 
 ### Escalation to `critical`
 
 - **Coordinated attack (`multi_device_campaign`, `critical`):** 2 or more distinct enrolled sensors (`sensor_id`s, equivalently bound `device_id`s) of the same tenant, each contributing a verified `high`, within 300 s
   (the SIEM's campaign window). The rule and its cooldown are per tenant; the correlation-feed deduplication
   applies, so one session counts once. A decoy plus a real host of the same tenant counts as two devices.
+  HIGH-A and HIGH-B `command.attempt` highs are kept out of this feed.
 - Single events (at most `medium`) never feed the escalation directly.
 
 ### Other rules
@@ -210,7 +263,10 @@ the counters (`suppressed`, `events_dropped`, `events_dropped_oversized`, `durat
 `captured_bytes`, `total_bytes`, `requests`), `auth.attempt` `attempt`, `method`, `username.text`,
 `password.mode`, `password.length`, `password.hmac_sha256`, `password.key_id`, `raw_input.hmac_sha256` and
 `raw_input.key_id`, `telnet.options`, `http.request` `method`, `target`, `version`, `status` and header **names**,
-`body.declared_length`, and `sig.key_id` with the SIEM's signature state.
+`body.declared_length`, `command.attempt` `context`, `command`, `truncated` and `urls_truncated`,
+and `sig.key_id` with the SIEM's signature state. `command.attempt` `line` may be stored and searched
+by analysts (always escaped) but is not placed in `detail` or in log lines. `urls` may be stored
+after stripping and shown only as defanged text, never as links, and are not placed in `detail`.
 
 - `sensor.display_name` is a display label only: it may be shown (escaped) but never indexed for matching,
   correlation or authorisation (#75).
@@ -235,6 +291,9 @@ Chimera events carry only identifiers and counters, never captured fields.
 - `http.request` header values of `Authorization`, `Proxy-Authorization` and `Cookie`, always. Header names stay
   indexable.
 - `username.raw_b64` and other `raw_b64` members may be stored but not indexed.
+- `command.attempt` `urls`, and any URL found inside `line`: the SIEM re-applies the sensor's
+  stripping of userinfo, query and fragment. These values never go in `detail` or in log lines.
+  The SIEM never fetches, resolves or forwards them.
 
 `sig.value` may be stored for re-verification; it is not useful as an index.
 

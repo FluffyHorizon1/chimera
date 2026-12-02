@@ -626,6 +626,9 @@ pub struct TelnetConfig {
     pub max_session_bytes: u64,
     /// Delay before `Login incorrect`, as real systems do.
     pub failure_delay_ms: u64,
+    /// Emit a `command.attempt` event for each line typed at the username prompt that looks like a shell command
+    /// (#103, agreed with the SIEM as field rev 1; ADR 0005). Off by default.
+    pub command_events: bool,
 }
 
 impl Default for TelnetConfig {
@@ -644,6 +647,7 @@ impl Default for TelnetConfig {
             max_line_bytes: 256,
             max_session_bytes: 16 * 1024,
             failure_delay_ms: 1000,
+            command_events: false,
         }
     }
 }
@@ -1053,6 +1057,41 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn toml_parser_stays_strict() {
+        // Pins the parser behaviour the sensor relies on across toml crate upgrades (#100).
+        let base = "[sensor]\nname = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n";
+        assert!(
+            parse(&format!("{base}name = \"c\"\n[telnet]\n")).is_err(),
+            "duplicate key"
+        );
+        assert!(
+            parse(&format!("{base}[telnet]\n[telnet]\n")).is_err(),
+            "duplicate table"
+        );
+        assert!(
+            parse(&format!("{base}[telnet]\nmax_attempts = \"3\"\n")).is_err(),
+            "wrong type"
+        );
+        assert!(
+            parse(&format!("{base}[telnet]\nmax_attempts = 3.0\n")).is_err(),
+            "float for int"
+        );
+        assert!(
+            parse(&format!("{base}[telnet]\nhostname = \"a\"")).is_ok(),
+            "no final newline"
+        );
+        assert!(
+            parse(&format!("{base}[telnet\n")).is_err(),
+            "unterminated table header"
+        );
+        // The example config survives a parse, print, parse round trip unchanged.
+        let text = include_str!("../../../chimera.example.toml");
+        let value: toml::Table = toml::from_str(text).unwrap();
+        let again: toml::Table = toml::from_str(&toml::to_string(&value).unwrap()).unwrap();
+        assert_eq!(value, again);
     }
 
     const SENSOR: &str =
