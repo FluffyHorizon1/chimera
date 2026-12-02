@@ -212,9 +212,10 @@ impl Heartbeat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_fixtures as fx;
 
     fn key() -> SessionKey {
-        SessionKey::new([7u8; HMAC_KEY_LEN])
+        SessionKey::new(fx::SESSION_KEY)
     }
 
     fn hex(b: &[u8]) -> String {
@@ -232,12 +233,9 @@ mod tests {
     #[test]
     fn hmac_is_plain_hmac_sha256() {
         // RFC 4231 test case 2.
-        let mut mac = HmacSha256::new_from_slice(b"Jefe").unwrap();
-        mac.update(b"what do ya want for nothing?");
-        assert_eq!(
-            hex(&mac.finalize().into_bytes()),
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-        );
+        let mut mac = HmacSha256::new_from_slice(fx::RFC4231_2_KEY).unwrap();
+        mac.update(fx::RFC4231_2_DATA);
+        assert_eq!(hex(&mac.finalize().into_bytes()), fx::RFC4231_2_MAC);
     }
 
     #[test]
@@ -271,7 +269,7 @@ mod tests {
         assert_eq!(header.payload_len, 7);
         assert!(verify(&key(), &header, &frame[HEADER_LEN..]));
         assert!(!verify(
-            &SessionKey::new([8u8; 32]),
+            &SessionKey::new(fx::OTHER_SESSION_KEY),
             &header,
             &frame[HEADER_LEN..]
         ));
