@@ -36,6 +36,9 @@ For each tag `vX.Y.Z`:
 
 To check a download, run `sha256sum -c SHA256SUMS --ignore-missing` in the download directory.
 
+Signing and build provenance for release assets are planned in [ADR 0006](adr/0006-release-signing-provenance.md)
+(proposed). Until they are implemented, `SHA256SUMS` is the only check.
+
 ## Permissions
 
 The workflow's token is `contents: read` everywhere except the final upload job, which gets `contents: write` to
