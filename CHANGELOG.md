@@ -2,10 +2,11 @@
 
 All notable changes to this project are recorded here.
 
-## Unreleased
+## 0.2.0 — 2026-12-02 (pre-release)
 
-The workspace crate version is `0.2.0` (it stayed at `0.1.0` through v0.1.1), so `sensor.software` reads
-`chimera-sensor 0.2.0`. There is no v0.2.0 tag or GitHub release yet.
+GitHub pre-release; the tag and the release are created separately, after this heading is merged. Nothing is
+published to crates.io or other registries. The workspace crate version is `0.2.0` (it stayed at `0.1.0`
+through v0.1.1), so `sensor.software` reads `chimera-sensor 0.2.0`.
 
 ### Added
 
@@ -21,6 +22,10 @@ The workspace crate version is `0.2.0` (it stayed at `0.1.0` through v0.1.1), so
 
 ### Changed
 
+- Dependency and CI updates: `base64` 0.23 without its SIMD default feature (PR #140), `actions/checkout` v7
+  (PR #96), `sha2` 0.11.3 and `pin-project-lite` 0.2.19 in place of yanked versions (PRs #137 and #143), and CI
+  aligned with the SCS CI and Security Standard v1.0 (PR #136), plus a non-required `secret-scan (gitleaks)` job
+  (PR #147). The seven required checks are unchanged.
 - Docs mark decoy profiles (#23, PR #135) done, record [ADR 0005](docs/adr/0005-decoy-artifacts.md)
   for artifacts (#58, PR #132) as proposed (not yet implemented), and record the flaky Windows test
   fix (#133, PR #138).
