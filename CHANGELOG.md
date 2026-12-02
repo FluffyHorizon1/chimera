@@ -12,9 +12,12 @@ The workspace crate version is `0.2.0` (it stayed at `0.1.0` through v0.1.1), so
 - Built-in decoy profiles (#23, PR #135): four generic profiles each for Telnet and HTTP, selected by
   `profile`, with explicit `hostname`, `banner`, `server_header` and `title` settings winning. See
   [`docs/PROFILES.md`](docs/PROFILES.md). Existing configurations behave as before.
-- Docs record `command.attempt` (#103) as **agreed, field rev 1** (`COMMAND_ATTEMPT_FIELD_REV`),
-  implementation pending and off by default (`telnet.command_events = false`). See
-  [`docs/EVENT_SCHEMA.md`](docs/EVENT_SCHEMA.md) and [`docs/SIEM_MAPPING.md`](docs/SIEM_MAPPING.md).
+- `command.attempt` event kind (#103), **agreed with the SIEM as field rev 1** (`COMMAND_ATTEMPT_FIELD_REV`):
+  shell-like lines typed at the Telnet username prompt, with the URLs they name recorded as data only (never
+  fetched; userinfo, query and fragment removed, also inside the line). Off by default
+  (`telnet.command_events = false`). `medium`; `high` only through the SIEM repeat rules HIGH-A and HIGH-B,
+  which never feed the `critical` escalation. See [`docs/EVENT_SCHEMA.md`](docs/EVENT_SCHEMA.md),
+  [`docs/SIEM_MAPPING.md`](docs/SIEM_MAPPING.md) and ADR 0005.
 
 ### Changed
 
@@ -24,6 +27,8 @@ The workspace crate version is `0.2.0` (it stayed at `0.1.0` through v0.1.1), so
 
 ### Changed (Rust API)
 
+- `EventBody::CommandAttempt` and `EnvelopeError::InvalidCommand` are new variants: exhaustive matches need an
+  arm. `siem_mapping::RepeatRule` has a new `feeds_critical` field, and `REPEAT_RULES` now has four entries.
 - `TelnetConfig::hostname` and `banner`, and `HttpConfig::server_header` and `title`, are now `Option<String>`
   (unset means the profile's value). Use `TelnetConfig::persona()`, `HttpConfig::server_header()` and
   `HttpConfig::title()` for the effective values.
