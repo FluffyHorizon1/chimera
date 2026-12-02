@@ -21,6 +21,8 @@ The workspace crate version is `0.2.0` (it stayed at `0.1.0` through v0.1.1), so
 - Docs mark decoy profiles (#23, PR #135) done, record [ADR 0005](docs/adr/0005-decoy-artifacts.md)
   for artifacts (#58, PR #132) as proposed (not yet implemented), and record the flaky Windows test
   fix (#133, PR #138).
+- The `toml` config parser is now 1.x (replaces Dependabot #100). Configuration files that parsed before
+  parse the same way; duplicate keys and tables, wrong types and unknown fields are still rejected.
 
 ### Changed (Rust API)
 
