@@ -69,7 +69,7 @@ pub const INDICATOR_PREFIX_LEN: (u8, u8) = (32, 64);
 /// A SIEM correlation rule that raises repeated activity to `high` (agreed in the SIEM review of #12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RepeatRule {
-    /// The review's label (`HIGH 1`, `HIGH 2`).
+    /// The review's label (`HIGH 1`, `HIGH 2`; `HIGH-A`, `HIGH-B` for command attempts, #103).
     pub id: &'static str,
     /// Rule name.
     pub name: &'static str,
@@ -89,10 +89,13 @@ pub struct RepeatRule {
     pub result_category: &'static str,
     /// Alert deduplication / cooldown.
     pub alert_once_per: &'static str,
+    /// Whether the rule's `high` feeds the `critical` escalation (`multi_device_campaign`). Command-attempt highs
+    /// (#103) do not.
+    pub feeds_critical: bool,
 }
 
 /// The SIEM decides "repeated": these rules, not the sensor.
-pub const REPEAT_RULES: [RepeatRule; 2] = [
+pub const REPEAT_RULES: [RepeatRule; 4] = [
     RepeatRule {
         id: "HIGH 1",
         name: "deception_credential_spray",
@@ -104,6 +107,7 @@ pub const REPEAT_RULES: [RepeatRule; 2] = [
         severity: Severity::High,
         result_category: "deception.auth.repeated",
         alert_once_per: "(tenant, source) cooldown",
+        feeds_critical: true,
     },
     RepeatRule {
         id: "HIGH 2",
@@ -116,6 +120,34 @@ pub const REPEAT_RULES: [RepeatRule; 2] = [
         severity: Severity::High,
         result_category: "deception.credential.reuse",
         alert_once_per: "(tenant, password.key_id, password.hmac_sha256) per 24 h",
+        feeds_critical: true,
+    },
+    // #103, agreed with the command.attempt field rev 1. Never critical: these highs stay out of the escalation.
+    RepeatRule {
+        id: "HIGH-A",
+        name: "deception_command_multi_sensor",
+        category: CATEGORY_COMMAND,
+        group_by: "(tenant, source): indicator aggregated to the prefix lengths in indicator_prefix_len",
+        count: "distinct enrolled sensor_ids",
+        threshold: 2,
+        window_secs: 3_600,
+        severity: Severity::High,
+        result_category: "deception.command.repeated",
+        alert_once_per: "(tenant, source) per hour",
+        feeds_critical: false,
+    },
+    RepeatRule {
+        id: "HIGH-B",
+        name: "deception_command_url_reuse",
+        category: CATEGORY_COMMAND,
+        group_by: "(tenant, normalised URL from data.urls); the URL is never fetched or resolved",
+        count: "distinct sources, indicator aggregated to the prefix lengths in indicator_prefix_len",
+        threshold: 3,
+        window_secs: 86_400,
+        severity: Severity::High,
+        result_category: "deception.command.url_reuse",
+        alert_once_per: "(tenant, normalised URL) per 24 h",
+        feeds_critical: false,
     },
 ];
 
@@ -205,6 +237,9 @@ pub const MAX_TARGET_USER_BYTES: usize = 128;
 /// Largest HTTP request target copied into `detail`, in bytes.
 pub const MAX_DETAIL_TARGET_BYTES: usize = 256;
 
+/// Category of a `command.attempt` (#103, agreed, field rev 1).
+pub const CATEGORY_COMMAND: &str = "deception.command.attempt";
+
 /// Category of an `auth.attempt` that submitted a non-empty password.
 pub const CATEGORY_CREDENTIAL: &str = "deception.auth.credential";
 
@@ -219,6 +254,7 @@ pub fn category(event: &Event) -> &'static str {
         EventBody::SessionEnd(_) => "deception.session.end",
         EventBody::HttpRequest(_) => "deception.http.request",
         EventBody::SensorHealth(_) => "deception.sensor.health",
+        EventBody::CommandAttempt(_) => CATEGORY_COMMAND,
     }
 }
 
@@ -236,6 +272,9 @@ pub fn suggested_severity(event: &Event) -> Severity {
         // Credential submission, or an attempt without a password (for example a user name only). Repeated
         // submissions are `high` only through the SIEM's repeat rules.
         EventBody::AuthAttempt(_) => Severity::Medium,
+        // #103 (agreed, field rev 1): a command sent blind to a decoy. `medium` per event; `high` only through the
+        // SIEM's HIGH-A / HIGH-B repeat rules (docs/SIEM_MAPPING.md), never `critical`.
+        EventBody::CommandAttempt(_) => Severity::Medium,
     }
 }
 
@@ -336,6 +375,18 @@ fn detail(event: &Event) -> String {
                     d.insert(k.into(), n.get().into());
                 }
             }
+        }
+        EventBody::CommandAttempt(c) => {
+            // Identifiers and counts only: the line and URLs are attacker text and stay in the stored event.
+            d.insert(
+                "context".into(),
+                serde_json::to_value(c.context).unwrap_or_default(),
+            );
+            d.insert("command".into(), c.command.get().into());
+            d.insert(
+                "url_count".into(),
+                c.urls.as_ref().map_or(0, Vec::len).into(),
+            );
         }
         EventBody::HttpRequest(h) => {
             d.insert("method".into(), prefix(&h.method.text, 16).into());
@@ -456,6 +507,7 @@ pub fn mapping_table() -> Value {
                 "severity": r.severity.as_str(),
                 "result_category": r.result_category,
                 "alert_once_per": r.alert_once_per,
+                "feeds_critical": r.feeds_critical,
             })).collect::<Vec<_>>(),
             "suggested_rules": SUGGESTED_RULES.iter().map(|r| json!({
                 "name": r.name,
@@ -466,7 +518,7 @@ pub fn mapping_table() -> Value {
             })).collect::<Vec<_>>(),
             "critical": {
                 "rule": "multi_device_campaign",
-                "requires": "at least min_distinct_devices distinct enrolled sensor_ids (bound device_ids) of the same tenant, each contributing a verified high, within window_secs",
+                "requires": "at least min_distinct_devices distinct enrolled sensor_ids (bound device_ids) of the same tenant, each contributing a verified high from a repeat rule with feeds_critical, within window_secs; command-attempt highs (HIGH-A, HIGH-B) never count",
                 "min_distinct_devices": CRITICAL_MIN_DISTINCT_DEVICES,
                 "window_secs": CRITICAL_WINDOW_SECS,
                 "scope": "per tenant, including the cooldown",
@@ -500,6 +552,8 @@ pub fn mapping_table() -> Value {
              "meaning": "HTTP request to a decoy (the SIEM's content rules may raise it, at most to medium); detail.target is the path only"},
             {"kind": "sensor.health", "category": "deception.sensor.health", "severity": "low", "field_rev": crate::SENSOR_HEALTH_FIELD_REV,
              "meaning": "sensor-wide counts of events the sensor lost (#123, agreed, counter set field rev 1); a sensor-health signal for the SIEM's health view that never feeds correlation, alerts or response; machine_ip and indicator are empty"},
+            {"kind": "command.attempt", "category": CATEGORY_COMMAND, "severity": "medium", "field_rev": crate::COMMAND_ATTEMPT_FIELD_REV,
+             "meaning": "a line that looks like a shell command, sent to a decoy that never runs anything (#103, agreed, field rev 1); off by default on sensors; detail carries context, command number and URL count, never the line or URLs; URLs are shown defanged and never fetched; high only through repeat rules HIGH-A and HIGH-B, never critical, and command highs stay out of the critical escalation feed"},
         ],
     })
 }
