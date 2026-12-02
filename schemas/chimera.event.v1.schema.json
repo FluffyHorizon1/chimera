@@ -53,6 +53,65 @@
       ],
       "type": "object"
     },
+    "CommandAttempt": {
+      "description": "A line that looks like a shell command, received by a decoy that never runs anything (`command.attempt`).\n\nAgreed with the SIEM (#103), field rev 1 ([`COMMAND_ATTEMPT_FIELD_REV`]): category `deception.command.attempt`,\n`medium`. Bounds and handling follow ADR 0005 (`docs/adr/0005-decoy-artifacts.md`): the line and the URLs are\ninert data, never executed, resolved or fetched. [`CommandAttempt::check`] enforces the rev 1 bounds, and\n[`Event::check_envelope`] applies it on read.",
+      "properties": {
+        "command": {
+          "description": "1-based command number within the session, an integer from 1 to 2^32-1.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "context": {
+          "$ref": "#/$defs/CommandContext",
+          "description": "Where the line was received (closed set, see [`CommandContext`])."
+        },
+        "line": {
+          "description": "The line as received, as UTF-8 (invalid sequences replaced with U+FFFD) of at most 1024 bytes measured on the\nunescaped string, cut on a character boundary. User information, query and fragment are removed from every\nURL in it. Control characters are JSON-escaped. Attacker input: never execute or interpret it.",
+          "maxLength": 1024,
+          "type": "string"
+        },
+        "truncated": {
+          "const": true,
+          "description": "`true` when the line was cut (by the decoy's line limit or [`MAX_COMMAND_LINE_BYTES`]); omitted otherwise,\nnever `false`.",
+          "type": "boolean"
+        },
+        "urls": {
+          "description": "The URLs named in the line, in order, as data only: never resolved or fetched. 1 to 8 entries, omitted when\nthere are none. Each is absolute, with a scheme in [`COMMAND_URL_SCHEMES`], no user information, query or\nfragment, and at most 256 bytes.",
+          "items": {
+            "maxLength": 256,
+            "minLength": 1,
+            "pattern": "^(http|https|ftp|tftp)://[^/?#@\\s]+(/[^?#\\s]*)?$",
+            "type": "string"
+          },
+          "maxItems": 8,
+          "minItems": 1,
+          "type": "array"
+        },
+        "urls_truncated": {
+          "const": true,
+          "description": "`true` when the line named more URLs than are recorded; omitted otherwise, never `false`.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "command",
+        "context",
+        "line"
+      ],
+      "type": "object"
+    },
+    "CommandContext": {
+      "description": "Where a `command.attempt` line was received. A closed set per field revision: rev 1 has only `telnet_login`.",
+      "oneOf": [
+        {
+          "const": "telnet_login",
+          "description": "Typed at a Telnet username prompt (never a password prompt).",
+          "type": "string"
+        }
+      ]
+    },
     "EndReason": {
       "description": "Part of `chimera.event/1` as agreed with the SIEM side in #8.",
       "oneOf": [
@@ -970,6 +1029,23 @@
         },
         "kind": {
           "const": "sensor.health",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A line that looks like a shell command, sent to a decoy that never runs anything. Agreed with the SIEM (#103,\nfield rev 1, [`COMMAND_ATTEMPT_FIELD_REV`]); sensors emit it only when the operator turns it on.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/CommandAttempt"
+        },
+        "kind": {
+          "const": "command.attempt",
           "type": "string"
         }
       },
