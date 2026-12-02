@@ -450,20 +450,29 @@ evaluate or interpolate them.
 ### `command.attempt`
 
 **Agreed with the SIEM (#103), field rev 1** (`COMMAND_ATTEMPT_FIELD_REV` in `chimera-event`, and `field_rev`
-in `schemas/siem-mapping.v1.json`, when implemented). Implementation is pending. The sensor emits this kind
-only when it is turned on; it is **off by default** (`telnet.command_events = false`). A command line is
-attacker input that a decoy captured; decoys never execute it.
+in `schemas/siem-mapping.v1.json`). The sensor emits this kind only when it is turned on; it is **off by default**
+(`telnet.command_events = false`). A command line is attacker input that a decoy captured; decoys never execute
+it. Artifact handling follows [ADR 0005](adr/0005-decoy-artifacts.md).
+
+The Telnet decoy records a line typed at the username prompt (never the password prompt, so a password is never
+recorded as a command) when its first word, after any leading directory path and ignoring case, is a shell name,
+a word bots send to reach a shell (`enable`, `system`, `shell`, `sh`, ...) or a common download, file or recon
+tool, or when it contains a shell operator (`;`, `&&`, `||`, `|`, `$(`, a backquote) together with one of those
+words. The list is `COMMAND_WORDS` in `crates/chimera-sensor/src/command.rs`. At most 16 per session. The line
+is still recorded as the username of the `auth.attempt` that follows.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `context` | string | Closed enum. Rev 1 allows only `telnet_login`. New values need a new field rev. |
 | `command` | integer | Command number within the session. A JSON integer from 1 to 2^32−1. An explicit 0, a negative, a float, a string or an out-of-range value fails strict parse and is not coerced. |
-| `line` | string | UTF-8 text of at most 1024 bytes, measured after JSON unescaping. Control characters are JSON-escaped. The sensor strips userinfo, query and fragment from any URL inside `line`. |
-| `truncated` | `true`, optional | The line exceeded 1024 bytes and was cut to that limit. `true` or omitted, never `false`. |
+| `line` | string | UTF-8 text of at most 1024 bytes, measured after JSON unescaping, cut on a character boundary (invalid UTF-8 is replaced with U+FFFD). Control characters are JSON-escaped. The sensor strips userinfo, query and fragment from any URL inside `line`. |
+| `truncated` | `true`, optional | The line was cut: it exceeded 1024 bytes, or the decoy's line limit (`telnet.max_line_bytes`). `true` or omitted, never `false`. |
 | `urls` | array of strings, optional | Absolute URLs taken from the command, 1 to 8 entries, omitted when empty. Each entry is at most 256 bytes, has no userinfo, query or fragment, and is an absolute URL whose scheme is lowercase and one of `http`, `https`, `ftp` or `tftp`. |
 | `urls_truncated` | `true`, optional | More URLs were present than the 8-entry cap. `true` or omitted, never `false`. |
 
-Anything over a limit fails SIEM v5.2 strict parse; the SIEM does not truncate or coerce it. A rev higher
+Anything over a limit fails SIEM v5.2 strict parse; the SIEM does not truncate or coerce it. The Chimera reader
+(`Event::from_json`, through `CommandAttempt::check`) and the JSON Schema reject it too; the schema's `maxLength`
+counts characters, so the 1024-byte bound on `line` is enforced by the reader and the SIEM. A rev higher
 than the SIEM knows is rejected as `unknown_rev` and is never partially parsed. URLs are stored as text
 only: the sensor never fetches or resolves them.
 
