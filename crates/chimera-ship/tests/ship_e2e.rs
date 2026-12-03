@@ -154,6 +154,40 @@ async fn unreachable_siem_is_retried_with_backoff_until_it_recovers() {
 }
 
 #[tokio::test]
+async fn backlog_gauges_track_unconfirmed_spool_data() {
+    let pki = Pki::generate();
+    let siem = MockSiem::start(&pki).await;
+    siem.state.behaviour.lock().unwrap().reject_connections = usize::MAX;
+    let work = tempfile::tempdir().unwrap();
+    let spool = work.path().join("spool");
+    append(&spool, DAY1, &(0..3).map(event_line).collect::<Vec<_>>());
+    append(&spool, DAY2, &(3..5).map(event_line).collect::<Vec<_>>());
+    let total = std::fs::metadata(spool.join(DAY1)).unwrap().len()
+        + std::fs::metadata(spool.join(DAY2)).unwrap().len();
+
+    let run = start(siem.config(&pki, spool, work.path().join("state")));
+    // The SIEM refuses connections: everything is backlog.
+    assert!(
+        wait_until(10, || {
+            ShipStats::get(&run.stats.backlog_bytes) == total
+                && ShipStats::get(&run.stats.backlog_files) == 2
+        })
+        .await
+    );
+    siem.state.behaviour.lock().unwrap().reject_connections = 0;
+    assert!(wait_until(10, || siem.state.records().len() >= 5).await);
+    // Once confirmed, the next spool read reports no backlog.
+    assert!(
+        wait_until(10, || {
+            ShipStats::get(&run.stats.backlog_bytes) == 0
+                && ShipStats::get(&run.stats.backlog_files) == 0
+        })
+        .await
+    );
+    run.stop().await;
+}
+
+#[tokio::test]
 async fn session_without_a_matching_hmac_key_never_advances_the_cursor() {
     let pki = Pki::generate();
     let siem = MockSiem::start(&pki).await;

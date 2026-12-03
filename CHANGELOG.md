@@ -2,6 +2,13 @@
 
 All notable changes to this project are recorded here.
 
+## Unreleased
+
+### Added
+
+- Shipper backlog gauges `chimera_ship_backlog_bytes` and `chimera_ship_backlog_files`: spool data after the
+  committed cursor, on the metrics endpoint and in the periodic metrics logs (#130). See `docs/METRICS.md`.
+
 ## 0.2.0 — 2026-12-02 (pre-release)
 
 GitHub pre-release; the tag and the release are created separately, after this heading is merged. Nothing is

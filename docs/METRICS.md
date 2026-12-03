@@ -79,6 +79,14 @@ The endpoint and the logs run only while shipping is enabled.
 | `chimera_ship_records_skipped_total` | counter | `reason` | Spool records not sent: `invalid`, `oversized`, `truncated`, `foreign_sensor` (another sensor's record), `unsigned_production` |
 | `chimera_ship_missing_files_total` | counter | | Spool files deleted before they were fully shipped |
 | `chimera_ship_normalised_omit_total` | counter | | Records sent with password mode `omit` rewritten to `none` |
+| `chimera_ship_backlog_bytes` | gauge | | Spool bytes after the committed cursor, not yet confirmed by the SIEM (#130) |
+| `chimera_ship_backlog_files` | gauge | | Spool files with bytes after the committed cursor |
 
 Alert on any increase of `records_skipped_total` with `reason` `foreign_sensor` or `unsigned_production`, and of
 `missing_files_total`.
+
+The backlog gauges are measured from file sizes (no spool content is read) each time the shipper reads the spool,
+that is every `poll_interval_ms` when idle and before each batch. They include a line the sensor is still writing,
+so a small non-zero value is normal. A backlog that keeps growing while `records_delivered_total` stays flat means
+the shipper cannot deliver (check `connect_failures_total` and `delivery_failures_total`); left alone, sensor
+retention will eventually delete unshipped files (`missing_files_total`).
