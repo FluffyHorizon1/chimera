@@ -40,7 +40,7 @@ pub fn check_private_file(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Give a file a protected access control list (no inheritance from its folder) that grants full control only to the
+/// Give a file a protected access control list (explicit entries reset, no inheritance from its folder) that grants full control only to the
 /// current account, `SYSTEM` and `Administrators`, and check the result: the Windows counterpart of creating a file
 /// with mode `0600`. A no-op off Windows.
 pub fn restrict_file(path: &Path) -> io::Result<()> {
@@ -250,6 +250,12 @@ pub mod windows {
         let sid = current_user_sid()
             .map_err(|e| super::step_error("looking up the current account (whoami /user)", e))?;
         let me = format!("*{sid}:F");
+        // Drop explicit entries first (`/reset` leaves only what the folder passes down), then the inherited ones.
+        run(
+            "icacls.exe",
+            &[path.as_os_str(), "/reset".as_ref(), "/Q".as_ref()],
+        )
+        .map_err(|e| super::step_error(&format!("icacls /reset on {}", path.display()), e))?;
         run(
             "icacls.exe",
             &[
