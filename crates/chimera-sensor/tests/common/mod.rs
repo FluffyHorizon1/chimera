@@ -54,6 +54,13 @@ impl Validator {
         Self { schemas, index }
     }
 
+    /// Validate one JSON value as received (for example a spool line), not re-serialised.
+    pub fn check_value(&self, value: &serde_json::Value) {
+        if let Err(e) = self.schemas.validate(value, self.index) {
+            panic!("does not validate: {e:#}\n{value}");
+        }
+    }
+
     pub fn check_all(&self, events: &[Event]) {
         for event in events {
             let value = serde_json::to_value(event).unwrap();
