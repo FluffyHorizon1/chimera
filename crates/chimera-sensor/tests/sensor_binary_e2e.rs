@@ -244,11 +244,12 @@ fn sensor_binary_end_to_end_events_match_the_schema() {
     read_until(&mut s, b"\r\n\r\n");
     drop(s);
 
-    // SSH: identification line and key exchange offer; the decoy closes after it.
+    // SSH: identification line and key exchange offer, then the client gives up before the key exchange.
     let mut s = connect(ssh, &sensor);
     read_until(&mut s, b"\r\n");
     s.write_all(b"SSH-2.0-e2e_client\r\n").unwrap();
     s.write_all(&kexinit_packet()).unwrap();
+    s.shutdown(std::net::Shutdown::Write).unwrap();
     read_until(&mut s, b"\0never\0");
     drop(s);
 

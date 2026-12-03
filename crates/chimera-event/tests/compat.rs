@@ -283,8 +283,42 @@ fn cases() -> Vec<(&'static str, Event)> {
     bodies.push(EventBody::SessionEnd(SessionEnd {
         ssh: Some(SshSummary {
             kexinit_bytes: std::num::NonZeroU32::new(1392).unwrap(),
+            publickey_offers: None,
+            publickey_sha256: None,
+            publickey_sha256_truncated: false,
         }),
         ..session_end(EndReason::ProtocolError, false)
+    }));
+    // #22 phase 2: SSH credentials (methods ssh_password and ssh_keyboard_interactive) and publickey offers (rev 2).
+    for (i, method) in ["ssh_password", "ssh_keyboard_interactive"]
+        .into_iter()
+        .enumerate()
+    {
+        bodies.push(EventBody::AuthAttempt(AuthAttempt {
+            attempt: i as u32 + 1,
+            method: method.into(),
+            username: text("root"),
+            password: password(PasswordMode::HmacSha256),
+            success: false,
+        }));
+    }
+    bodies.push(EventBody::SessionEnd(SessionEnd {
+        ssh: Some(SshSummary {
+            kexinit_bytes: std::num::NonZeroU32::new(1392).unwrap(),
+            publickey_offers: std::num::NonZeroU32::new(3),
+            publickey_sha256: Some(vec!["0a".repeat(32), "f1".repeat(32)]),
+            publickey_sha256_truncated: false,
+        }),
+        ..session_end(EndReason::MaxAttempts, false)
+    }));
+    bodies.push(EventBody::SessionEnd(SessionEnd {
+        ssh: Some(SshSummary {
+            kexinit_bytes: std::num::NonZeroU32::new(1500).unwrap(),
+            publickey_offers: std::num::NonZeroU32::new(u32::MAX),
+            publickey_sha256: Some((0..8).map(|n| format!("{n}{n}").repeat(32)).collect()),
+            publickey_sha256_truncated: true,
+        }),
+        ..session_end(EndReason::ClientClosed, false)
     }));
 
     let ts = parse_rfc3339("2026-11-28T18:45:26.014Z").unwrap();
@@ -306,7 +340,8 @@ fn cases() -> Vec<(&'static str, Event)> {
             if matches!(
                 &body,
                 EventBody::SshHandshake(_) | EventBody::SessionEnd(SessionEnd { ssh: Some(_), .. })
-            ) {
+            ) || matches!(&body, EventBody::AuthAttempt(a) if a.method.starts_with("ssh_"))
+            {
                 "ssh".clone_into(&mut sensor.decoy);
             }
             let mut event = match body {

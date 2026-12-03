@@ -31,7 +31,12 @@ async fn bind(name: &str, addr: SocketAddr) -> Result<TcpListener> {
 }
 
 #[derive(Parser)]
-#[command(name = "chimera-sensor", version, about = "Chimera decoy sensor")]
+#[command(
+    name = "chimera-sensor",
+    version,
+    long_version = env!("CHIMERA_LONG_VERSION"),
+    about = "Chimera decoy sensor"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -479,6 +484,8 @@ fn start_metrics(config: &Config, metrics: &SensorMetrics, tasks: &mut JoinSet<(
 struct StartedUp {
     sensor: chimera_event::SensorInfo,
     signer: Arc<signing::EventSigner>,
+    /// The SSH decoy's host key, when `[ssh]` is configured (#22 phase 2).
+    ssh_host_key: Option<russh::keys::PrivateKey>,
 }
 
 /// The start-up steps that use the sensor's state directory (identity, signing key). They run before the Landlock
@@ -531,14 +538,33 @@ fn start_up(config: &Config) -> Result<StartedUp> {
             );
         }
     }
+    let ssh_host_key = match &config.ssh {
+        Some(_) => {
+            let (key, created) =
+                chimera_sensor::ssh_host_key::load_or_create(&config.sensor.state_dir)?;
+            let shown = chimera_sensor::ssh_host_key::path(&config.sensor.state_dir);
+            if created {
+                tracing::warn!(file = %shown.display(), "generated a new SSH host key for the SSH decoy; back up the state directory");
+            } else {
+                tracing::info!(file = %shown.display(), "SSH host key");
+            }
+            Some(key)
+        }
+        None => None,
+    };
     Ok(StartedUp {
         sensor,
         signer: Arc::new(key.signer),
+        ssh_host_key,
     })
 }
 
 async fn run(config: Config, policy: PasswordPolicy, started: StartedUp) -> Result<()> {
-    let StartedUp { sensor, signer } = started;
+    let StartedUp {
+        sensor,
+        signer,
+        ssh_host_key,
+    } = started;
     if sensor.environment == Environment::Lab {
         tracing::info!("environment = lab: events are excluded from training data");
     }
@@ -637,17 +663,19 @@ async fn run(config: Config, policy: PasswordPolicy, started: StartedUp) -> Resu
 
     if let Some(ssh) = config.ssh.clone() {
         let listener = bind("ssh", ssh.listen).await?;
-        let decoy = Arc::new(
-            SshDecoy::new(
-                ssh,
-                config.sensor.tenant.clone(),
-                sensor.clone(),
-                policy.clone(),
-                config.capture.raw_input_max_bytes,
-                sink.clone(),
-            )
-            .with_admission(Arc::clone(&admission)),
-        );
+        let mut decoy = SshDecoy::new(
+            ssh,
+            config.sensor.tenant.clone(),
+            sensor.clone(),
+            policy.clone(),
+            config.capture.raw_input_max_bytes,
+            sink.clone(),
+        )
+        .with_admission(Arc::clone(&admission));
+        if let Some(key) = ssh_host_key {
+            decoy = decoy.with_host_key(key);
+        }
+        let decoy = Arc::new(decoy);
         servers.spawn(decoy.serve(listener, stop_rx.clone()));
     }
 
