@@ -40,6 +40,18 @@ pub struct Config {
     /// The sensor-wide `sensor.health` event (#123, agreed with the SIEM). On by default, every 300 s.
     #[serde(default)]
     pub health: HealthConfig,
+    /// In-process Landlock confinement (#111). `auto` by default.
+    #[serde(default)]
+    pub sandbox: SandboxConfig,
+}
+
+/// `[sandbox]`: in-process confinement of the sensor (#111, ADR 0003). See [`crate::sandbox`].
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SandboxConfig {
+    /// Landlock confinement after start-up (Linux): `auto` applies it where the kernel supports it and logs a warning
+    /// where it does not; `off` never applies it; `required` refuses to start unless it is completely enforced.
+    pub landlock: crate::sandbox::LandlockMode,
 }
 
 /// `[metrics]`: local runtime counters (#25), never sent anywhere by the sensor. See `docs/METRICS.md`.
@@ -1058,6 +1070,10 @@ impl Config {
             ),
             None => "metrics: no endpoint".to_owned(),
         });
+        out.push(format!(
+            "sandbox: landlock {}",
+            self.sandbox.landlock.as_str()
+        ));
         out.push(match self.health.event_interval_secs {
             0 => "health: sensor.health off".to_owned(),
             n => format!("health: sensor.health every {n} s"),
@@ -1255,7 +1271,7 @@ mod tests {
         let base = "[sensor]\nname = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n";
         let decoy = "[telnet]\n";
         for table in [
-            "spool", "limits", "metrics", "health", "telnet", "http", "ssh",
+            "spool", "limits", "metrics", "health", "sandbox", "telnet", "http", "ssh",
         ] {
             let decoy = if table == "telnet" { "" } else { decoy };
             let text = format!("{base}{decoy}[{table}]\nno_such_setting = 1\n");

@@ -119,6 +119,40 @@ checks the score stays at or below 2.0. The remaining points are deliberate:
 | `RootDirectory=`/`RootImage=` | Left to a later packaging step. |
 | `DeviceAllow=` (`char-rtc:r`) | The default of `PrivateDevices=yes`. |
 
+### In-process Landlock confinement (#111)
+
+On Linux the sensor also confines itself, whatever starts it ([ADR 0003](adr/0003-process-sandboxing.md)). Once the
+identity and keys are loaded, the listeners are bound and the spool directory exists, it uses the kernel's
+[Landlock](https://docs.kernel.org/userspace-api/landlock.html) to restrict itself for the rest of its life to:
+
+- **the spool directory** (`spool.dir`): read, create, append to and delete files;
+- **the shipper's state directory** (`spool.ship_state_dir`), read only, so retention can read the cursor;
+- **no other file system access**, and **no outbound TCP connections** (Landlock ABI v4, Linux 6.7 or later). The
+  decoys only ever accept connections, so this changes nothing in normal operation. Listeners that are already bound
+  keep working.
+
+This is defence in depth on top of the hardened unit above, which stays the supported confinement. A compromised
+process cannot widen the restriction. The log line `landlock: confined ...` names the ABI level in use.
+
+`[sandbox] landlock` chooses what happens:
+
+| Value | Behaviour |
+| --- | --- |
+| `"auto"` (default) | Apply it where the kernel supports it. On a kernel without Landlock, or with fewer features (a `landlock: partly enforced` warning names what is missing), carry on with what the kernel gives. Other platforms (Windows, macOS) log that Landlock is not applied. |
+| `"off"` | Never apply it. |
+| `"required"` | Refuse to start unless the restriction is completely enforced. Use it where the kernel is known to support Landlock ABI v4 and you want a failure rather than a silent downgrade. |
+
+Notes:
+
+- The shipper is not confined yet: it resolves the SIEM's host name and loads certificates at connect time, which needs
+  a wider allow-list than the sensor. It stays under the systemd unit and the egress rules.
+- If `spool.ship_state_dir` does not exist when the sensor starts, it is not allowed (a warning says so): create it, or
+  start `chimera-ship` once, then restart the sensor. Until then retention reads no cursor and keeps every file.
+- Check that Landlock is on: `cat /sys/kernel/security/lsm` should list `landlock`. Some distributions need
+  `lsm=...,landlock` on the kernel command line.
+- A container runtime or seccomp profile that blocks the `landlock_*` system calls makes `auto` log a warning and
+  `required` refuse to start.
+
 ### Ports below 1024
 
 Prefer forwarding in the host firewall (for example port 23 to 2323). If that isn't possible, install

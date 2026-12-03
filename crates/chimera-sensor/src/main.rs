@@ -631,6 +631,8 @@ async fn run(config: Config, policy: PasswordPolicy) -> Result<()> {
         servers.spawn(decoy.serve(listener, stop_rx.clone()));
     }
 
+    confine(&config)?;
+
     tokio::select! {
         r = tokio::signal::ctrl_c() => {
             r.context("waiting for Ctrl-C")?;
@@ -686,6 +688,54 @@ async fn run(config: Config, policy: PasswordPolicy) -> Result<()> {
         rejected_decoy_limit = a.rejected_decoy_limit.load(Ordering::Relaxed),
         "per-source limits: totals"
     );
+    Ok(())
+}
+
+/// In-process Landlock confinement (#111), applied once every listener is bound and every key is loaded: from here
+/// on the sensor can use only its spool directory (and read the shipper's cursor) and cannot connect out.
+fn confine(config: &Config) -> Result<()> {
+    use chimera_sensor::sandbox::{self, Outcome, Plan};
+
+    // The spool writer creates the directory on its first run; make sure it exists (with its permissions) first, so
+    // that the rule has something to attach to.
+    chimera_sensor::spool::create_dir(&config.spool.dir, config.spool.share_with_group)
+        .with_context(|| {
+            format!(
+                "preparing the spool directory {}",
+                config.spool.dir.display()
+            )
+        })?;
+    let mut plan = Plan {
+        read_write: vec![config.spool.dir.clone()],
+        read_only: Vec::new(),
+    };
+    if let Some(dir) = &config.spool.ship_state_dir {
+        if dir.is_dir() {
+            plan.read_only.push(dir.clone());
+        } else {
+            tracing::warn!(
+                "spool.ship_state_dir does not exist yet: the sandbox will not allow reading it, so retention keeps \
+                 every file until the sensor is restarted after chimera-ship has created it"
+            );
+        }
+    }
+    match sandbox::apply(config.sandbox.landlock, &plan)? {
+        Outcome::Disabled => tracing::info!("sandbox.landlock = off: no in-process confinement"),
+        Outcome::Enforced { abi } => tracing::info!(
+            landlock_abi = abi,
+            "landlock: confined to the spool directory; outbound TCP connections are refused"
+        ),
+        Outcome::Partial { abi } => tracing::warn!(
+            landlock_abi = abi,
+            "landlock: partly enforced (this kernel lacks some of the restrictions, for example the TCP connect \
+             rule before ABI v4); see docs/DEPLOYMENT.md"
+        ),
+        Outcome::Unavailable { reason } => tracing::warn!(
+            reason,
+            "landlock: not applied; the hardened service unit is the supported confinement \
+             (set sandbox.landlock = \"off\" to silence this)"
+        ),
+    }
     Ok(())
 }
 
