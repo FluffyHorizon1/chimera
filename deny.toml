@@ -3,13 +3,20 @@
 
 [graph]
 all-features = true
+# Only the targets we build and ship (release.yml builds x86_64 Linux and x86_64 Windows; aarch64 Linux is a supported
+# build target). Dependencies that only apply to other targets, such as wasm32, are left out of every check.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+]
 
 [advisories]
 # Fail on any vulnerability, unmaintained or unsound advisory affecting a dependency, and on yanked crates.
 version = 2
 yanked = "deny"
-# No advisories are ignored. Add one only with a written reason and a tracking issue, and mirror it in
-# .cargo/audit.toml.
+# No advisories are ignored. Add one only with a written reason and a tracking issue. .cargo/audit.toml holds one
+# ignore for a wasm32-only dependency that this check already leaves out through [graph] targets; see the reason there.
 ignore = []
 
 [licenses]

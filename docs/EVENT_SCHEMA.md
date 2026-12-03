@@ -104,10 +104,11 @@ SIEM v5.2 strict parse is tighter: unknown keys are rejected, except for kinds a
 whitelisted by a field-rev marker, as agreed for #120 (`events_dropped_oversized`, field rev 1), #123
 (`sensor.health`, field rev 1, `SENSOR_HEALTH_FIELD_REV`), #103 (`command.attempt`, field rev 1,
 `COMMAND_ATTEMPT_FIELD_REV`) and #22 phase 1 (`ssh.handshake` and `session.end` `ssh`, rev 1,
-`SSH_HANDSHAKE_FIELD_REV`). A kind the SIEM does not know is rejected as `unknown_kind`; a rev higher
-than the SIEM knows is rejected as `unknown_rev`. In both cases the SIEM still verifies the record, stores
-it as rejected, counts it per sensor on the health view, and never maps, alerts on, correlates or partially
-parses it. See [SIEM_MAPPING.md](SIEM_MAPPING.md).
+`SSH_HANDSHAKE_FIELD_REV`). A kind the SIEM does not know is rejected as `unknown_kind`, and fields
+outside supported revs are rejected. The SIEM does the strict parse and schema check before signature
+verification; a record rejected there is not verified or quarantined, it is dropped as rejected (counted per
+sensor on the health view, never mapped, alerted on, correlated or partially parsed). See
+[SIEM_MAPPING.md](SIEM_MAPPING.md#ingest-order).
 
 ### Severity and the SIEM
 
@@ -476,8 +477,8 @@ is still recorded as the username of the `auth.attempt` that follows.
 Anything over a limit fails SIEM v5.2 strict parse; the SIEM does not truncate or coerce it. The Chimera reader
 (`Event::from_json`, through `CommandAttempt::check`) and the JSON Schema reject it too; the schema's `maxLength`
 counts characters, not bytes, so the 1024-byte bound on `line` is enforced by the reader (and the SIEM), not by
-the schema alone. A rev higher
-than the SIEM knows is rejected as `unknown_rev` and is never partially parsed. URLs are stored as text
+the schema alone. Fields outside
+supported revs are rejected and never partially parsed. URLs are stored as text
 only: the sensor never fetches or resolves them.
 
 The SIEM mapping is in [SIEM_MAPPING.md](SIEM_MAPPING.md#commandattempt).
@@ -577,7 +578,7 @@ capture), then the SIEM transport (SecureSeaHorseSIEM#28), then wire compatibili
 
 | Draft proposal | Decision | Why |
 | --- | --- | --- |
-| `schema`, `event_id` (UUIDv7), JSON Lines, `snake_case`, unknown keys ignored, breaking change → `/2` | Kept for the JSON Schema and the typed reader, which ignore unknown members. SIEM v5.2 strict parse rejects unknown keys, except for kinds and fields whitelisted by field revision, as agreed for #120 (`events_dropped_oversized`, field rev 1), #123 (`sensor.health`, field rev 1, `SENSOR_HEALTH_FIELD_REV`), #103 (`command.attempt`, field rev 1, `COMMAND_ATTEMPT_FIELD_REV`) and #22 phase 1 (`ssh.handshake`, rev 1, `SSH_HANDSHAKE_FIELD_REV`). Unknown kinds and higher revs are rejected as `unknown_kind` / `unknown_rev` and never partially parsed. | The schema stays additive for older Chimera readers; the SIEM's strict parser is tighter. See [SIEM_MAPPING.md](SIEM_MAPPING.md). |
+| `schema`, `event_id` (UUIDv7), JSON Lines, `snake_case`, unknown keys ignored, breaking change → `/2` | Kept for the JSON Schema and the typed reader, which ignore unknown members. SIEM v5.2 strict parse rejects unknown keys, except for kinds and fields whitelisted by field revision, as agreed for #120 (`events_dropped_oversized`, field rev 1), #123 (`sensor.health`, field rev 1, `SENSOR_HEALTH_FIELD_REV`), #103 (`command.attempt`, field rev 1, `COMMAND_ATTEMPT_FIELD_REV`) and #22 phase 1 (`ssh.handshake`, rev 1, `SSH_HANDSHAKE_FIELD_REV`). Unknown kinds (`unknown_kind`) and fields outside supported revs are rejected and never partially parsed. | The schema stays additive for older Chimera readers; the SIEM's strict parser is tighter. See [SIEM_MAPPING.md](SIEM_MAPPING.md). |
 | `ts` RFC 3339 UTC with milliseconds | Adopted: producers write milliseconds with `Z`; readers accept any precision | Compatible with existing records |
 | Max 64 KiB per event | Adopted (`MAX_EVENT_BYTES`), measured on the signed line. The sensor bounds captured input and drops (never truncates) anything still over the limit (#71); the shipper also counts and skips larger records | Truncating a signed record would break its signature |
 | `sensor.id` (operator string such as `chm-lab-01`) | `sensor.sensor_id` kept, defined as the persisted random UUID; `sensor.display_name` added | Owner decision #13 overrides the draft |

@@ -308,7 +308,9 @@ fn main() -> Result<()> {
             let config = Config::load(&config)?;
             // Loads and checks the key file too (the key itself is never printed).
             let policy = config.capture.password_policy()?;
-            println!("{config:#?}");
+            for line in config.summary() {
+                println!("{line}");
+            }
             for exposed in config.exposed_listeners() {
                 eprintln!("WARNING: {}", exposed.warning());
             }

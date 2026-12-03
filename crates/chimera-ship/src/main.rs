@@ -47,7 +47,9 @@ fn main() -> Result<()> {
                 let identity = identity.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
                 chimera_ship::transport::SiemConnector::new(&config, identity)?;
             }
-            println!("{:#?}", config.ship);
+            for line in config.summary() {
+                println!("{line}");
+            }
             match &identity {
                 Ok(id) => {
                     println!("sensor_id: {}", id.sensor_id);

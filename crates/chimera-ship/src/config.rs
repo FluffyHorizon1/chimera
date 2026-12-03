@@ -189,6 +189,48 @@ impl Config {
         Ok(config)
     }
 
+    /// A short summary for `check-config`, safe to paste into a ticket: no paths, host names, certificates or pins;
+    /// only the settings that decide what the shipper does. Call on a validated config.
+    pub fn summary(&self) -> Vec<String> {
+        let s = &self.ship;
+        let mut out = vec![format!(
+            "ship: {}, batches of at most {} records and {} bytes, poll {} ms, backoff {}..{} ms",
+            if s.enabled { "enabled" } else { "disabled" },
+            s.max_batch_records,
+            s.max_batch_bytes,
+            s.poll_interval_ms,
+            s.backoff_initial_ms,
+            s.backoff_max_ms
+        )];
+        if let Some(siem) = &self.siem {
+            out.push(format!(
+                "siem: configured (mutual TLS{}{})",
+                if siem.cert_pin_sha256.is_some() {
+                    ", certificate pin set"
+                } else {
+                    ""
+                },
+                if siem.crl_file.is_some() {
+                    ", CRL set"
+                } else {
+                    ""
+                }
+            ));
+        }
+        out.push(match self.metrics.listen {
+            Some(m) => format!(
+                "metrics: endpoint {m}{}",
+                if self.metrics.expose {
+                    " (expose = true)"
+                } else {
+                    ""
+                }
+            ),
+            None => "metrics: no endpoint".to_owned(),
+        });
+        out
+    }
+
     pub fn validate(&self) -> Result<()> {
         let s = &self.ship;
         if !(1..=MAX_BATCH_RECORDS).contains(&s.max_batch_records) {
@@ -208,6 +250,18 @@ impl Config {
         }
         if s.backoff_initial_ms > s.backoff_max_ms {
             bail!("ship.backoff_initial_ms must not exceed ship.backoff_max_ms");
+        }
+        let upper = [
+            ("ship.poll_interval_ms", s.poll_interval_ms, 60_000),
+            ("ship.connect_timeout_secs", s.connect_timeout_secs, 300),
+            ("ship.ack_timeout_secs", s.ack_timeout_secs, 300),
+            ("ship.idle_timeout_secs", s.idle_timeout_secs, 86_400),
+            ("ship.backoff_max_ms", s.backoff_max_ms, 3_600_000),
+        ];
+        for (name, value, max) in upper {
+            if value > max {
+                bail!("{name} must be at most {max}");
+            }
         }
         if s.device_id.is_some_and(|d| d <= 0) {
             bail!(
@@ -253,6 +307,38 @@ mod tests {
         assert_eq!(c.ship.device_id, None);
         assert_eq!(c.ship.sensor_state_dir, PathBuf::from("state"));
         assert_eq!(c.siem.unwrap().port, DEFAULT_SIEM_PORT);
+    }
+
+    #[test]
+    fn ranges_and_unknown_keys_are_checked() {
+        let ok = |ship: &str| Config::parse(&format!("[ship]\n{ship}")).is_ok();
+        assert!(ok("poll_interval_ms = 60000\n"));
+        assert!(!ok("poll_interval_ms = 60001\n"));
+        assert!(!ok("connect_timeout_secs = 301\n"));
+        assert!(!ok("ack_timeout_secs = 301\n"));
+        assert!(!ok("idle_timeout_secs = 86401\n"));
+        assert!(ok("backoff_max_ms = 3600000\n"));
+        assert!(!ok("backoff_max_ms = 3600001\n"));
+        assert!(!ok("no_such_setting = 1\n"));
+        assert!(Config::parse("[metrics]\nno_such_setting = 1\n").is_err());
+        assert!(Config::parse("[siem]\nno_such_setting = 1\n").is_err());
+        assert!(Config::parse("[nonsense]\n").is_err());
+    }
+
+    #[test]
+    fn summary_is_safe_to_share() {
+        let siem = "[siem]\nhost = \"secret-siem.example\"\nca_file = \"/home/alice/ca.pem\"\n\
+                    client_cert_file = \"/home/alice/c.pem\"\nclient_key_file = \"/home/alice/k.pem\"\n";
+        let c = Config::parse(&format!(
+            "[ship]\nspool_dir = \"/home/alice/spool\"\nstate_dir = \"/home/alice/ship\"\n{siem}"
+        ))
+        .unwrap();
+        let text = c.summary().join("\n");
+        for leak in ["secret", "alice", ".pem"] {
+            assert!(!text.contains(leak), "{leak} in the summary");
+        }
+        assert!(text.contains("ship: disabled"));
+        assert!(text.contains("siem: configured"));
     }
 
     #[test]

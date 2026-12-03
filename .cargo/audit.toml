@@ -1,4 +1,16 @@
 # cargo-audit configuration. Keep in step with [advisories] in deny.toml.
 [advisories]
-# No advisories are ignored (the chrono entry, RUSTSEC-2026-0543, was removed when #51 replaced chrono with time).
-ignore = []
+# cargo-audit scans every package in Cargo.lock and cannot leave out target-specific dependencies, so one
+# advisory-scoped ignore is kept here. cargo-deny has none: it checks only the shipped targets ([graph] targets in
+# deny.toml), so it still fails if this crate ever reaches a shipped build.
+ignore = [
+    # RUSTSEC-2026-0543, "chrono is unmaintained" (an unmaintained advisory, not a vulnerability). chrono is only
+    # pulled in by russh-util for target_arch = "wasm32", which we never build or ship. Needed for the SSH decoy's
+    # russh dependency (#22). Review by 2027-03-02; remove it as soon as russh no longer needs chrono.
+    "RUSTSEC-2026-0543",
+]
+
+# Only report advisories that apply to the platforms we ship.
+[target]
+arch = ["x86_64", "aarch64"]
+os = ["linux", "windows"]

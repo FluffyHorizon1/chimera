@@ -31,6 +31,11 @@ use common::Validator;
 
 const T: Duration = Duration::from_secs(10);
 
+/// Upper bound for the writer to finish a 20 000-event flood (#142). The work is CPU-bound and the assertions are about
+/// counts, not latency: a debug build takes about 5 s when idle and much longer on a busy runner, so this only catches a
+/// hang.
+const FLOOD_T: Duration = Duration::from_secs(120);
+
 fn sensor() -> SensorInfo {
     SensorInfo {
         sensor_id: common::TEST_SENSOR_ID.into(),
@@ -87,7 +92,7 @@ async fn flood(limits: LimitsConfig) -> (usize, usize, Arc<SpoolStats>) {
         common.emit(start_event(&format!("198.51.100.7:{}", 2000 + i)));
     }
     drop(common);
-    timeout(T, writer).await.unwrap().unwrap().unwrap();
+    timeout(FLOOD_T, writer).await.unwrap().unwrap().unwrap();
 
     let mut noisy = 0;
     let mut quiet = 0;
