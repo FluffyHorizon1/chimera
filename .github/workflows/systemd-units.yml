@@ -1,0 +1,50 @@
+name: Systemd units
+
+# Installs the Debian/Ubuntu package (packaging/deb/build-deb.sh) on the GitHub-hosted Ubuntu runner, which runs systemd,
+# and starts the hardened units for real (packaging/deb/test-systemd.sh): the sensor runs as its own account with no
+# capabilities, a seccomp filter and no privilege gain, serves one loopback Telnet login into its spool, and the
+# shipper (shipping disabled) starts and exits cleanly. Loopback only; nothing is published, uploaded or attached to a
+# release. Not a required check; read-only token, no secrets.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - packaging/deb/**
+      - packaging/systemd/**
+      - Cargo.toml
+      - Cargo.lock
+      - crates/chimera-sensor/**
+      - crates/chimera-ship/**
+      - .github/workflows/systemd-units.yml
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+# Actions are pinned to full commit SHAs (the release tag is in the comment). No build cache: a clean build.
+jobs:
+  units:
+    name: hardened units (real systemd start)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build release binaries
+        env:
+          CHIMERA_BUILD_COMMIT: ${{ github.sha }}
+        run: cargo build --release --locked -p chimera-sensor -p chimera-ship
+      - name: Build the package
+        run: bash packaging/deb/build-deb.sh target/release dist
+      - name: Install the package and start the units under systemd
+        run: bash packaging/deb/test-systemd.sh dist/chimera_*.deb

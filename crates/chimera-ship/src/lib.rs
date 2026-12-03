@@ -150,6 +150,8 @@ pub async fn run_started(
 pub fn sandbox_plan(config: &config::Config) -> Result<sandbox::Plan> {
     let mut plan = sandbox::Plan {
         read_write: vec![config.ship.state_dir.clone()],
+        // The metrics listener is bound after the restriction, and is the only listener there is.
+        bind_ports: config.metrics.listen.iter().map(|a| a.port()).collect(),
         ..sandbox::Plan::default()
     };
     if config.ship.spool_dir.is_dir() {
@@ -205,6 +207,11 @@ pub fn sandbox_plan(config: &config::Config) -> Result<sandbox::Plan> {
         if !plan.connect_ports.contains(&53) {
             plan.connect_ports.push(53);
         }
+        tracing::warn!(
+            "siem.host is a name, so the sandbox also allows TCP connections to port 53 on any address (the \
+             resolver's fallback); Landlock cannot limit them by address. Use the SIEM's IP address in siem.host to \
+             drop that"
+        );
     }
     Ok(plan)
 }
@@ -226,14 +233,17 @@ pub fn confine(config: &config::Config) -> Result<()> {
     let plan = sandbox_plan(config)?;
     match sandbox::apply(config.sandbox.landlock, &plan)? {
         Outcome::Disabled => tracing::info!("sandbox.landlock = off: no in-process confinement"),
-        Outcome::Enforced { abi } => tracing::info!(
+        Outcome::Enforced { abi, ioctl, scoped } => tracing::info!(
             landlock_abi = abi,
-            "landlock: confined to the state and spool directories; outbound TCP only to the SIEM port"
+            device_ioctl_restricted = ioctl,
+            sockets_and_signals_scoped = scoped,
+            "landlock: confined to the state and spool directories; outbound TCP only to the SIEM port; \
+             listeners can bind only the metrics port"
         ),
         Outcome::Partial { abi } => tracing::warn!(
             landlock_abi = abi,
             "landlock: partly enforced (this kernel lacks some of the restrictions, for example the TCP connect \
-             rule before ABI v4); see docs/DEPLOYMENT.md"
+             rules before ABI v4); see docs/DEPLOYMENT.md"
         ),
         Outcome::Unavailable { reason } => tracing::warn!(
             reason,
