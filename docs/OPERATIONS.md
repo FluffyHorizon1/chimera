@@ -141,6 +141,15 @@ the hard ceiling are in [DEPLOYMENT.md](DEPLOYMENT.md#what-the-sensor-stores-and
 Spool files hold attacker IP addresses and other personal data. Never commit them. Data-protection decisions for a
 third-party pilot are recorded under issue #39; this guide does not add to that process.
 
+### Recorded URLs and command lines: never fetch them
+
+`command.attempt` events record command lines and the URLs they name as **data only**. **Never fetch a recorded
+URL, and never resolve its host name, run or open its content: not by hand, not from an analyst workstation, and not
+through automated enrichment** (reputation lookups that fetch, sandboxes, crawlers, link unfurlers or any SIEM or
+SOAR playbook that retrieves it). The sensor never fetches them either ([ADR 0005](adr/0005-decoy-artifacts.md)).
+Treat every recorded string as hostile text: display it escaped and never paste it into a shell or a browser. If
+you need to look at a payload, that is a separate, owner-approved investigation outside these systems.
+
 ### Shipper backlog
 
 When shipping is enabled, scrape or log the shipper metrics ([METRICS.md](METRICS.md#shipper-chimera-ship-chimera-shiptoml)):

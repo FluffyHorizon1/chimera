@@ -263,6 +263,14 @@ SIEM strict parse (rev 1):
 `client_version` is attacker text: stored and searchable, always escaped, and never placed in `detail` or in SIEM
 log lines.
 
+### Recorded URLs and command lines are never fetched
+
+The `urls` and `line` members of `command.attempt` are attacker text recorded as data. The SIEM, its enrichers and
+its playbooks must **never fetch a recorded URL, never resolve its host name and never open or execute its content,
+including through automated enrichment** (reputation lookups that retrieve the URL, sandbox submission, crawlers,
+link previews and response actions). Matching a normalised URL as a string, as the HIGH-B rule does, is fine.
+Display the values escaped. The sensor does not fetch them either ([ADR 0005](adr/0005-decoy-artifacts.md)).
+
 ## Correlation and rules
 
 ### What every rule counts
