@@ -48,6 +48,7 @@ All notable changes to this project are recorded here. Crate semver and how sche
 
 ### Changed
 
+- The SSH decoy offers only `mlkem768x25519-sha256`, `curve25519-sha256` and `curve25519-sha256@libssh.org` for key exchange (with the extension and strict-key-exchange markers), and at most 8 sessions at a time are in the key exchange; the others wait their turn. A test asserts the offer. The decoy stays off by default.
 - `cargo-deny` and `cargo-audit` check only the shipped targets (#162).
 - Docs record the agreed SIEM ingest order (schema check before signature verification), the future-only timestamp clamp, how a saturated u32 counter is displayed, and the wording "fields outside supported revs" (#163).
 - The `source_limits` flood test has its own timeout so it stays stable under load (#142, PR #164).

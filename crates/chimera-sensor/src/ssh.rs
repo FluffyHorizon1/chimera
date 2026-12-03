@@ -29,12 +29,13 @@ use chimera_event::{
     SessionStart, SshHandshake, SshStage, SshSummary, Transport, ssh_version_char_replaced,
 };
 use md5::{Digest, Md5};
+use russh::kex;
 use russh::keys::PrivateKey;
 use russh::server::{Auth, Handler, PublicKeyOffer, Response};
 use russh::{MethodKind, MethodSet};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -259,12 +260,21 @@ const KI_PROMPT: &str = "Password: ";
 /// Largest single read from the client.
 const READ_CHUNK: usize = 16 * 1024;
 
+/// Sessions that may be in the key exchange at the same moment, across the whole decoy. The key exchange is the only
+/// expensive step of a session and runs on the shared worker threads, so a burst of new connections queues here
+/// (each waiting for at most the idle timeout) instead of taking every worker.
+pub const MAX_CONCURRENT_HANDSHAKES: usize = 8;
+/// A session gives its handshake slot back after this long even if it has not authenticated, so that a client that
+/// stalls before or during the key exchange cannot hold slots.
+const HANDSHAKE_SLOT_MAX: Duration = Duration::from_secs(5);
+
 /// Everything an SSH session needs. Shared by all sessions of one listener.
 pub struct SshDecoy {
     pub config: SshConfig,
     pub policy: PasswordPolicy,
     russh: Arc<russh::server::Config>,
     common: Common,
+    handshake_slots: Arc<Semaphore>,
 }
 
 impl SshDecoy {
@@ -297,6 +307,7 @@ impl SshDecoy {
             policy,
             russh,
             common,
+            handshake_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES)),
         }
     }
 
@@ -318,8 +329,25 @@ impl SshDecoy {
     }
 }
 
+/// The key exchange algorithms the decoy offers, most preferred first: the elliptic-curve and hybrid exchanges that
+/// current clients prefer, and the markers for extension negotiation and strict key exchange. No Diffie-Hellman
+/// group and no group exchange is offered: their cost is borne by the sensor, and a modern client never needs them.
+pub const KEX_ALGORITHMS: &[kex::Name] = &[
+    kex::MLKEM768X25519_SHA256,
+    kex::CURVE25519,
+    kex::CURVE25519_PRE_RFC_8731,
+    kex::EXTENSION_SUPPORT_AS_CLIENT,
+    kex::EXTENSION_SUPPORT_AS_SERVER,
+    kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+    kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
+];
+
 fn russh_config(config: &SshConfig, key: PrivateKey) -> russh::server::Config {
     russh::server::Config {
+        preferred: russh::Preferred {
+            kex: std::borrow::Cow::Borrowed(KEX_ALGORITHMS),
+            ..russh::Preferred::DEFAULT
+        },
         server_id: russh::SshId::Standard(config.server_version().into()),
         methods: MethodSet::from(
             &[
@@ -374,6 +402,8 @@ struct State {
 }
 
 struct Ctx {
+    /// Signalled when the key exchange is over (the first authentication request) or the session ends.
+    handshake_over: Notify,
     decoy: Arc<SshDecoy>,
     id: Uuid,
     src: Endpoint,
@@ -575,6 +605,8 @@ impl AuthHandler {
     }
 
     fn request(&self) {
+        // Authentication starts after the key exchange: give the slot back.
+        self.ctx.handshake_over.notify_one();
         let mut state = self.ctx.lock();
         state.auth_requests += 1;
         if state.auth_requests >= MAX_AUTH_REQUESTS {
@@ -675,6 +707,7 @@ async fn run_session(
     let started = Instant::now();
     let deadline = started + decoy.config.session_timeout();
     let ctx = Arc::new(Ctx {
+        handshake_over: Notify::new(),
         decoy: Arc::clone(&decoy),
         id: Uuid::now_v7(),
         src,
@@ -713,6 +746,7 @@ async fn run_session(
         ctx: Arc::clone(&ctx),
     };
     let reason = converse(&decoy, tap, handler, deadline, &mut shutdown).await;
+    ctx.handshake_over.notify_one();
     let reason = ctx.lock().end.unwrap_or(reason);
 
     let mut state = ctx.lock();
@@ -766,16 +800,30 @@ async fn converse(
     shutdown: &mut watch::Receiver<bool>,
 ) -> EndReason {
     let config = Arc::clone(&decoy.russh);
-    let start = russh::server::run_stream(config, tap, handler);
+    let ctx = Arc::clone(&handler.ctx);
     // Until the identification strings are exchanged, russh applies no timeout of its own.
     let idle_end = (Instant::now() + decoy.config.idle_timeout()).min(deadline);
-    let session = tokio::select! {
-        () = stopped(shutdown) => return EndReason::SensorShutdown,
-        () = tokio::time::sleep_until(idle_end) => return if idle_end >= deadline {
+    let ended = || {
+        if idle_end >= deadline {
             EndReason::SessionTimeout
         } else {
             EndReason::IdleTimeout
+        }
+    };
+    // Wait for a handshake slot (bounded by the same timers as the handshake itself).
+    let slot = tokio::select! {
+        () = stopped(shutdown) => return EndReason::SensorShutdown,
+        () = tokio::time::sleep_until(idle_end) => return ended(),
+        slot = Arc::clone(&decoy.handshake_slots).acquire_owned() => match slot {
+            Ok(slot) => slot,
+            Err(_) => return EndReason::ProtocolError,
         },
+    };
+    tokio::spawn(release_handshake_slot(slot, ctx));
+    let start = russh::server::run_stream(config, tap, handler);
+    let session = tokio::select! {
+        () = stopped(shutdown) => return EndReason::SensorShutdown,
+        () = tokio::time::sleep_until(idle_end) => return ended(),
         r = start => match r {
             Ok(session) => session,
             Err(e) => return stop_reason(&e),
@@ -801,6 +849,12 @@ async fn converse(
         .await;
     let _ = tokio::time::timeout(Duration::from_secs(5), &mut session).await;
     reason
+}
+
+/// Hold `slot` until the key exchange is over, the session ends or [`HANDSHAKE_SLOT_MAX`] passes.
+async fn release_handshake_slot(slot: OwnedSemaphorePermit, ctx: Arc<Ctx>) {
+    let _ = tokio::time::timeout(HANDSHAKE_SLOT_MAX, ctx.handshake_over.notified()).await;
+    drop(slot);
 }
 
 fn stop_reason(e: &Stop) -> EndReason {
