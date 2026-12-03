@@ -236,7 +236,7 @@ chimera-sensor hmac-passwords --config chimera.toml --input common-passwords.txt
   lines and lines over 4096 bytes are skipped. Use a public list of common or default passwords, never collected
   credentials.
 - The command needs `capture.password = "hmac_sha256"`. It never prints, logs or spools the passwords; standard
-  error shows only counts and the `key_id`. `--out` must name a new file (it is never overwritten); without
+  error shows only counts. `--out` must name a new file (it is never overwritten); without
   `--out` the list goes to standard output.
 - Run it again after every capture-key rotation: values only compare within one `key_id`.
 - Decoys hash the bytes they kept, at most `telnet.max_line_bytes` (Telnet) or 256 bytes (HTTP), so a list entry

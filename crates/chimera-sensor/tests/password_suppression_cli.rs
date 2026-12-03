@@ -67,7 +67,7 @@ fn writes_keyed_values_only() {
     let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
     assert!(run.status.success(), "{stderr}");
     assert!(
-        stderr.contains("hashed 3 passwords into 2 distinct values under key_id test-only-k1"),
+        stderr.contains("hashed 3 passwords into 2 distinct values"),
         "{stderr}"
     );
 

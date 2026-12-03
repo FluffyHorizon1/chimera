@@ -159,12 +159,9 @@ fn hmac_passwords(
         None => std::io::stdout().lock().write_all(&json)?,
     }
     eprintln!(
-        "hashed {} passwords into {} distinct values under key_id {} ({} blank and {} over-long lines skipped)",
-        summary.hashed,
-        summary.distinct,
-        key.key_id(),
-        summary.blank,
-        summary.too_long
+        "hashed {} passwords into {} distinct values ({} blank and {} over-long lines skipped); the key_id is in \
+         the output",
+        summary.hashed, summary.distinct, summary.blank, summary.too_long
     );
     Ok(())
 }
