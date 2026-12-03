@@ -287,10 +287,7 @@ fn without_oci_digests(line: &str) -> String {
     while i < bytes.len() {
         if bytes[i..].starts_with(b"sha256:") && i + 7 + 64 <= bytes.len() {
             let hex = &bytes[i + 7..i + 7 + 64];
-            if hex
-                .iter()
-                .all(u8::is_ascii_hexdigit)
-            {
+            if hex.iter().all(u8::is_ascii_hexdigit) {
                 i += 7 + 64;
                 continue;
             }
