@@ -50,6 +50,8 @@ All notable changes to this project are recorded here. Crate semver and how sche
 ### Changed
 
 - The container build context is an allow-list (`.dockerignore`), and the patterns that keep keys, configuration, spools, sensor state and `*.jsonl` out of it match at any depth. A test applies the rules to example paths.
+- `chimera-sensor` and `chimera-ship` handle SIGTERM like Ctrl-C (SIGINT): open sessions are ended and spooled, the cursor is committed and the final statistics are logged, so `systemctl stop` and `docker stop` shut them down cleanly. The container no longer waits for its stop timeout. End-to-end tests send SIGTERM to each binary.
+- The SSH decoy offers only `mlkem768x25519-sha256`, `curve25519-sha256` and the pre-standard name of `curve25519-sha256` for key exchange (with the extension and strict-key-exchange markers), and at most 8 sessions at a time are in the key exchange; the others wait their turn. A test asserts the offer. The decoy stays off by default.
 - `chimera-ship` refuses a TLS client key (`siem.client_key_file`) with any group or other permission bit on Unix, as the sensor does for its capture key, at start-up and in `check-config`. Windows has no mode bits: restrict the file's ACL.
 - `cargo-deny` and `cargo-audit` check only the shipped targets (#162).
 - Docs record the agreed SIEM ingest order (schema check before signature verification), the future-only timestamp clamp, how a saturated u32 counter is displayed, and the wording "fields outside supported revs" (#163).
