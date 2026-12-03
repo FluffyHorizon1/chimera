@@ -35,4 +35,5 @@ rustix = { version = "1", default-features = false, features = ["std", "process"
 
 [dev-dependencies]
 boon = { workspace = true }
+proptest = { workspace = true }
 tempfile = { workspace = true }
