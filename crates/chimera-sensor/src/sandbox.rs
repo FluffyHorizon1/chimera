@@ -5,10 +5,14 @@
 //!
 //! - reading, writing, creating and deleting files in the **spool directory**,
 //! - reading the **shipper state directory** (`spool.ship_state_dir`, the shipper's cursor), and
-//! - nothing else on the file system, and **no outbound TCP connections** (Landlock ABI v4 or later).
+//! - nothing else on the file system, and **no outbound TCP connections** (Landlock ABI v4 or later), and
+//! - **TCP `bind` only on the configured listen ports** (ABI v4), the listeners being bound after the restriction.
 //!
 //! The decoys only ever `accept()`; the sensor never connects out (#18), so the connect rule costs nothing. A
 //! compromised process is left with the spool directory and the sockets it already holds.
+//!
+//! The newer layers are best effort in every mode: device ioctls (ABI v5), and abstract UNIX sockets and signals outside
+//! the sandbox (ABI v6). `required` insists on the core set above, not on these.
 //!
 //! Landlock is an optional layer on top of the supported confinement (the hardened systemd units, docs/DEPLOYMENT.md).
 //! On a kernel without Landlock, or with fewer features than requested, `auto` carries on with what the kernel gives
@@ -50,6 +54,9 @@ pub struct Plan {
     pub read_write: Vec<PathBuf>,
     /// Directories the process may only read.
     pub read_only: Vec<PathBuf>,
+    /// TCP ports the process may bind a listener to (the configured decoy and metrics ports). Every other TCP
+    /// `bind` is refused.
+    pub bind_ports: Vec<u16>,
 }
 
 /// What [`apply`] did.
@@ -57,9 +64,16 @@ pub struct Plan {
 pub enum Outcome {
     /// `landlock = "off"`.
     Disabled,
-    /// Every requested restriction is enforced. `abi` is the Landlock ABI level in use.
-    Enforced { abi: String },
-    /// Some restrictions are enforced; the kernel lacks others (for example the TCP connect rule before ABI v4).
+    /// Every restriction the core set asks for is enforced (file system, TCP connect and bind). `abi` is the
+    /// Landlock ABI level in use. The newer layers are best effort in every mode: `ioctl` is set when device ioctls
+    /// are restricted (ABI v5), `scoped` when abstract UNIX sockets and signals outside the sandbox are out of reach
+    /// (ABI v6).
+    Enforced {
+        abi: String,
+        ioctl: bool,
+        scoped: bool,
+    },
+    /// Some of the core restrictions are enforced; the kernel lacks others (for example the TCP rules before ABI v4).
     Partial { abi: String },
     /// Landlock is not available here (`reason` says why); nothing was restricted.
     Unavailable { reason: String },
@@ -98,8 +112,8 @@ pub fn apply(mode: LandlockMode, plan: &Plan) -> Result<Outcome> {
 mod imp {
     use anyhow::{Context, Result};
     use landlock::{
-        ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, LandlockStatus, PathBeneath,
-        PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus,
+        ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, LandlockStatus, NetPort,
+        PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, Scope,
     };
 
     use super::{Outcome, Plan};
@@ -128,8 +142,15 @@ mod imp {
             .handle_access(all_fs)
             .context("handling file system access")?
             // No access rule is added for ConnectTcp, so every outbound TCP connection is refused.
-            .handle_access(AccessNet::ConnectTcp)
-            .context("handling TCP connect access")?
+            .handle_access(AccessNet::from_all(TARGET))
+            .context("handling TCP connect and bind access")?
+            // The newer layers are best effort even for `required`: device ioctls (ABI v5), then abstract UNIX
+            // sockets and signals outside the sandbox (ABI v6). A kernel without them simply goes without.
+            .set_compatibility(CompatLevel::BestEffort)
+            .handle_access(AccessFs::IoctlDev)
+            .context("handling device ioctl access")?
+            .scope(Scope::from_all(ABI::V6))
+            .context("scoping UNIX sockets and signals")?
             .create()
             .context("creating the ruleset")?;
         for (paths, access) in [(&plan.read_write, write), (&plan.read_only, read)] {
@@ -141,16 +162,21 @@ mod imp {
                     .with_context(|| format!("adding a rule for {}", path.display()))?;
             }
         }
+        for &port in &plan.bind_ports {
+            ruleset = ruleset
+                .add_rule(NetPort::new(port, AccessNet::BindTcp))
+                .with_context(|| format!("adding a bind rule for TCP port {port}"))?;
+        }
         let status = ruleset.restrict_self().context("applying the ruleset")?;
-        let abi = match status.landlock {
+        let (abi, level) = match status.landlock {
             LandlockStatus::Available {
                 effective_abi,
                 kernel_abi: None,
-            } => format!("{effective_abi}"),
+            } => (format!("{effective_abi}"), effective_abi),
             LandlockStatus::Available {
                 effective_abi,
                 kernel_abi: Some(k),
-            } => format!("{effective_abi} (kernel {k})"),
+            } => (format!("{effective_abi} (kernel {k})"), effective_abi),
             LandlockStatus::NotEnabled => {
                 return Ok(Outcome::Unavailable {
                     reason: "Landlock is supported by the kernel but not enabled".into(),
@@ -162,8 +188,13 @@ mod imp {
                 });
             }
         };
+        let (ioctl, scoped) = (level >= ABI::V5, level >= ABI::V6);
         Ok(match status.ruleset {
-            RulesetStatus::FullyEnforced => Outcome::Enforced { abi },
+            RulesetStatus::FullyEnforced => Outcome::Enforced { abi, ioctl, scoped },
+            // The core set is complete from ABI v4; only the best-effort layers above it are missing.
+            RulesetStatus::PartiallyEnforced if level >= ABI::V4 => {
+                Outcome::Enforced { abi, ioctl, scoped }
+            }
             RulesetStatus::PartiallyEnforced => Outcome::Partial { abi },
             RulesetStatus::NotEnforced => Outcome::Unavailable {
                 reason: "the kernel supports none of the requested restrictions".into(),

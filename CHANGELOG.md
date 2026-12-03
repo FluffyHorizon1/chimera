@@ -49,6 +49,7 @@ All notable changes to this project are recorded here. Crate semver and how sche
 
 ### Changed
 
+- Landlock (sensor and shipper): TCP `bind` is limited to the configured listen and metrics ports, and, where the kernel supports them (best effort, never required), device ioctls and abstract UNIX sockets and signals outside the sandbox are refused. The shipper warns when a host name in `siem.host` opens TCP port 53. `docs/DEPLOYMENT.md` lists what Landlock does not cover.
 - The container build context is an allow-list (`.dockerignore`), and the patterns that keep keys, configuration, spools, sensor state and `*.jsonl` out of it match at any depth. A test applies the rules to example paths.
 - `chimera-sensor` and `chimera-ship` handle SIGTERM like Ctrl-C (SIGINT): open sessions are ended and spooled, the cursor is committed and the final statistics are logged, so `systemctl stop` and `docker stop` shut them down cleanly. The container no longer waits for its stop timeout. End-to-end tests send SIGTERM to each binary.
 - The SSH decoy offers only `mlkem768x25519-sha256`, `curve25519-sha256` and the pre-standard name of `curve25519-sha256` for key exchange (with the extension and strict-key-exchange markers), and at most 8 sessions at a time are in the key exchange; the others wait their turn. A test asserts the offer. The decoy stays off by default.
