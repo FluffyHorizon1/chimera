@@ -305,8 +305,11 @@ fn corr_event_fields_follow_the_spec() {
         let ce: CorrEvent = to_corr_event(&event, DEVICE_ID);
         assert_eq!(ce.device_id, DEVICE_ID);
         assert_eq!(ce.source, SOURCE);
-        if let EventBody::SensorHealth(_) = &event.body {
-            // #123: sensor-wide, no connection, so no addresses.
+        if matches!(
+            event.body,
+            EventBody::SensorHealth(_) | EventBody::SensorHeartbeat(_)
+        ) {
+            // #123 / #27: sensor-wide, no connection, so no addresses.
             assert_eq!((ce.machine_ip.as_str(), ce.indicator.as_str()), ("", ""));
         } else {
             assert_eq!(ce.machine_ip, event.dst.ip.to_string());
@@ -352,8 +355,11 @@ fn lab_events_do_not_feed_correlation() {
         event.sensor.environment = Environment::Lab;
         assert!(!feeds_correlation(&event));
         event.sensor.environment = Environment::Production;
-        // #123: sensor.health is a health signal and never feeds correlation, even in production.
-        let health = matches!(event.body, EventBody::SensorHealth(_));
+        // #123 / #27: sensor.health and sensor.heartbeat never feed correlation, even in production.
+        let health = matches!(
+            event.body,
+            EventBody::SensorHealth(_) | EventBody::SensorHeartbeat(_)
+        );
         assert_eq!(feeds_correlation(&event), !health, "{}", event.kind());
     }
 }

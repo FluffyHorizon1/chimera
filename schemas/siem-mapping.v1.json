@@ -235,6 +235,21 @@
     },
     {
       "corr_event": {
+        "category": "deception.sensor.heartbeat",
+        "detail": "{\"decoy\":\"sensor\",\"dst_port\":0,\"event_id\":\"01a22379-fc50-7a11-8c3d-4e5f60718294\",\"interval_secs\":3600,\"kind\":\"sensor.heartbeat\",\"profile\":\"sensor\",\"sensor_id\":\"3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93\",\"session_id\":\"01a22379-e000-7b22-9d4e-5f6071829305\",\"src_port\":0,\"tenant\":\"scs\"}",
+        "device_id": 1988090721,
+        "indicator": "",
+        "machine_ip": "",
+        "severity": "low",
+        "source": "chimera",
+        "target_user": "",
+        "timestamp_ms": 1795892400000
+      },
+      "device_id": 1988090721,
+      "input": "schemas/examples/sensor.heartbeat.json"
+    },
+    {
+      "corr_event": {
         "category": "deception.command.attempt",
         "detail": "{\"command\":1,\"context\":\"telnet_login\",\"decoy\":\"telnet\",\"dst_port\":2323,\"event_id\":\"01a22379-f9a0-7c11-8d2e-3f405162738a\",\"kind\":\"command.attempt\",\"profile\":\"generic-router\",\"sensor_id\":\"3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93\",\"session_id\":\"01a22379-f95c-710a-8918-45bbf10579c0\",\"src_port\":51234,\"tenant\":\"scs\"}",
         "device_id": 1988090721,
@@ -319,6 +334,13 @@
       "field_rev": 1,
       "kind": "sensor.health",
       "meaning": "sensor-wide counts of events the sensor lost (#123, agreed, counter set field rev 1); a sensor-health signal for the SIEM's health view that never feeds correlation, alerts or response; machine_ip and indicator are empty",
+      "severity": "low"
+    },
+    {
+      "category": "deception.sensor.heartbeat",
+      "field_rev": 1,
+      "kind": "sensor.heartbeat",
+      "meaning": "periodic liveness so the SIEM can tell a quiet sensor from a silent one (#27, agreed, field rev 1); health view only, never a CorrEvent, never correlated; off by default; machine_ip and indicator are empty; detail carries interval_secs",
       "severity": "low"
     },
     {

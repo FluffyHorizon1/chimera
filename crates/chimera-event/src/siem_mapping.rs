@@ -280,6 +280,9 @@ pub const CATEGORY_COMMAND: &str = "deception.command.attempt";
 /// Category of an `ssh.handshake` (#22 phase 1, agreed rev 1).
 pub const CATEGORY_SSH_HANDSHAKE: &str = "deception.ssh.handshake";
 
+/// Category of [`crate::EventBody::SensorHeartbeat`] (#27, agreed). Health view only; never a `CorrEvent`.
+pub const CATEGORY_HEARTBEAT: &str = "deception.sensor.heartbeat";
+
 /// Category of an `auth.attempt` that submitted a non-empty password.
 pub const CATEGORY_CREDENTIAL: &str = "deception.auth.credential";
 
@@ -294,6 +297,7 @@ pub fn category(event: &Event) -> &'static str {
         EventBody::SessionEnd(_) => "deception.session.end",
         EventBody::HttpRequest(_) => "deception.http.request",
         EventBody::SensorHealth(_) => "deception.sensor.health",
+        EventBody::SensorHeartbeat(_) => CATEGORY_HEARTBEAT,
         EventBody::CommandAttempt(_) => CATEGORY_COMMAND,
         EventBody::SshHandshake(_) => CATEGORY_SSH_HANDSHAKE,
     }
@@ -309,7 +313,7 @@ pub fn suggested_severity(event: &Event) -> Severity {
         | EventBody::SessionEnd(_)
         | EventBody::HttpRequest(_) => Severity::Low,
         // #123 (agreed): a sensor-health signal for the SIEM's health view, never a security one.
-        EventBody::SensorHealth(_) => Severity::Low,
+        EventBody::SensorHealth(_) | EventBody::SensorHeartbeat(_) => Severity::Low,
         // Credential submission, or an attempt without a password (for example a user name only). Repeated
         // submissions are `high` only through the SIEM's repeat rules.
         EventBody::AuthAttempt(_) => Severity::Medium,
@@ -324,10 +328,14 @@ pub fn suggested_severity(event: &Event) -> Severity {
 
 /// Whether the event may feed SIEM correlation and alerting: only `production` events. `lab` events are stored and
 /// shown, never alerted on. (The SIEM additionally requires a verified signature, which it alone can check.)
-/// `sensor.health` (#123, agreed) never feeds correlation, alerts or response: it is shown in the SIEM's health view.
+/// `sensor.health` (#123) and `sensor.heartbeat` (#27, agreed) never feed correlation, alerts or response: they
+/// are shown in the SIEM's health view only, and `sensor.heartbeat` is never a `CorrEvent`.
 pub fn feeds_correlation(event: &Event) -> bool {
     event.sensor.environment == Environment::Production
-        && !matches!(event.body, EventBody::SensorHealth(_))
+        && !matches!(
+            event.body,
+            EventBody::SensorHealth(_) | EventBody::SensorHeartbeat(_)
+        )
 }
 
 /// A `CorrEvent` as the SIEM's correlation engine holds it (`server/src/correlation_engine.h`).
@@ -422,6 +430,9 @@ fn detail(event: &Event) -> String {
                     d.insert(k.into(), n.get().into());
                 }
             }
+        }
+        EventBody::SensorHeartbeat(b) => {
+            d.insert("interval_secs".into(), b.interval_secs.into());
         }
         EventBody::CommandAttempt(c) => {
             // Identifiers and counts only: the line and URLs are attacker text and stay in the stored event.
@@ -531,7 +542,10 @@ pub fn to_corr_event(event: &Event, device_id: i32) -> CorrEvent {
         _ => String::new(),
     };
     // A sensor-wide event (#123) involves no connection: no addresses to report.
-    let sensor_wide = matches!(event.body, EventBody::SensorHealth(_));
+    let sensor_wide = matches!(
+        event.body,
+        EventBody::SensorHealth(_) | EventBody::SensorHeartbeat(_)
+    );
     let addr = |a: IpAddr| if sensor_wide { String::new() } else { ip(a) };
     CorrEvent {
         device_id,
@@ -635,6 +649,8 @@ pub fn mapping_table() -> Value {
              "meaning": "HTTP request to a decoy (the SIEM's content rules may raise it, at most to medium); detail.target is the path only"},
             {"kind": "sensor.health", "category": "deception.sensor.health", "severity": "low", "field_rev": crate::SENSOR_HEALTH_FIELD_REV,
              "meaning": "sensor-wide counts of events the sensor lost (#123, agreed, counter set field rev 1); a sensor-health signal for the SIEM's health view that never feeds correlation, alerts or response; machine_ip and indicator are empty"},
+            {"kind": "sensor.heartbeat", "category": CATEGORY_HEARTBEAT, "severity": "low", "field_rev": crate::SENSOR_HEARTBEAT_FIELD_REV,
+             "meaning": "periodic liveness so the SIEM can tell a quiet sensor from a silent one (#27, agreed, field rev 1); health view only, never a CorrEvent, never correlated; off by default; machine_ip and indicator are empty; detail carries interval_secs"},
             {"kind": "command.attempt", "category": CATEGORY_COMMAND, "severity": "medium", "field_rev": crate::COMMAND_ATTEMPT_FIELD_REV,
              "meaning": "a line that looks like a shell command, sent to a decoy that never runs anything (#103, agreed, field rev 1); off by default on sensors; detail carries context, command number and the truncated / urls_truncated flags when present, never the line or URLs; URLs are shown defanged and never fetched; high only through repeat rules HIGH-A and HIGH-B, never critical, and command highs stay out of the critical escalation feed"},
             {"kind": "ssh.handshake", "category": CATEGORY_SSH_HANDSHAKE, "severity": "low", "field_rev": crate::SSH_HANDSHAKE_FIELD_REV,

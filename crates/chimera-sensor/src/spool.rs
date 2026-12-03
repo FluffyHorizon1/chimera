@@ -519,6 +519,64 @@ pub struct HealthSettings {
     pub budget: CounterFn,
 }
 
+/// Settings for the sensor-wide `sensor.heartbeat` event (#27, agreed with the SIEM): written by the spool writer
+/// on a jittered period (`interval` ±10%) so the SIEM can tell a quiet sensor from a silent one. Off by default.
+#[derive(Clone)]
+pub struct HeartbeatSettings {
+    /// Sleep period (jitter is applied around this). In production this equals `interval_secs`.
+    pub interval: Duration,
+    /// Advertised period written on the event, 300..=86400. Independent of `interval` so tests can use a short sleep.
+    pub interval_secs: u32,
+    pub tenant: String,
+    /// The sensor's provenance; `decoy` and `profile` are replaced by [`chimera_event::SENSOR_WIDE`].
+    pub sensor: SensorInfo,
+}
+
+/// A period of `interval` with up to ±10% jitter (#27). Always in `[90%, 110%]` of `interval`, at least 1 ms.
+pub fn jittered_period(interval: Duration) -> Duration {
+    let ms = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX);
+    let mut b = [0u8; 8];
+    let _ = getrandom::fill(&mut b);
+    let pct = 90 + (u64::from_le_bytes(b) % 21);
+    Duration::from_millis(ms.saturating_mul(pct) / 100).max(Duration::from_millis(1))
+}
+
+struct Heartbeat {
+    settings: HeartbeatSettings,
+    session_id: uuid::Uuid,
+    seq: u32,
+    next: tokio::time::Instant,
+}
+
+impl Heartbeat {
+    fn new(settings: HeartbeatSettings) -> Self {
+        let interval = settings.interval;
+        Self {
+            settings,
+            session_id: uuid::Uuid::now_v7(),
+            seq: 0,
+            // First beat after one jittered period, so start-up is not a burst of back-to-back events.
+            next: tokio::time::Instant::now() + jittered_period(interval),
+        }
+    }
+
+    fn event(&self) -> Option<Event> {
+        Event::sensor_heartbeat(
+            self.settings.tenant.clone(),
+            self.settings.sensor.clone(),
+            self.session_id,
+            self.seq,
+            self.settings.interval_secs,
+        )
+        .ok()
+    }
+
+    fn written(&mut self) {
+        self.seq = self.seq.saturating_add(1);
+        self.next = tokio::time::Instant::now() + jittered_period(self.settings.interval);
+    }
+}
+
 /// Number of counters a `sensor.health` carries.
 const HEALTH_COUNTERS: usize = 5;
 
@@ -666,6 +724,48 @@ async fn write_health(
     Ok(())
 }
 
+async fn write_heartbeat(
+    beat: &mut Heartbeat,
+    signer: &EventSigner,
+    day: &mut Option<Day>,
+    config: &SpoolConfig,
+    policy: &RetentionPolicy,
+    stats: &SpoolStats,
+) -> io::Result<()> {
+    let Some(event) = beat.event() else {
+        beat.written();
+        return Ok(());
+    };
+    let mut line = match signer.sign_line(&event) {
+        Ok(line) if within_event_limit(&line) => line,
+        Ok(_) => {
+            stats.dropped_error.fetch_add(1, Ordering::Relaxed);
+            beat.written();
+            return Ok(());
+        }
+        Err(e) => {
+            tracing::error!(error = %format!("{e:#}"), kind = event.kind(), "could not sign event; dropped");
+            stats.dropped_error.fetch_add(1, Ordering::Relaxed);
+            stats.sign_failures.fetch_add(1, Ordering::Relaxed);
+            beat.written();
+            return Ok(());
+        }
+    };
+    line.push(b'\n');
+    let d = ensure_day(day, config, policy, stats).await?;
+    d.file.write_all(&line).await?;
+    d.file.flush().await?;
+    d.len += line.len() as u64;
+    stats.today_bytes.store(d.len, Ordering::Relaxed);
+    stats
+        .bytes_written
+        .fetch_add(line.len() as u64, Ordering::Relaxed);
+    stats.written.fetch_add(1, Ordering::Relaxed);
+    stats.count_written(&event.sensor.decoy, event.kind());
+    beat.written();
+    Ok(())
+}
+
 /// Run the writer until every [`crate::sink::EventSink`] is dropped and the queue is drained.
 ///
 /// Every event is signed with `signer` (#57) as it is serialised; an event that cannot be signed is dropped and
@@ -679,7 +779,7 @@ pub async fn run_writer(
     stats: Arc<SpoolStats>,
     signer: Arc<EventSigner>,
 ) -> io::Result<()> {
-    run_writer_with_health(config, rx, stats, signer, None).await
+    run_writer_with_health(config, rx, stats, signer, None, None).await
 }
 
 /// [`run_writer`], also writing `sensor.health` reports (#123) when `health` is set: at most once per
@@ -692,6 +792,7 @@ pub async fn run_writer_with_health(
     stats: Arc<SpoolStats>,
     signer: Arc<EventSigner>,
     health: Option<HealthSettings>,
+    heartbeat: Option<HeartbeatSettings>,
 ) -> io::Result<()> {
     create_dir(&config.dir, config.share_with_group)?;
     let mut health_tick = health.as_ref().map(|h| {
@@ -700,6 +801,7 @@ pub async fn run_writer_with_health(
         t
     });
     let mut health = health.map(Health::new);
+    let mut heartbeat = heartbeat.map(Heartbeat::new);
     let policy = RetentionPolicy::from_config(&config);
     let mut day: Option<Day> = None;
     let mut batch = Vec::with_capacity(256);
@@ -729,13 +831,28 @@ pub async fn run_writer_with_health(
                 }
                 continue;
             }
+            () = async {
+                match heartbeat.as_ref() {
+                    Some(h) => tokio::time::sleep_until(h.next).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(h) = heartbeat.as_mut() {
+                    write_heartbeat(h, &signer, &mut day, &config, &policy, &stats).await?;
+                }
+                continue;
+            }
         }
         let d = ensure_day(&mut day, &config, &policy, &stats).await?;
 
         let mut buf = Vec::with_capacity(batch.len() * 512);
         for mut event in batch.drain(..) {
             // Decoys never emit sensor.health, and decoy events never use the sensor-wide envelope (#123).
-            if matches!(event.body, EventBody::SensorHealth(_)) || event.check_envelope().is_err() {
+            if matches!(
+                event.body,
+                EventBody::SensorHealth(_) | EventBody::SensorHeartbeat(_)
+            ) || event.check_envelope().is_err()
+            {
                 tracing::error!(
                     kind = event.kind(),
                     decoy = %event.sensor.decoy,

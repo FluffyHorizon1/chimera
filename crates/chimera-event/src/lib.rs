@@ -54,17 +54,26 @@ pub const KINDS: &[&str] = &[
     "session.end",
     "http.request",
     "sensor.health",
+    "sensor.heartbeat",
     "command.attempt",
     "ssh.handshake",
 ];
 
-/// `sensor.decoy` and `sensor.profile` of a sensor-wide event ([`SensorHealth`]), which no decoy produced. Reserved:
-/// no decoy event may use it (see [`Event::check_envelope`]).
+/// `sensor.decoy` and `sensor.profile` of a sensor-wide event ([`SensorHealth`], [`SensorHeartbeat`]), which no
+/// decoy produced. Reserved: no decoy event may use it (see [`Event::check_envelope`]).
 pub const SENSOR_WIDE: &str = "sensor";
 
 /// Field revision of the `sensor.health` counter set ([`SensorHealth`]), agreed with the SIEM (#123): the five
 /// `events_dropped_*` counters, each an integer from 1 to 2^32-1, absent when 0, saturating.
 pub const SENSOR_HEALTH_FIELD_REV: u32 = 1;
+
+/// Field revision of `sensor.heartbeat` ([`SensorHeartbeat`]), agreed with the SIEM (#27): `data` is a closed object
+/// with exactly one member, `interval_secs`, a JSON integer from 300 to 86400. The revision is not on the wire.
+pub const SENSOR_HEARTBEAT_FIELD_REV: u32 = 1;
+
+/// Inclusive bounds of `sensor.heartbeat` `data.interval_secs` and of `[health] heartbeat_secs` when the event is on.
+pub const MIN_HEARTBEAT_SECS: u32 = 300;
+pub const MAX_HEARTBEAT_SECS: u32 = 86_400;
 
 /// SecureSeaHorse agent-protocol message type that carries `chimera.event/1` records to the SIEM
 /// (`MSG_DECEPTION`, reserved in FluffyHorizon1/SecureSeaHorseSIEM#28; `0x0C` is the SIEM's `MSG_LOG_BATCH`).
@@ -269,9 +278,11 @@ pub enum ParseError {
     UnsupportedSchema(String),
     /// A `chimera.event/1` record with a `kind` this crate version does not know (a newer producer added it).
     /// Under the compatibility rule this is not fatal: consumers skip the record (and should count it).
+    /// An older SIEM rejects `sensor.heartbeat` this way (`unknown_kind`), which is why that event is off by default.
     UnknownKind(String),
     /// A well-formed record whose envelope does not fit its kind ([`Event::check_envelope`]), for example a
-    /// `sensor.health` with connection addresses or a decoy event using the reserved [`SENSOR_WIDE`] name.
+    /// `sensor.health` or `sensor.heartbeat` with connection addresses or a decoy event using the reserved
+    /// [`SENSOR_WIDE`] name.
     Envelope(EnvelopeError),
 }
 
@@ -299,19 +310,22 @@ impl std::error::Error for ParseError {
     }
 }
 
-/// Why an event's envelope does not fit its kind (#123, agreed with the SIEM). A `sensor.health` is sensor-wide:
-/// `src` and `dst` are exactly `0.0.0.0:0`, `sensor.decoy` and `sensor.profile` are exactly [`SENSOR_WIDE`], and
-/// at least one counter is present. Every other kind comes from a decoy and never uses [`SENSOR_WIDE`].
+/// Why an event's envelope does not fit its kind (#123, #27, agreed with the SIEM). A `sensor.health` or
+/// `sensor.heartbeat` is sensor-wide: `src` and `dst` are exactly `0.0.0.0:0`, `sensor.decoy` and `sensor.profile`
+/// are exactly [`SENSOR_WIDE`]. Every other kind comes from a decoy and never uses [`SENSOR_WIDE`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnvelopeError {
-    /// A decoy event (any kind but `sensor.health`) with `sensor.decoy` or `sensor.profile` set to [`SENSOR_WIDE`].
+    /// A decoy event (any kind but `sensor.health` or `sensor.heartbeat`) with `sensor.decoy` or `sensor.profile`
+    /// set to [`SENSOR_WIDE`].
     ReservedDecoyName,
-    /// A `sensor.health` whose `sensor.decoy` or `sensor.profile` is not [`SENSOR_WIDE`].
+    /// A sensor-wide event whose `sensor.decoy` or `sensor.profile` is not [`SENSOR_WIDE`].
     HealthWithDecoyProvenance,
-    /// A `sensor.health` whose `src` or `dst` is not `0.0.0.0:0`.
+    /// A sensor-wide event whose `src` or `dst` is not `0.0.0.0:0`.
     HealthWithAddress,
     /// A `sensor.health` with no counter.
     EmptyHealth,
+    /// A `sensor.heartbeat` whose `interval_secs` is outside 300..=86400.
+    InvalidHeartbeat,
     /// A `command.attempt` outside the agreed rev 1 bounds (#103).
     InvalidCommand(&'static str),
     /// An `ssh.handshake`, the `ssh` member of a `session.end` or an SSH `auth.attempt` outside the agreed rules
@@ -323,13 +337,14 @@ impl std::fmt::Display for EnvelopeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::ReservedDecoyName => {
-                "sensor.decoy and sensor.profile \"sensor\" are reserved for sensor.health"
+                "sensor.decoy and sensor.profile \"sensor\" are reserved for sensor.health and sensor.heartbeat"
             }
             Self::HealthWithDecoyProvenance => {
-                "sensor.health must have sensor.decoy and sensor.profile \"sensor\""
+                "sensor.health and sensor.heartbeat must have sensor.decoy and sensor.profile \"sensor\""
             }
-            Self::HealthWithAddress => "sensor.health must have src and dst 0.0.0.0:0",
+            Self::HealthWithAddress => "sensor.health and sensor.heartbeat must have src and dst 0.0.0.0:0",
             Self::EmptyHealth => "sensor.health must carry at least one counter",
+            Self::InvalidHeartbeat => "sensor.heartbeat interval_secs must be 300..=86400",
             Self::InvalidCommand(why) => return write!(f, "command.attempt: {why}"),
             Self::InvalidSsh(why) => return write!(f, "ssh: {why}"),
         })
@@ -427,7 +442,7 @@ impl From<SocketAddr> for Endpoint {
         },
         "then": {"required": ["sig"]}
     }, {
-        "if": {"properties": {"kind": {"const": "sensor.health"}}, "required": ["kind"]},
+        "if": {"properties": {"kind": {"enum": ["sensor.health", "sensor.heartbeat"]}}, "required": ["kind"]},
         "then": {"properties": {
             "src": {"properties": {"ip": {"const": "0.0.0.0"}, "port": {"const": 0}}},
             "dst": {"properties": {"ip": {"const": "0.0.0.0"}, "port": {"const": 0}}},
@@ -477,8 +492,9 @@ pub struct Event {
 impl Event {
     /// Build an unsigned decoy event stamped with the current time (millisecond precision) and a fresh identifier.
     ///
-    /// Decoy events only: a [`EventBody::SensorHealth`] body is refused (build it with [`Event::sensor_health`]), as
-    /// is a `sensor.decoy` or `sensor.profile` of [`SENSOR_WIDE`] ([`Event::check_envelope`]).
+    /// Decoy events only: a [`EventBody::SensorHealth`] or [`EventBody::SensorHeartbeat`] body is refused (build
+    /// them with [`Event::sensor_health`] or [`Event::sensor_heartbeat`]), as is a `sensor.decoy` or `sensor.profile`
+    /// of [`SENSOR_WIDE`] ([`Event::check_envelope`]).
     pub fn new(
         tenant: String,
         sensor: SensorInfo,
@@ -488,7 +504,10 @@ impl Event {
         dst: Endpoint,
         body: EventBody,
     ) -> Result<Self, EnvelopeError> {
-        if matches!(body, EventBody::SensorHealth(_)) {
+        if matches!(
+            body,
+            EventBody::SensorHealth(_) | EventBody::SensorHeartbeat(_)
+        ) {
             return Err(EnvelopeError::HealthWithDecoyProvenance);
         }
         let event = Self::build(tenant, sensor, session_id, seq, src, dst, body);
@@ -521,6 +540,32 @@ impl Event {
         Ok(event)
     }
 
+    /// Build an unsigned sensor-wide `sensor.heartbeat` event (#27, agreed with the SIEM): `src` and `dst` are
+    /// `0.0.0.0:0` and `sensor.decoy` and `sensor.profile` are [`SENSOR_WIDE`], whatever `sensor` held.
+    /// `session_id` identifies the sensor run and `seq` counts its heartbeats from 0. `interval_secs` must be
+    /// [`MIN_HEARTBEAT_SECS`]..=[`MAX_HEARTBEAT_SECS`].
+    pub fn sensor_heartbeat(
+        tenant: String,
+        mut sensor: SensorInfo,
+        session_id: Uuid,
+        seq: u32,
+        interval_secs: u32,
+    ) -> Result<Self, EnvelopeError> {
+        SENSOR_WIDE.clone_into(&mut sensor.decoy);
+        SENSOR_WIDE.clone_into(&mut sensor.profile);
+        let event = Self::build(
+            tenant,
+            sensor,
+            session_id,
+            seq,
+            Endpoint::UNSPECIFIED,
+            Endpoint::UNSPECIFIED,
+            EventBody::SensorHeartbeat(SensorHeartbeat { interval_secs }),
+        );
+        event.check_envelope()?;
+        Ok(event)
+    }
+
     /// Check that the envelope fits the kind (agreed with the SIEM in #123). [`Event::from_json`] applies it, so a
     /// record that fails it is never accepted.
     pub fn check_envelope(&self) -> Result<(), EnvelopeError> {
@@ -535,6 +580,15 @@ impl Event {
                     Err(EnvelopeError::EmptyHealth)
                 } else {
                     Ok(())
+                }
+            }
+            EventBody::SensorHeartbeat(beat) => {
+                if !wide(&self.sensor.decoy) || !wide(&self.sensor.profile) {
+                    Err(EnvelopeError::HealthWithDecoyProvenance)
+                } else if self.src != Endpoint::UNSPECIFIED || self.dst != Endpoint::UNSPECIFIED {
+                    Err(EnvelopeError::HealthWithAddress)
+                } else {
+                    beat.check()
                 }
             }
             _ if wide(&self.sensor.decoy) || wide(&self.sensor.profile) => {
@@ -952,6 +1006,10 @@ pub enum EventBody {
     /// produced by a decoy: see [`Event::sensor_health`].
     #[serde(rename = "sensor.health")]
     SensorHealth(SensorHealth),
+    /// A periodic liveness event so the SIEM can tell a quiet sensor from a silent one (#27, agreed, field rev 1,
+    /// [`SENSOR_HEARTBEAT_FIELD_REV`]). Off by default. Never produced by a decoy: see [`Event::sensor_heartbeat`].
+    #[serde(rename = "sensor.heartbeat")]
+    SensorHeartbeat(SensorHeartbeat),
     /// A line that looks like a shell command, sent to a decoy that never runs anything. Agreed with the SIEM (#103,
     /// field rev 1, [`COMMAND_ATTEMPT_FIELD_REV`]); sensors emit it only when the operator turns it on.
     #[serde(rename = "command.attempt")]
@@ -972,6 +1030,7 @@ impl EventBody {
             Self::SessionEnd(_) => "session.end",
             Self::HttpRequest(_) => "http.request",
             Self::SensorHealth(_) => "sensor.health",
+            Self::SensorHeartbeat(_) => "sensor.heartbeat",
             Self::CommandAttempt(_) => "command.attempt",
             Self::SshHandshake(_) => "ssh.handshake",
         }
@@ -1283,6 +1342,36 @@ impl SensorHealth {
     /// Whether every counter is absent (such a report is never sent).
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+}
+
+/// A periodic liveness event, not a security one (#27, agreed with the SIEM, field rev 1, [`SENSOR_HEARTBEAT_FIELD_REV`]).
+/// The SIEM maps it to `low` in its health view, never correlates it, and never uses it as a `CorrEvent`. An older
+/// SIEM rejects the kind as `unknown_kind`, which is why sensors leave it off by default (`[health] heartbeat_secs = 0`).
+///
+/// Envelope (enforced by [`Event::sensor_heartbeat`], [`Event::check_envelope`] and [`Event::from_json`]): the same
+/// sensor-wide envelope as [`SensorHealth`]: `src` and `dst` are exactly `0.0.0.0:0`, and `sensor.decoy` and
+/// `sensor.profile` are exactly `sensor`. `session_id` identifies one sensor run and `seq` counts that run's
+/// heartbeats from 0.
+///
+/// `data` is a closed object with exactly one member, `interval_secs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub struct SensorHeartbeat {
+    /// The configured period, in seconds, a JSON integer from 300 to 86400 ([`MIN_HEARTBEAT_SECS`]..=
+    /// [`MAX_HEARTBEAT_SECS`]). The SIEM uses this as the last advertised interval when computing silence.
+    #[schemars(range(min = 300, max = 86400))]
+    pub interval_secs: u32,
+}
+
+impl SensorHeartbeat {
+    /// Check the agreed bounds.
+    pub fn check(&self) -> Result<(), EnvelopeError> {
+        if (MIN_HEARTBEAT_SECS..=MAX_HEARTBEAT_SECS).contains(&self.interval_secs) {
+            Ok(())
+        } else {
+            Err(EnvelopeError::InvalidHeartbeat)
+        }
     }
 }
 

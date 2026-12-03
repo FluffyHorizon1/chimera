@@ -1,0 +1,29 @@
+{
+  "schema": "chimera.event/1",
+  "event_id": "01a22379-fc50-7a11-8c3d-4e5f60718294",
+  "ts": "2026-11-28T19:00:00.000Z",
+  "tenant": "scs",
+  "sensor": {
+    "sensor_id": "3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93",
+    "display_name": "lab-sensor-01",
+    "deployment_id": "scs-lab",
+    "environment": "lab",
+    "decoy": "sensor",
+    "profile": "sensor",
+    "software": "chimera-sensor 0.1.0"
+  },
+  "session_id": "01a22379-e000-7b22-9d4e-5f6071829305",
+  "seq": 0,
+  "src": {
+    "ip": "0.0.0.0",
+    "port": 0
+  },
+  "dst": {
+    "ip": "0.0.0.0",
+    "port": 0
+  },
+  "kind": "sensor.heartbeat",
+  "data": {
+    "interval_secs": 3600
+  }
+}

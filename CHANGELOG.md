@@ -6,6 +6,7 @@ All notable changes to this project are recorded here.
 
 ### Added
 
+- `sensor.heartbeat` (#27, agreed with the SIEM; off by default): a periodic liveness event (`[health] heartbeat_secs`, 0 or 300..=86400, jittered ±10%) sent through the normal spool, signing and shipper path so the SIEM can tell a quiet sensor from a silent one. `sensor.health` is unchanged. See `docs/EVENT_SCHEMA.md` and `docs/SIEM_MAPPING.md`.
 - Debian/Ubuntu package (#44): `packaging/deb/build-deb.sh` (binaries, hardened units, service accounts, examples; never enables a service) and a non-required `Packages` workflow that builds it and installs it in a clean Ubuntu 24.04 container. Workflow artefact only, never published. See `docs/DEPLOYMENT.md`.
 - Container image (#43): `packaging/container/Dockerfile` (distroless, non-root, digest-pinned bases, for a read-only root filesystem) and a non-required `Container` workflow that builds it and runs a smoke test with a read-only root filesystem and no capabilities. Never pushed to a registry. See `docs/DEPLOYMENT.md`.
 - Keyless signing of draft artefacts (#45): the non-required `Draft artefacts` workflow signs its Linux and Windows binaries and checksums with Sigstore (cosign) on pushes to `main`, using GitHub OIDC (no signing key or secret). `release.yml` stays unsigned. See `docs/RELEASING.md`.
