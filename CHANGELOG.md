@@ -6,6 +6,8 @@ All notable changes to this project are recorded here. Crate semver and how sche
 
 ### Added
 
+- Docs: Windows is stated as best-effort for v0.x and Linux (package with hardened units, container) as the production platform, with a list of what Windows does not cover yet (`docs/DEPLOYMENT.md`, README).
+- A non-required `Soak` workflow runs the ignored load and soak tests weekly and on request (`.github/workflows/soak.yml`, docs/TESTING.md).
 - Fuzz targets `ssh_kexinit`, `password_suppression` and `heartbeat_ssh_summary`, each with a synthetic seed corpus under `fuzz/seeds/`. As with every target, CI only builds them and replays the seeds; no random fuzzing runs in CI. See `docs/FUZZING.md`.
 - `docs/dependency-reviews/`: short written reviews of the `russh`, `landlock` and `md-5` dependencies (what they can do, what is constrained, when to review again), and a rule that a new direct dependency needs one. Not an external audit.
 - Docs: `docs/THREAT_MODEL.md` covers the SSH decoy, the shipper's client-key check and shutdown handling, the heartbeat, the container image and the Debian/Ubuntu package, and the Landlock limits; `docs/DEPLOYMENT.md` lists the SSH, command-line and heartbeat data the sensor stores and the spool ceilings.
@@ -49,6 +51,8 @@ All notable changes to this project are recorded here. Crate semver and how sche
 
 ### Changed
 
+- SSH decoy: a key exchange slot is now taken only once the client has sent its identification line and key exchange offer (the bytes that would start the exchange are held back until then), and one address can hold at most 2 of the 8 slots, so connections that stall early or come from a few sources no longer hold up other clients. Tests play several source addresses.
+- The packaged systemd units allow the `@sandbox` system-call group (which holds the `landlock_*` calls) in their `SystemCallFilter`, so the programs' own Landlock confinement applies under the units as well; `systemd-units.yml` now checks that both programs log it. Custom units need the same line (`docs/DEPLOYMENT.md`).
 - Landlock (sensor and shipper): TCP `bind` is limited to the configured listen and metrics ports, and, where the kernel supports them (best effort, never required), device ioctls and abstract UNIX sockets and signals outside the sandbox are refused. The shipper warns when a host name in `siem.host` opens TCP port 53. `docs/DEPLOYMENT.md` lists what Landlock does not cover.
 - The container build context is an allow-list (`.dockerignore`), and the patterns that keep keys, configuration, spools, sensor state and `*.jsonl` out of it match at any depth. A test applies the rules to example paths.
 - `chimera-sensor` and `chimera-ship` handle SIGTERM like Ctrl-C (SIGINT): open sessions are ended and spooled, the cursor is committed and the final statistics are logged, so `systemctl stop` and `docker stop` shut them down cleanly. The container no longer waits for its stop timeout. End-to-end tests send SIGTERM to each binary.
