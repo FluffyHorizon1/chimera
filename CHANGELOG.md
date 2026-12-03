@@ -6,6 +6,7 @@ All notable changes to this project are recorded here.
 
 ### Added
 
+- `docs/THREAT_MODEL.md`: a STRIDE-style threat model for the sensor, spool, shipper and SIEM path, with the control for each threat linked to code, configuration or documentation (#36, draft).
 - `GET /healthz` liveness check on the metrics endpoint of the sensor and the shipper (#27). See `docs/METRICS.md`.
 - `docs/CONFIG.md`: every sensor and shipper setting with its default and allowed values (#28).
 - `--log-format json` for `chimera-sensor run` and `chimera-ship run`: JSON Lines logs (#26). See `docs/LOGGING.md`.
