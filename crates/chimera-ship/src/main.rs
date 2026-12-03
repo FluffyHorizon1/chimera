@@ -11,6 +11,7 @@ use tokio::sync::watch;
 #[command(
     name = "chimera-ship",
     version,
+    long_version = env!("CHIMERA_LONG_VERSION"),
     about = "Chimera shipper: spool to SecureSeaHorse SIEM"
 )]
 struct Cli {
