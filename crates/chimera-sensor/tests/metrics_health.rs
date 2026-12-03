@@ -584,7 +584,7 @@ fn heartbeat_secs_is_off_or_300_to_86400() {
     for secs in [0, 300, 3600, 86400] {
         Config::parse(&format!("{BASE}[health]\nheartbeat_secs = {secs}\n")).unwrap();
     }
-    assert_eq!(Config::parse(BASE).unwrap().health.heartbeat_secs, 0);
+    assert_eq!(Config::parse(BASE).unwrap().health.heartbeat_secs, 3600);
 }
 
 #[test]
