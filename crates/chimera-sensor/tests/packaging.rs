@@ -232,6 +232,7 @@ fn the_build_context_is_an_allow_list_that_never_sends_keys_or_data() {
     for path in [
         "Cargo.toml",
         "Cargo.lock",
+        "LICENSE",
         "rust-toolchain.toml",
         ".cargo/config.toml",
         "crates/chimera-sensor/src/main.rs",
