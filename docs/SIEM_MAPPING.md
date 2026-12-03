@@ -219,40 +219,67 @@ The SIEM decides "repeated"; sensors stay stateless about severity. The values a
   escalation feed.
 - HIGH-A and HIGH-B never give `critical`.
 
-### Common-password suppression (#125, proposed: pending SIEM agreement)
+### Common-password suppression (#125, agreed with the SIEM)
 
 Very common passwords (`admin`, `123456`, vendor defaults) are tried by almost every scanner, so their fingerprints
-add noise to HIGH 1 and HIGH 2. The sensor can give the SIEM the fingerprints of such a list without the SIEM ever
-seeing the passwords or the capture key.
+add noise to HIGH 2. The sensor can give the SIEM the fingerprints of such a list without the SIEM ever seeing the
+passwords or the capture key. SIEM support lands with HIGH 2 in v5.2.
 
-**Operator.** On a host that holds the tenant's capture key (the same `capture.key_file` and `capture.key_id` as the
-sensors), run:
+**Operator.** Run the command only on a host that already holds the tenant's capture key (a sensor of that
+deployment, with the same `capture.key_file` and `capture.key_id` as the other sensors). The key is read from
+`capture.key_file`; it is never put on the command line, never appears in any output, and is never copied to a
+laptop or workstation to build the list.
 
 ```sh
 chimera-sensor hmac-passwords --config chimera.toml --input common-passwords.txt --out suppression.json
 ```
 
-- The list has one password per line; a trailing `\n` or `\r\n` is removed and nothing else is changed. Blank
-  lines and lines over 4096 bytes are skipped. Use a public list of common or default passwords, never collected
-  credentials.
+- Use a public list of common or default passwords, never collected credentials.
 - The command needs `capture.password = "hmac_sha256"`. It never prints, logs or spools the passwords; standard
-  error shows only counts. `--out` must name a new file (it is never overwritten); without
-  `--out` the list goes to standard output.
-- Run it again after every capture-key rotation: values only compare within one `key_id`.
-- Decoys hash the bytes they kept, at most `telnet.max_line_bytes` (Telnet) or 256 bytes (HTTP), so a list entry
-  longer than that never matches.
+  error shows only counts (entries hashed, distinct values, blank and over-long lines skipped, line endings and
+  byte order mark removed). `--out` must name a new file (it is never overwritten) and is created owner-only
+  (`0600`) on Unix; without `--out` the list goes to standard output.
+- More than 100,000 distinct values is an error and nothing is written (the list is never truncated); 10,000 or
+  fewer is recommended. The SIEM rejects files over 8 MiB or with more than 100,000 values.
+- The capture key is reused for the list with no domain separation (the list values are the same HMACs the events
+  carry, which is what makes the comparison possible). This is a known, accepted point.
 
-**Output** (one JSON object, values distinct and sorted):
+**Canonicalisation.** Each list entry is the exact bytes a decoy hashes: no normalisation, case folding, trimming
+or decoding. The only changes: a trailing `\n` or `\r\n` ends each line and is removed, and a UTF-8 byte order mark
+at the very start of the file is removed (both are reported in the standard error counts). Leading and trailing
+spaces, a lone `\r` and a byte order mark anywhere else are part of the entry. Blank lines and lines over 4096 bytes
+are skipped. HTTP form passwords are hashed after `%XX` and `+` decoding, so the list holds the decoded password,
+never its encoded form. Decoys hash the bytes they kept, at most `telnet.max_line_bytes` (Telnet) or 256 bytes
+(HTTP), so a longer entry never matches.
+
+**Output** (`chimera.password-suppression/1`, one JSON object with a closed member set; the SIEM rejects unknown
+members and format values; schema: [`schemas/chimera.password-suppression.v1.schema.json`](../schemas/chimera.password-suppression.v1.schema.json)):
 
 ```json
-{"format":"chimera.password-suppression/1","tenant":"client-01","key_id":"lab-2026-11","hmac_sha256":["<64 hex>", "..."]}
+{"format":"chimera.password-suppression/1","tenant":"client-01","key_id":"lab-2026-11","generated_at":"2026-12-03T00:00:00.000Z","count":2,"hmac_sha256":["<64 hex>","<64 hex>"]}
 ```
 
-**SIEM (proposed).** Load the set per (`tenant`, `key_id`) over an authenticated channel, replacing any earlier
-set for that pair. An `auth.attempt` whose (`tenant`, `password.key_id`, `password.hmac_sha256`) is in the set is
-still ingested, mapped and stored as usual, but is left out of the HIGH 2 fingerprint store, so common passwords
-never raise `deception_credential_reuse`. HIGH 1 still counts it: spraying common passwords is still spraying.
-Never apply a set to another tenant or `key_id`.
+- `tenant`: `sensor.tenant`. `key_id`: the capture key's `key_id`, same 1-128 token syntax as `password.key_id`.
+- `generated_at`: RFC 3339, UTC, with `Z`.
+- `count`: must equal the number of values.
+- `hmac_sha256`: 64 lowercase hex characters each, sorted, distinct.
+
+**Rotation.** Values only compare within one `key_id`. When rotating the capture key, build the new key's list and
+load it into the SIEM **before** activating the new key on the sensors, so suppression never lapses. The SIEM keeps
+sets per (`tenant`, `key_id`), at most 4 per tenant, and purges a retired key's set 24 h plus the backlog window after
+the key is retired.
+
+**SIEM.**
+
+- The list is loaded through an authenticated, audit-logged admin channel. The tenant comes from the authenticated
+  context and must equal the file's `tenant`; otherwise the load is rejected. Never apply a set to another tenant or
+  `key_id`.
+- A load replaces the set for that (`tenant`, `key_id`).
+- The check applies at HIGH 2 evaluation only: an `auth.attempt` whose (`tenant`, `password.key_id`,
+  `password.hmac_sha256`) is in the set is left out of the HIGH 2 fingerprint store, so common passwords never raise
+  `deception_credential_reuse`. Suppressed events are counted per tenant.
+- HIGH 1, severity, storage and alerts are unchanged: the event is still ingested, mapped, stored and counted by
+  HIGH 1 as usual (spraying common passwords is still spraying).
 
 ### Escalation to `critical`
 

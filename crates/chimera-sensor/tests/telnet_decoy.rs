@@ -768,3 +768,39 @@ async fn command_attempt_limits_hold_end_to_end() {
         Event::from_json(&serde_json::to_string(e).unwrap()).unwrap();
     }
 }
+
+/// #125: the suppression list built from a password contains the HMAC a real Telnet login with that password carries.
+#[tokio::test]
+async fn suppression_list_contains_the_hmac_of_a_telnet_login() {
+    let mut h = start(fast_config(), keyed()).await;
+    let mut s = TcpStream::connect(h.addr).await.unwrap();
+    s.write_all("root\r\n Päss wörd!\r\n".as_bytes())
+        .await
+        .unwrap();
+    let mut seen = Vec::new();
+    read_until(&mut s, &mut seen, b"Login incorrect").await;
+    drop(s);
+    let events = whole_session(&mut h).await;
+    h.stop().await;
+    let hmac = events
+        .iter()
+        .find_map(|e| match &e.body {
+            EventBody::AuthAttempt(a) => a.password.hmac_sha256.clone(),
+            _ => None,
+        })
+        .unwrap();
+    let PasswordPolicy::HmacSha256(key) = keyed() else {
+        unreachable!()
+    };
+    // The list as an operator would write it: a BOM, CRLF endings and other entries.
+    let list = "\u{feff}admin\r\n Päss wörd!\r\n123456\n";
+    let (built, summary) =
+        chimera_sensor::suppression::build(&key, TENANT, list.as_bytes()).unwrap();
+    assert!(summary.bom_stripped);
+    assert!(built.hmac_sha256.contains(&hmac), "{hmac} not in the list");
+    assert_eq!(built.key_id, common::TEST_ONLY_KEY_ID);
+    // Without the exact bytes (case, spaces) there is no match.
+    let (other, _) =
+        chimera_sensor::suppression::build(&key, TENANT, "päss wörd!\n".as_bytes()).unwrap();
+    assert!(!other.hmac_sha256.contains(&hmac));
+}
