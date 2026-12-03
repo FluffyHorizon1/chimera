@@ -55,3 +55,59 @@ cargo build --release --locked --target "$TARGET" -p chimera-sensor -p chimera-s
 cargo install cargo-cyclonedx --version 0.5.10 --locked
 cargo cyclonedx --format json --spec-version 1.5 --describe binaries --target "$TARGET" --target-in-filename
 ```
+
+## Release profile
+
+`[profile.release]` in the workspace `Cargo.toml` (#42):
+
+| Setting | Value | Why |
+| --- | --- | --- |
+| `lto` | `"fat"` | Whole-program optimisation: smaller, faster binaries |
+| `codegen-units` | 1 | Better optimisation and a deterministic build |
+| `panic` | `"unwind"` | A panic in one connection's task ends that task only; the sensor keeps serving and spooling. `abort` would stop every decoy at once |
+| `overflow-checks` | `true` | The same arithmetic behaviour as the tested debug builds |
+| `debug` / `strip` | `false` / `"symbols"` | No debug information or symbol table in the shipped binaries |
+
+## Version stamping
+
+Both binaries embed the git commit they were built from (`tools/build-version.rs`, a shared build script):
+
+```text
+$ chimera-sensor --version
+chimera-sensor 0.2.0 (commit 0123456789abcdef0123456789abcdef01234567)
+$ chimera-sensor -V
+chimera-sensor 0.2.0
+```
+
+The commit comes from the `CHIMERA_BUILD_COMMIT` environment variable when set (40 hex characters; anything else
+gives `unknown`), else from `git rev-parse HEAD`, else `unknown` (for example, a source archive without `.git`). The
+event field `sensor.software` stays `chimera-sensor <version>`: it is part of `chimera.event/1`, and adding the commit
+to it needs the SIEM's agreement.
+
+## Reproducible builds
+
+`tools/reproducible-build.sh [SOURCE_DIR]` builds both binaries with the release profile and `--locked`, remaps the
+source, cargo and rustup paths to fixed names (`--remap-path-prefix`), and prints their SHA-256. The build embeds no
+time, user, host name or build path, so two builds of the same commit with the same toolchain
+(`rust-toolchain.toml`) for the same target give identical binaries, wherever the source is checked out.
+
+The non-required `Reproducible build` workflow (`.github/workflows/reproducible.yml`) checks this on every push to
+`main`, on pull requests that touch the build inputs, and by hand: it builds twice from two checkouts in different
+directories and fails if the binaries differ. It uploads nothing.
+
+To check a build yourself:
+
+```sh
+git clone https://github.com/FluffyHorizon1/chimera.git a && git clone https://github.com/FluffyHorizon1/chimera.git b
+git -C a checkout <commit> && git -C b checkout <commit>
+bash a/tools/reproducible-build.sh a
+bash b/tools/reproducible-build.sh b   # same two hashes
+```
+
+Known limits:
+
+- The toolchain version and the target must match (`rust-toolchain.toml` pins the channel, not an exact version, so
+  compare builds made with the same `rustc --version`).
+- Builds without the path remapping (a plain `cargo build --release`) embed the build directory in panic location
+  strings, so they match only when built in the same directory.
+- Only the Linux build is checked. Windows (MSVC) reproducibility is not verified yet.

@@ -28,7 +28,9 @@ fn main() {
             if is_commit(&c) {
                 c
             } else {
-                println!("cargo:warning=CHIMERA_BUILD_COMMIT is not a 40-character commit id; using `unknown`");
+                println!(
+                    "cargo:warning=CHIMERA_BUILD_COMMIT is not a 40-character commit id; using `unknown`"
+                );
                 "unknown".to_owned()
             }
         }
