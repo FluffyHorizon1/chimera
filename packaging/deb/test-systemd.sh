@@ -128,6 +128,64 @@ done
 [ "$(sudo stat -c %U /var/lib/chimera-sensor/spool)" = chimera-sensor ] || fail "the spool is not owned by chimera-sensor"
 systemctl is-active --quiet "$sensor_unit" || fail "$sensor_unit is no longer running"
 
+# In-process Landlock under the unit's seccomp filter: the filter must let the three landlock_* calls through (they
+# are not in @system-service), so that both layers apply. The kernel's list of active security modules is printed
+# for the log.
+echo "security modules: $(cat /sys/kernel/security/lsm 2> /dev/null || echo unknown)"
+sensor_log=$(sudo journalctl -u "$sensor_unit" --no-pager -o cat)
+echo "$sensor_log" | grep -E 'landlock' || true
+echo "$sensor_log" | grep -q 'landlock: confined' || fail "the sensor did not apply Landlock under its unit"
+echo "$sensor_log" | grep -q 'landlock: not applied' && fail "the sensor skipped Landlock under its unit"
+
+# The shipper with shipping enabled (it confines itself only once it has something to ship). A test-only certificate
+# authority and client certificate are made here; nothing listens on the SIEM port, so it just retries.
+sudo install -d -o chimera-ship -g chimera-ship -m 0750 /etc/chimera/ship
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj "/CN=test-only-ca" \
+  -keyout "$work/ca.key" -out "$work/ca.pem" 2> /dev/null
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=test-only-shipper" \
+  -keyout "$work/ship.key" -out "$work/ship.csr" 2> /dev/null
+openssl x509 -req -in "$work/ship.csr" -CA "$work/ca.pem" -CAkey "$work/ca.key" -CAcreateserial -days 2 \
+  -out "$work/ship.pem" 2> /dev/null
+sudo install -o chimera-ship -g chimera-ship -m 0644 "$work/ca.pem" /etc/chimera/ship/ca.pem
+sudo install -o chimera-ship -g chimera-ship -m 0644 "$work/ship.pem" /etc/chimera/ship/ship.pem
+sudo install -o chimera-ship -g chimera-ship -m 0600 "$work/ship.key" /etc/chimera/ship/ship.key
+sudo tee /etc/chimera/chimera-ship.toml > /dev/null <<'TOML'
+[ship]
+enabled = true
+spool_dir = "/var/lib/chimera-sensor/spool"
+state_dir = "/var/lib/chimera-ship"
+sensor_state_dir = "/var/lib/chimera-sensor/state"
+share_with_group = true
+backoff_initial_ms = 1000
+backoff_max_ms = 2000
+
+[siem]
+host = "127.0.0.1"
+server_name = "siem.example.test"
+port = 65432
+ca_file = "/etc/chimera/ship/ca.pem"
+client_cert_file = "/etc/chimera/ship/ship.pem"
+client_key_file = "/etc/chimera/ship/ship.key"
+TOML
+sudo chown root:chimera-ship /etc/chimera/chimera-ship.toml
+sudo chmod 0640 /etc/chimera/chimera-ship.toml
+sudo systemctl start "$ship_unit"
+confined=0
+for _ in $(seq 1 30); do
+  if sudo journalctl -u "$ship_unit" --no-pager -o cat | grep -q 'landlock: confined'; then confined=1; break; fi
+  systemctl is-active --quiet "$ship_unit" || fail "$ship_unit stopped while starting"
+  sleep 1
+done
+sudo journalctl -u "$ship_unit" --no-pager -o cat | grep -E 'landlock' || true
+[ "$confined" = 1 ] || fail "the shipper did not apply Landlock under its unit"
+sudo journalctl -u "$ship_unit" --no-pager -o cat | grep -q 'landlock: not applied' && fail "the shipper skipped Landlock under its unit"
+ship_pid=$(systemctl show -p MainPID --value "$ship_unit")
+ship_status=$(sudo cat "/proc/$ship_pid/status")
+echo "$ship_status" | grep -q '^Seccomp:[[:space:]]*2$' || fail "no seccomp filter is active on the shipper"
+echo "$ship_status" | grep -q '^CapEff:[[:space:]]*0000000000000000$' || fail "the shipper has effective capabilities"
+sudo systemctl stop "$ship_unit"
+systemctl is-active --quiet "$ship_unit" && fail "$ship_unit did not stop"
+
 echo "::group::systemd-analyze security (informational)"
 systemd-analyze security "$sensor_unit" "$ship_unit" --no-pager || true
 echo "::endgroup::"
