@@ -8,7 +8,7 @@
 | End-to-end binary test | `crates/chimera-sensor/tests/sensor_binary_e2e.rs`: runs the `chimera-sensor` binary and validates every event against the schema (#31) | Yes |
 | In-process confinement | `crates/chimera-sensor/tests/landlock.rs`: the Landlock restriction in a child process and with the real binary (#111); skips on a kernel without Landlock | Yes (Linux) |
 | Fuzzing | `fuzz/`, see [`FUZZING.md`](FUZZING.md) | Build only |
-| Coverage | `.github/workflows/coverage.yml`: `cargo llvm-cov` over the workspace tests (#33), report only | Yes, as a separate non-required workflow |
+| Coverage | `.github/workflows/coverage.yml`: `cargo llvm-cov` over the workspace tests (#33), with a 90% line floor | Yes, as a separate non-required workflow |
 | Load and soak | `crates/chimera-sensor/tests/load_soak.rs` (#34), below | No (ignored test, run by hand) |
 
 All test traffic is synthetic and stays on loopback. No test connects out.
@@ -73,8 +73,9 @@ Memory and file growth stayed bounded on every run. No new CI job: the test is `
 ## Coverage
 
 The `Coverage` workflow runs on pull requests and on `main` when code or dependencies change. It prints a per-file
-summary (lines, regions, functions) in the job summary and uploads `lcov.info` as an artefact. It is not a required
-check and enforces no minimum. To measure locally:
+summary (lines, regions, functions) in the job summary and uploads `lcov.info` as an artefact. After publishing the report it
+fails if workspace line coverage is below **90%** (the floor agreed in #33). It is not a required check, so a dip
+shows as a red non-required check rather than blocking a merge; fix it or discuss it in the pull request. To measure locally:
 
 ```sh
 rustup component add llvm-tools-preview
