@@ -83,16 +83,41 @@ fn main() -> Result<()> {
                 .context("starting runtime")?
                 .block_on(async move {
                     let (tx, rx) = watch::channel(false);
+                    let stop_signal = stop_signal()?;
                     tokio::spawn(async move {
-                        if tokio::signal::ctrl_c().await.is_ok() {
-                            tracing::info!("shutting down");
-                            let _ = tx.send(true);
-                        }
+                        let signal = stop_signal.await;
+                        tracing::info!(signal, "shutting down");
+                        let _ = tx.send(true);
                     });
                     chimera_ship::run_started(&config, started, Arc::new(ShipStats::default()), rx)
                         .await
                 })
         }
+    }
+}
+
+/// Resolves when the process is asked to stop: Ctrl-C (SIGINT) or, on Unix, SIGTERM, which is what `systemctl stop`
+/// and `docker stop` send. The handlers are installed before this returns, so a signal sent right after start-up is
+/// not lost. Without a handler SIGTERM ends the process at once, and as a container's first process it is ignored.
+fn stop_signal() -> Result<impl std::future::Future<Output = &'static str>> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).context("installing the SIGTERM handler")?;
+        let mut int = signal(SignalKind::interrupt()).context("installing the SIGINT handler")?;
+        Ok(async move {
+            tokio::select! {
+                _ = term.recv() => "SIGTERM",
+                _ = int.recv() => "SIGINT",
+            }
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(async {
+            let _ = tokio::signal::ctrl_c().await;
+            "Ctrl-C"
+        })
     }
 }
 
