@@ -258,7 +258,7 @@ async fn non_plain_modes_leave_no_plaintext_password_in_events() {
         let events = h.stop().await;
         validator.check_all(&events);
         let json = json_lines(&events);
-        for secret in [
+        for (i, secret) in [
             "Body-Secret-1",
             "Basic-Secret-2",
             "Query-Secret-3",
@@ -266,10 +266,13 @@ async fn non_plain_modes_leave_no_plaintext_password_in_events() {
             "Proxy-Secret-5",
             "Json-Secret-6",
             "cm9vdDpCYXNpYy1TZWNyZXQtMg",
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert!(
                 !json.contains(secret),
-                "{policy:?}: {secret} leaked into events"
+                "{policy:?}: secret #{i} leaked into events"
             );
         }
         let a = attempts(&events);
@@ -495,8 +498,8 @@ async fn encoded_password_field_names_still_withhold_bodies() {
         exchange(h.addr, req.as_bytes()).await;
         let events = h.stop().await;
         let all = json_lines(&events);
-        for secret in ["Enc-Secret-7", "Enc-Secret-8"] {
-            assert!(!all.contains(secret), "{policy:?}: {secret} leaked");
+        for (i, secret) in ["Enc-Secret-7", "Enc-Secret-8"].into_iter().enumerate() {
+            assert!(!all.contains(secret), "{policy:?}: secret #{i} leaked");
         }
         let r = requests(&events);
         assert_eq!(r.len(), 2);
@@ -569,14 +572,17 @@ async fn non_plain_capture_redaction_is_fail_safe() {
         let events = h.stop().await;
         Validator::new().check_all(&events);
         let all = json_lines(&events);
-        for secret in [
+        for (i, secret) in [
             "TXAtU2VjcmV0LTk",
             "Frag-Secret-10",
             "Param-Secret-11",
             "Userinfo-Secret-12",
             "Cookie-Secret-13",
-        ] {
-            assert!(!all.contains(secret), "{policy:?}: {secret} leaked");
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(!all.contains(secret), "{policy:?}: secret #{i} leaked");
         }
         let r = requests(&events);
         assert_eq!(r.len(), 6);
@@ -621,8 +627,11 @@ async fn bodies_cookies_and_secret_parameters_are_never_stored() {
             "/search?q=router&access_token=REDACTED&x-api-key=REDACTED"
         );
         let line = serde_json::to_string(&events).unwrap();
-        for secret in ["SYNTHETIC1", "SYNTHETIC2", "SYNTHETIC3", "hello", "aGVsbG8"] {
-            assert!(!line.contains(secret), "{secret} stored");
+        for (i, secret) in ["SYNTHETIC1", "SYNTHETIC2", "SYNTHETIC3", "hello", "aGVsbG8"]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(!line.contains(secret), "secret #{i} stored");
         }
         Validator::new().check_all(&events);
     }

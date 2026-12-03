@@ -409,8 +409,11 @@ fn corr_event_carries_no_secrets_and_is_bounded() {
             _ => vec![],
         };
         let ce = serde_json::to_string(&to_corr_event(&event, DEVICE_ID)).unwrap();
-        for secret in secrets.iter().filter(|s| s.len() >= 4) {
-            assert!(!ce.contains(secret.as_str()), "{secret} leaked into {ce}");
+        for (i, secret) in secrets.iter().filter(|s| s.len() >= 4).enumerate() {
+            assert!(
+                !ce.contains(secret.as_str()),
+                "secret #{i} leaked into the mapped event"
+            );
         }
     }
     // Hostile, oversized text: escaping multiplies control characters six-fold.

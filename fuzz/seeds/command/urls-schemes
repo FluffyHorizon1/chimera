@@ -1,0 +1,1 @@
+wget file:///etc/passwd javascript://h/a data:text/plain,x gopher://h/a ssh://h/a HTTP://h/a FtP://h/b tftp://h/c

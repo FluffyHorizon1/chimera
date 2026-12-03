@@ -42,6 +42,10 @@ pub struct ShipStats {
     pub skipped_unsigned_production: AtomicU64,
     pub missing_files: AtomicU64,
     pub normalised_omit: AtomicU64,
+    /// Gauge (#130): spool bytes after the committed cursor, measured at each spool read.
+    pub backlog_bytes: AtomicU64,
+    /// Gauge (#130): spool files with bytes after the committed cursor.
+    pub backlog_files: AtomicU64,
 }
 
 impl ShipStats {
@@ -121,11 +125,16 @@ pub async fn run<C: Connector>(
         let dir = settings.spool_dir.clone();
         let start = st.position.clone();
         let limits = settings.limits;
-        let chunk =
-            tokio::task::spawn_blocking(move || spool::read_chunk(&dir, start.as_ref(), limits))
-                .await
-                .context("spool reader task failed")?
-                .with_context(|| format!("reading spool {}", settings.spool_dir.display()))?;
+        let (chunk, backlog) = tokio::task::spawn_blocking(move || {
+            let chunk = spool::read_chunk(&dir, start.as_ref(), limits)?;
+            let backlog = spool::backlog(&dir, start.as_ref())?;
+            std::io::Result::Ok((chunk, backlog))
+        })
+        .await
+        .context("spool reader task failed")?
+        .with_context(|| format!("reading spool {}", settings.spool_dir.display()))?;
+        stats.backlog_bytes.store(backlog.bytes, Ordering::Relaxed);
+        stats.backlog_files.store(backlog.files, Ordering::Relaxed);
         let s = &chunk.skipped;
         stats
             .skipped_invalid

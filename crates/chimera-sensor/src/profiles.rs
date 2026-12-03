@@ -188,10 +188,14 @@ mod tests {
             } else {
                 ws.iter().any(|w| w == v)
             };
-            assert!(!hit, "profile text {text:?} names {v:?}");
+            assert!(!hit, "profile text names {v:?}");
         }
         if persona_text {
-            assert_eq!(credential_like(text), None, "profile text {text:?}");
+            assert_eq!(
+                credential_like(text),
+                None,
+                "profile text carries a credential"
+            );
         }
     }
 

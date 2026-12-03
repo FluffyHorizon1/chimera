@@ -131,19 +131,25 @@ async fn non_plain_modes_keep_passwords_out_of_logs_and_events() {
             4,
             "{policy:?}: telnet, basic, query, form"
         );
-        for secret in [
+        for (i, secret) in [
             "Telnet-Secret-1",
             "Basic-Secret-2",
             "cm9vdDpCYXNpYy1TZWNyZXQtMg",
             "Query-Secret-3",
             "Form-Secret-4",
             "Json-Secret-5",
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert!(
                 !log.contains(secret),
-                "{policy:?}: {secret} in logs:\n{log}"
+                "{policy:?}: secret #{i} found in logs"
             );
-            assert!(!json.contains(secret), "{policy:?}: {secret} in events");
+            assert!(
+                !json.contains(secret),
+                "{policy:?}: secret #{i} found in events"
+            );
         }
     }
 }

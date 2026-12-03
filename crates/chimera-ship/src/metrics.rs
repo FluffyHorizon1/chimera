@@ -1,5 +1,5 @@
 //! The shipper's runtime metrics (#25), as Prometheus text for the optional local endpoint (`[metrics] listen`) and
-//! for periodic logs (`[metrics] log_interval_secs`). Counters only. See `docs/METRICS.md`.
+//! for periodic logs (`[metrics] log_interval_secs`). Counters, plus the backlog gauges (#130). See `docs/METRICS.md`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -60,6 +60,16 @@ pub fn families(s: &ShipStats) -> Vec<Family> {
             "Records sent with password mode omit rewritten to none.",
             vec![Sample::plain(get(&s.normalised_omit))],
         ),
+        Family::gauge(
+            "chimera_ship_backlog_bytes",
+            "Spool bytes after the committed shipper cursor, not yet confirmed by the SIEM.",
+            vec![Sample::plain(get(&s.backlog_bytes))],
+        ),
+        Family::gauge(
+            "chimera_ship_backlog_files",
+            "Spool files with bytes after the committed shipper cursor.",
+            vec![Sample::plain(get(&s.backlog_files))],
+        ),
     ]
 }
 
@@ -84,19 +94,24 @@ mod tests {
         s.skipped_unsigned_production
             .fetch_add(1, Ordering::Relaxed);
         s.batches_delivered.fetch_add(5, Ordering::Relaxed);
+        s.backlog_bytes.store(4096, Ordering::Relaxed);
         let text = render_stats(&s);
         assert!(text.contains("chimera_ship_records_skipped_total{reason=\"foreign_sensor\"} 2\n"));
         assert!(
             text.contains("chimera_ship_records_skipped_total{reason=\"unsigned_production\"} 1\n")
         );
         assert!(text.contains("chimera_ship_batches_delivered_total 5\n"));
+        assert!(text.contains(
+            "# TYPE chimera_ship_backlog_bytes gauge\nchimera_ship_backlog_bytes 4096\n"
+        ));
+        assert!(text.contains("chimera_ship_backlog_files 0\n"));
         let samples: usize = families(&s).iter().map(|f| f.samples.len()).sum();
-        // 11 counters in ShipStats, all exposed.
-        assert_eq!(samples, 11);
+        // 11 counter samples and 2 gauges in ShipStats, all exposed.
+        assert_eq!(samples, 13);
         assert_eq!(
             compact_stats(&s),
             "chimera_ship_batches_delivered_total=5 chimera_ship_records_skipped_total{reason=\"foreign_sensor\"}=2 \
-             chimera_ship_records_skipped_total{reason=\"unsigned_production\"}=1"
+             chimera_ship_records_skipped_total{reason=\"unsigned_production\"}=1 chimera_ship_backlog_bytes=4096"
         );
     }
 }

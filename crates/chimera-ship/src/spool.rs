@@ -101,6 +101,48 @@ pub fn list_files(dir: &Path) -> io::Result<Vec<String>> {
     Ok(names)
 }
 
+/// Spool data after a cursor position: what the shipper has not yet had confirmed by the SIEM (#130).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Backlog {
+    /// Bytes after the position, over every canonical spool file (including a line the sensor is still writing).
+    pub bytes: u64,
+    /// Spool files with unshipped bytes.
+    pub files: u64,
+}
+
+/// The [`Backlog`] of `dir` from `position` (`None`: nothing shipped yet). A file at the position that no longer
+/// exists counts from the next file; a file shorter than the saved offset counts in full, as [`read_chunk`] re-reads
+/// it. Metadata only: no spool content is read.
+pub fn backlog(dir: &Path, position: Option<&Position>) -> io::Result<Backlog> {
+    let files = list_files(dir)?;
+    let (first, offset) = match position {
+        None => (0, 0),
+        Some(p) => match files.binary_search(&p.file) {
+            Ok(i) => (i, p.offset),
+            Err(i) => (i, 0),
+        },
+    };
+    let mut b = Backlog::default();
+    for (n, name) in files.iter().enumerate().skip(first) {
+        let len = match std::fs::metadata(dir.join(name)) {
+            Ok(m) => m.len(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let from = if n == first && offset <= len {
+            offset
+        } else {
+            0
+        };
+        let rest = len - from;
+        if rest > 0 {
+            b.bytes = b.bytes.saturating_add(rest);
+            b.files += 1;
+        }
+    }
+    Ok(b)
+}
+
 enum Line {
     Complete {
         bytes: Vec<u8>,
@@ -717,5 +759,61 @@ mod tests {
             &c.records,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn backlog_counts_bytes_after_the_cursor() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(backlog(d.path(), None).unwrap(), Backlog::default());
+        write(d.path(), "events-2026-11-27.jsonl", "aaaa\n");
+        write(d.path(), "events-2026-11-28.jsonl", "bbbbbbbbb\n");
+        write(d.path(), "not-a-spool-file.txt", "ignored\n");
+        assert_eq!(
+            backlog(d.path(), None).unwrap(),
+            Backlog {
+                bytes: 15,
+                files: 2
+            }
+        );
+        let at = |file: &str, offset| Position {
+            file: file.to_owned(),
+            offset,
+        };
+        assert_eq!(
+            backlog(d.path(), Some(&at("events-2026-11-27.jsonl", 5))).unwrap(),
+            Backlog {
+                bytes: 10,
+                files: 1
+            }
+        );
+        assert_eq!(
+            backlog(d.path(), Some(&at("events-2026-11-28.jsonl", 4))).unwrap(),
+            Backlog { bytes: 6, files: 1 }
+        );
+        assert_eq!(
+            backlog(d.path(), Some(&at("events-2026-11-28.jsonl", 10))).unwrap(),
+            Backlog::default()
+        );
+        // The cursor's file was deleted: count from the next one.
+        assert_eq!(
+            backlog(d.path(), Some(&at("events-2026-11-26.jsonl", 3))).unwrap(),
+            Backlog {
+                bytes: 15,
+                files: 2
+            }
+        );
+        // A file shorter than the saved offset is re-read in full.
+        assert_eq!(
+            backlog(d.path(), Some(&at("events-2026-11-28.jsonl", 99))).unwrap(),
+            Backlog {
+                bytes: 10,
+                files: 1
+            }
+        );
+        // Past the newest file: nothing left.
+        assert_eq!(
+            backlog(d.path(), Some(&at("events-2026-11-29.jsonl", 0))).unwrap(),
+            Backlog::default()
+        );
     }
 }
