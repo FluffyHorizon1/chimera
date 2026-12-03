@@ -293,3 +293,122 @@ fn the_build_context_is_an_allow_list_that_never_sends_keys_or_data() {
         );
     }
 }
+
+// ---- Windows reference service definition (packaging/windows) ----
+
+fn windows_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/windows")
+}
+
+/// `text` without the parts between `open` and `close` (comments), so words in prose do not count.
+fn without_blocks(text: &str, open: &str, close: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(open) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + open.len()..];
+        rest = after
+            .find(close)
+            .map_or("", |end| &after[end + close.len()..]);
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The text of the first `<tag>...</tag>` in `xml`.
+fn xml_text<'a>(xml: &'a str, tag: &str) -> &'a str {
+    let open = format!("<{tag}>");
+    let start = xml.find(&open).unwrap_or_else(|| panic!("<{tag}> missing")) + open.len();
+    let end = xml[start..].find(&format!("</{tag}>")).unwrap() + start;
+    &xml[start..end]
+}
+
+#[test]
+fn windows_reference_services_are_least_privilege_and_stop_gracefully() {
+    for (name, exe, config) in [
+        ("chimera-sensor", "chimera-sensor.exe", "chimera.toml"),
+        ("chimera-ship", "chimera-ship.exe", "chimera-ship.toml"),
+    ] {
+        let xml = std::fs::read_to_string(windows_dir().join(format!("winsw/{name}.xml"))).unwrap();
+        assert_eq!(xml_text(&xml, "id"), name);
+        assert!(xml_text(&xml, "executable").ends_with(exe));
+        let args = xml_text(&xml, "arguments");
+        assert!(args.starts_with("run --config "), "{args}");
+        assert!(args.contains(config), "{args}");
+        // No service account in the XML (so no password): the install script assigns the virtual account.
+        let lower = without_blocks(&xml, "<!--", "-->").to_ascii_lowercase();
+        for forbidden in [
+            "<serviceaccount",
+            "<password",
+            "localsystem",
+            "<stoparguments",
+            "<startmode>automatic",
+        ] {
+            assert!(!lower.contains(forbidden), "{name}: {forbidden}");
+        }
+        // A graceful stop window is set, and the service restarts on failure.
+        assert!(xml_text(&xml, "stoptimeout").ends_with("sec"));
+        assert!(xml.contains("<onfailure action=\"restart\""));
+        // Logs go to the service's own data folder, never the program folder.
+        assert!(xml_text(&xml, "logpath").starts_with("C:\\ProgramData\\Chimera\\"));
+    }
+}
+
+#[test]
+fn windows_install_script_uses_virtual_accounts_and_downloads_nothing() {
+    let script = std::fs::read_to_string(windows_dir().join("install-reference.ps1")).unwrap();
+    for name in ["chimera-sensor", "chimera-ship"] {
+        assert!(
+            script.contains(&format!("NT SERVICE\\{name}")) || script.contains("NT SERVICE\\$name")
+        );
+    }
+    assert!(
+        script.contains("NT SERVICE\\$name"),
+        "virtual account assigned with sc.exe config obj="
+    );
+    assert!(script.contains("/inheritance:r"));
+    let code: String = without_blocks(&script, "<#", "#>")
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let lower = code.to_ascii_lowercase();
+    for forbidden in [
+        "invoke-webrequest",
+        "invoke-restmethod",
+        "downloadfile",
+        "start-bitstransfer",
+        "localsystem",
+        "everyone",
+        "-password",
+        "start-service",
+    ] {
+        // `Start-Service` appears once, in the text printed for the operator.
+        let allowed = usize::from(forbidden == "start-service");
+        assert!(lower.matches(forbidden).count() <= allowed, "{forbidden}");
+    }
+}
+
+/// On Windows (CI `windows-2025`) the script must at least parse.
+#[cfg(windows)]
+#[test]
+fn windows_install_script_parses() {
+    let script = windows_dir().join("install-reference.ps1");
+    let command = format!(
+        "$e = $null; [void][System.Management.Automation.Language.Parser]::ParseFile('{}', [ref]$null, [ref]$e); \
+         if ($e.Count -gt 0) {{ $e | ForEach-Object {{ Write-Output $_.Message }}; exit 1 }}",
+        script.display()
+    );
+    let shell = Path::new(&std::env::var("SystemRoot").unwrap())
+        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let out = std::process::Command::new(shell)
+        .args(["-NoProfile", "-NonInteractive", "-Command", &command])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

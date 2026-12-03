@@ -1,0 +1,25 @@
+<!--
+  Chimera shipper: reference service definition for a service wrapper (WinSW, https://github.com/winsw/winsw).
+  See packaging/windows/README.md. Reference only: nothing here is published or run by CI, and the wrapper is not
+  bundled; you supply it. The service runs as the virtual account NT SERVICE\chimera-ship, which the install script
+  assigns after installing the service. It must not run as LocalSystem or an Administrator.
+-->
+<service>
+  <id>chimera-ship</id>
+  <name>Chimera shipper</name>
+  <description>Chimera shipper, spool to SIEM (reference definition)</description>
+  <executable>C:\Program Files\Chimera\chimera-ship.exe</executable>
+  <arguments>run --config "C:\ProgramData\Chimera\ship\chimera-ship.toml"</arguments>
+  <workingdirectory>C:\ProgramData\Chimera\ship</workingdirectory>
+  <!-- On stop the wrapper sends Ctrl+C to the console program, then waits this long before ending it. -->
+  <stoptimeout>20 sec</stoptimeout>
+  <onfailure action="restart" delay="10 sec"/>
+  <onfailure action="restart" delay="30 sec"/>
+  <onfailure action="restart" delay="60 sec"/>
+  <resetfailure>1 hour</resetfailure>
+  <log mode="roll-by-size">
+    <logpath>C:\ProgramData\Chimera\ship\logs</logpath>
+    <sizeThreshold>5120</sizeThreshold>
+    <keepFiles>5</keepFiles>
+  </log>
+</service>

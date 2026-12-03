@@ -643,9 +643,9 @@ An `auth.attempt` line, with synthetic values and the RFC 5737 documentation add
 **Agreed with the SIEM (#27), field rev 1** (`SENSOR_HEARTBEAT_FIELD_REV` in `chimera-event`; the revision is not on
 the wire). A periodic liveness event so the SIEM can tell a quiet sensor from a silent one. It is a sensor-health
 signal, not a security one: the SIEM maps it as `low`, category `deception.sensor.heartbeat`, and keeps it in the
-health view only. It never feeds correlation, never becomes a `CorrEvent`, and never raises severity. An older SIEM
-rejects the kind as `unknown_kind`, so the sensor leaves it **off by default** (`[health] heartbeat_secs = 0`). When
-on, `heartbeat_secs` is 300..=86400; the sensor jitters the period by up to ±10%. `sensor.health` is unchanged.
+health view only. It never feeds correlation, never becomes a `CorrEvent`, and never raises severity. The sensor sends it
+**by default** every 3600 s (`[health] heartbeat_secs`; 0 turns it off, otherwise 300..=86400), jittered by up to ±10%.
+A SIEM without support for the kind rejects it as `unknown_kind`; use 0 with one. `sensor.health` is unchanged.
 
 Envelope: the same sensor-wide envelope as `sensor.health` (`src` and `dst` exactly `0.0.0.0:0`, `sensor.decoy` and
 `sensor.profile` exactly `sensor`). `session_id` identifies one sensor run and `seq` counts that run's heartbeats
