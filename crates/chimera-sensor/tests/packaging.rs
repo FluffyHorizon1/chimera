@@ -95,6 +95,21 @@ fn units_keep_their_least_privilege_settings() {
                 .any(|f| f.starts_with('~') && f.contains("@privileged")),
             "{unit}"
         );
+        // The in-process Landlock layer needs the landlock_* calls, which @system-service does not include
+        // (they are in @sandbox); the deny list must not take them away again.
+        assert!(
+            s["SystemCallFilter"]
+                .iter()
+                .any(|f| !f.starts_with('~') && f.split_whitespace().any(|g| g == "@sandbox")),
+            "{unit}: @sandbox is not allowed, so the Landlock system calls fail"
+        );
+        assert!(
+            s["SystemCallFilter"]
+                .iter()
+                .filter(|f| f.starts_with('~'))
+                .all(|f| !f.contains("landlock") && !f.contains("@sandbox")),
+            "{unit}"
+        );
     }
     let sensor = service("chimera-sensor.service");
     assert_eq!(

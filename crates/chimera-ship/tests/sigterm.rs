@@ -55,6 +55,21 @@ async fn sigterm_stops_the_shipper_cleanly_after_shipping() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
+    // The SIEM having read the records is not the same as the shipper having seen the confirmation and saved its
+    // position: a stop before that leaves the cursor where it was and the batch is sent again on the next start (by
+    // design, see `docs/SHIPPING.md`, "Delivery: at-least-once"). This test is about a stop after shipping, so wait
+    // for the saved position first.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while chimera_ship::state::load(&state_dir).map_or(true, |s| s.position.is_none()) {
+        assert!(
+            Instant::now() < deadline,
+            "no position saved\n{}",
+            read_log()
+        );
+        assert!(child.try_wait().unwrap().is_none(), "{}", read_log());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
     let status = Command::new("kill")
         .args(["-TERM", &child.id().to_string()])
         .status()

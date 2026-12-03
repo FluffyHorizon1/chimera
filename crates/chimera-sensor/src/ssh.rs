@@ -16,7 +16,8 @@
 //! It never echoes attacker input, executes nothing and opens no outbound connections. Every session is bounded in
 //! time and bytes.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll};
@@ -180,6 +181,12 @@ pub struct ClientDecoder {
     pub kexinit: Option<Kexinit>,
     /// Bytes of the client's key exchange packet received (complete or not).
     pub kexinit_bytes: u64,
+    /// The stream offset after which the client's bytes may start the expensive key exchange: the end of its key
+    /// exchange offer once that is complete, or the end of the identification line when the offer is not valid.
+    /// `None` until one of those is known (and for a stream that is not SSH at all).
+    pub gate_at: Option<u64>,
+    /// Stream offset of the first byte of `buf`.
+    buf_offset: u64,
 }
 
 /// What the decoder needs next.
@@ -200,6 +207,20 @@ impl ClientDecoder {
 
     /// Feed the next bytes the client sent.
     pub fn push(&mut self, data: &[u8]) -> Progress {
+        let progress = self.push_inner(data);
+        if self.gate_at.is_none() && self.version.is_some() {
+            match progress {
+                Progress::More => {}
+                Progress::Done => {
+                    self.gate_at = Some(self.buf_offset + self.kexinit_bytes);
+                }
+                Progress::Invalid => self.gate_at = Some(self.buf_offset),
+            }
+        }
+        progress
+    }
+
+    fn push_inner(&mut self, data: &[u8]) -> Progress {
         self.buf.extend_from_slice(data);
         if self.version.is_none() {
             let Some(lf) = self.buf.iter().position(|&b| b == b'\n') else {
@@ -216,6 +237,7 @@ impl ClientDecoder {
             }
             self.version = Some(client_version(&self.buf[..lf], false));
             self.buf.drain(..=lf);
+            self.buf_offset += lf as u64 + 1;
         }
         self.kexinit_bytes = self.buf.len().min(MAX_KEXINIT_PACKET_BYTES) as u64;
         let Some(len) = self.buf.get(..4) else {
@@ -261,12 +283,24 @@ const KI_PROMPT: &str = "Password: ";
 const READ_CHUNK: usize = 16 * 1024;
 
 /// Sessions that may be in the key exchange at the same moment, across the whole decoy. The key exchange is the only
-/// expensive step of a session and runs on the shared worker threads, so a burst of new connections queues here
-/// (each waiting for at most the idle timeout) instead of taking every worker.
+/// expensive step of a session and runs on the shared worker threads, so a burst of clients that have all sent their
+/// offer queues here instead of taking every worker. A slot is taken only once the client's identification line and
+/// key exchange offer are in, and the bytes that would start the exchange are held back until it is held; a client
+/// that connects and says nothing, or stalls in the middle of its offer, holds none.
 pub const MAX_CONCURRENT_HANDSHAKES: usize = 8;
+/// Slots one source address may hold at once, so a few sources cannot starve the rest.
+pub const MAX_HANDSHAKES_PER_SOURCE: usize = 2;
 /// A session gives its handshake slot back after this long even if it has not authenticated, so that a client that
-/// stalls before or during the key exchange cannot hold slots.
+/// stalls during the key exchange cannot hold it.
 const HANDSHAKE_SLOT_MAX: Duration = Duration::from_secs(5);
+
+/// A held handshake slot: one global and one per-source permit.
+struct HandshakeSlot {
+    _source: OwnedSemaphorePermit,
+    _global: OwnedSemaphorePermit,
+}
+
+type SlotFuture = Pin<Box<dyn std::future::Future<Output = Option<HandshakeSlot>> + Send>>;
 
 /// Everything an SSH session needs. Shared by all sessions of one listener.
 pub struct SshDecoy {
@@ -275,6 +309,7 @@ pub struct SshDecoy {
     russh: Arc<russh::server::Config>,
     common: Common,
     handshake_slots: Arc<Semaphore>,
+    source_slots: Mutex<HashMap<IpAddr, Arc<Semaphore>>>,
 }
 
 impl SshDecoy {
@@ -308,7 +343,36 @@ impl SshDecoy {
             russh,
             common,
             handshake_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES)),
+            source_slots: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Wait for a handshake slot for `ip`: first one of its own, then a global one (so a source at its limit queues
+    /// behind itself and does not take a place in the global queue).
+    fn acquire_handshake_slot(self: Arc<Self>, ip: IpAddr) -> SlotFuture {
+        Box::pin(async move {
+            let per_source = {
+                let mut map = self
+                    .source_slots
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // An entry nobody holds or waits on is only the map's own reference: forget it.
+                map.retain(|_, s| Arc::strong_count(s) > 1);
+                Arc::clone(
+                    map.entry(ip)
+                        .or_insert_with(|| Arc::new(Semaphore::new(MAX_HANDSHAKES_PER_SOURCE))),
+                )
+            };
+            let source = per_source.acquire_owned().await.ok()?;
+            let global = Arc::clone(&self.handshake_slots)
+                .acquire_owned()
+                .await
+                .ok()?;
+            Some(HandshakeSlot {
+                _source: source,
+                _global: global,
+            })
+        })
     }
 
     /// Use `key` (the persistent host key, [`crate::ssh_host_key::load_or_create`]).
@@ -495,6 +559,19 @@ struct Tap {
     ctx: Arc<Ctx>,
     /// Bytes read from the client and not yet passed to russh.
     pending: Vec<u8>,
+    /// Bytes passed to russh so far (a stream offset).
+    fed: u64,
+    gate: Gate,
+}
+
+/// Whether the bytes after the client's key exchange offer may be passed on yet.
+enum Gate {
+    /// No slot asked for yet.
+    Closed,
+    /// Waiting for a handshake slot.
+    Waiting(SlotFuture),
+    /// A slot is held (its release is handled by [`release_handshake_slot`]).
+    Open,
 }
 
 impl AsyncRead for Tap {
@@ -544,9 +621,39 @@ impl AsyncRead for Tap {
             drop(state);
             this.pending.extend_from_slice(data);
         }
-        let n = this.pending.len().min(buf.remaining());
+        // Hold back what follows the key exchange offer until a handshake slot is held.
+        let mut allowed = this.pending.len();
+        if !matches!(this.gate, Gate::Open)
+            && let Some(at) = this.ctx.lock().client.gate_at
+        {
+            allowed =
+                allowed.min(usize::try_from(at.saturating_sub(this.fed)).unwrap_or(usize::MAX));
+            if allowed == 0 {
+                if matches!(this.gate, Gate::Closed) {
+                    let decoy = Arc::clone(&this.ctx.decoy);
+                    this.gate = Gate::Waiting(decoy.acquire_handshake_slot(this.ctx.src.ip));
+                }
+                if let Gate::Waiting(wait) = &mut this.gate {
+                    match wait.as_mut().poll(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(None) => {
+                            return Poll::Ready(Err(std::io::Error::other(
+                                "handshake slots closed",
+                            )));
+                        }
+                        Poll::Ready(Some(slot)) => {
+                            tokio::spawn(release_handshake_slot(slot, Arc::clone(&this.ctx)));
+                            this.gate = Gate::Open;
+                            allowed = this.pending.len();
+                        }
+                    }
+                }
+            }
+        }
+        let n = allowed.min(buf.remaining());
         buf.put_slice(&this.pending[..n]);
         this.pending.drain(..n);
+        this.fed += n as u64;
         Poll::Ready(Ok(()))
     }
 }
@@ -741,6 +848,8 @@ async fn run_session(
         inner: stream,
         ctx: Arc::clone(&ctx),
         pending: Vec::new(),
+        fed: 0,
+        gate: Gate::Closed,
     };
     let handler = AuthHandler {
         ctx: Arc::clone(&ctx),
@@ -800,7 +909,6 @@ async fn converse(
     shutdown: &mut watch::Receiver<bool>,
 ) -> EndReason {
     let config = Arc::clone(&decoy.russh);
-    let ctx = Arc::clone(&handler.ctx);
     // Until the identification strings are exchanged, russh applies no timeout of its own.
     let idle_end = (Instant::now() + decoy.config.idle_timeout()).min(deadline);
     let ended = || {
@@ -810,16 +918,6 @@ async fn converse(
             EndReason::IdleTimeout
         }
     };
-    // Wait for a handshake slot (bounded by the same timers as the handshake itself).
-    let slot = tokio::select! {
-        () = stopped(shutdown) => return EndReason::SensorShutdown,
-        () = tokio::time::sleep_until(idle_end) => return ended(),
-        slot = Arc::clone(&decoy.handshake_slots).acquire_owned() => match slot {
-            Ok(slot) => slot,
-            Err(_) => return EndReason::ProtocolError,
-        },
-    };
-    tokio::spawn(release_handshake_slot(slot, ctx));
     let start = russh::server::run_stream(config, tap, handler);
     let session = tokio::select! {
         () = stopped(shutdown) => return EndReason::SensorShutdown,
@@ -851,8 +949,9 @@ async fn converse(
     reason
 }
 
-/// Hold `slot` until the key exchange is over, the session ends or [`HANDSHAKE_SLOT_MAX`] passes.
-async fn release_handshake_slot(slot: OwnedSemaphorePermit, ctx: Arc<Ctx>) {
+/// Hold `slot` until the key exchange is over, the session ends or [`HANDSHAKE_SLOT_MAX`] passes (from the moment it
+/// was granted).
+async fn release_handshake_slot(slot: HandshakeSlot, ctx: Arc<Ctx>) {
     let _ = tokio::time::timeout(HANDSHAKE_SLOT_MAX, ctx.handshake_over.notified()).await;
     drop(slot);
 }

@@ -10,7 +10,7 @@
 | SSH session limits | `crates/chimera-sensor/tests/ssh_limits.rs`: the per-session request cap and requests made before authentication, over a real SSH client | Yes |
 | Fuzzing | `fuzz/`, see [`FUZZING.md`](FUZZING.md) | Build only |
 | Coverage | `.github/workflows/coverage.yml`: `cargo llvm-cov` over the workspace tests (#33), with a 90% line floor | Yes, as a separate non-required workflow |
-| Load and soak | `crates/chimera-sensor/tests/load_soak.rs` (#34), below | No (ignored test, run by hand) |
+| Load and soak | `crates/chimera-sensor/tests/load_soak.rs` (#34), below | No (ignored test: by hand, or the non-required `.github/workflows/soak.yml`, weekly and on request) |
 
 All test traffic is synthetic and stays on loopback. No test connects out.
 
@@ -21,7 +21,9 @@ control and spool writer. Each client connects, answers the login prompt with on
 starts again, until the time is up. On Linux the clients use several loopback source addresses (`127.0.x.y`); on other
 platforms they all come from `127.0.0.1`.
 
-It is `#[ignore]`d so the required CI jobs stay fast. Run it in release mode:
+It is `#[ignore]`d so the required CI jobs stay fast. The non-required `Soak` workflow (`.github/workflows/soak.yml`) runs
+both load tests every Monday and on request (Actions, Run workflow, with the duration in seconds, 300 by default). To run
+them by hand, use release mode:
 
 ```sh
 # Load: 30 seconds, 128 clients, 16 sources
