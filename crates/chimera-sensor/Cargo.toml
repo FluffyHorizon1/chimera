@@ -29,6 +29,9 @@ tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 zeroize = { workspace = true }
 time = { workspace = true }
+# SSH decoy transport (#22 phase 2): key exchange and the authentication protocol, so the decoy can see the
+# credentials attackers try. ring for cryptography (as rustls); no RSA private-key code, no compression.
+russh = { version = "0.65.4", default-features = false, features = ["ring"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", default-features = false, features = ["std", "process"] }

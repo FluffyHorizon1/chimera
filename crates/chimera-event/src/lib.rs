@@ -314,7 +314,8 @@ pub enum EnvelopeError {
     EmptyHealth,
     /// A `command.attempt` outside the agreed rev 1 bounds (#103).
     InvalidCommand(&'static str),
-    /// An `ssh.handshake`, or the `ssh` member of a `session.end`, outside the agreed rev 1 rules (#22).
+    /// An `ssh.handshake`, the `ssh` member of a `session.end` or an SSH `auth.attempt` outside the agreed rules
+    /// (#22).
     InvalidSsh(&'static str),
 }
 
@@ -554,6 +555,25 @@ impl Event {
                 Err(EnvelopeError::InvalidSsh(
                     "session.end data.ssh is only for sensor.decoy \"ssh\"",
                 ))
+            }
+            EventBody::SessionEnd(SessionEnd { ssh: Some(ssh), .. }) => ssh.check(),
+            EventBody::AuthAttempt(auth) => {
+                let ssh_method = auth.method == SSH_PASSWORD_METHOD
+                    || auth.method == SSH_KEYBOARD_INTERACTIVE_METHOD;
+                match (self.sensor.decoy == SSH_DECOY, ssh_method) {
+                    (true, false) => Err(EnvelopeError::InvalidSsh(
+                        "auth.attempt from sensor.decoy \"ssh\" must have method ssh_password or \
+                         ssh_keyboard_interactive",
+                    )),
+                    (false, true) => Err(EnvelopeError::InvalidSsh(
+                        "auth.attempt methods ssh_password and ssh_keyboard_interactive are only for sensor.decoy \
+                         \"ssh\"",
+                    )),
+                    _ if auth.success && self.sensor.decoy == SSH_DECOY => Err(
+                        EnvelopeError::InvalidSsh("an SSH auth.attempt never has success true"),
+                    ),
+                    _ => Ok(()),
+                }
             }
             _ => Ok(()),
         }
@@ -1087,7 +1107,8 @@ pub struct AuthAttempt {
     /// 1-based attempt number within the session.
     #[schemars(range(min = 1))]
     pub attempt: u32,
-    /// Authentication mechanism: `telnet_login`, `http_form` or `http_basic`. New values are additive.
+    /// Authentication mechanism: `telnet_login`, `http_form`, `http_basic`, `ssh_password` or
+    /// `ssh_keyboard_interactive` (the last two only from `sensor.decoy` `ssh`). New values are additive.
     pub method: String,
     pub username: CapturedText,
     pub password: PasswordCapture,
@@ -1382,9 +1403,23 @@ pub const MAX_SSH_CLIENT_VERSION_BYTES: usize = 255;
 pub const MAX_SSH_HASSH_ALGORITHMS_BYTES: usize = 2048;
 /// Most bytes of [`SshHandshake::server_host_key_algorithms`] (agreed rev 1, #22).
 pub const MAX_SSH_HOST_KEY_ALGORITHMS_BYTES: usize = 1024;
-/// Field revision of `ssh.handshake` ([`SshHandshake`]) and of [`SessionEnd::ssh`], agreed with the SIEM (#22 phase
-/// 1). Not on the wire: an incompatible change needs a new kind or a new schema version.
+/// Field revision of `ssh.handshake` ([`SshHandshake`]), agreed with the SIEM (#22 phase 1). Not on the wire: an
+/// incompatible change needs a new kind or a new schema version.
 pub const SSH_HANDSHAKE_FIELD_REV: u32 = 1;
+/// Field revision of [`SessionEnd::ssh`] ([`SshSummary`]): rev 1 (#22 phase 1) had `kexinit_bytes`; rev 2 (#22
+/// phase 2, agreed with the SIEM) adds the optional `publickey_offers`, `publickey_sha256` and
+/// `publickey_sha256_truncated`. Additive; not on the wire.
+pub const SSH_SUMMARY_FIELD_REV: u32 = 2;
+/// Internal revision of the SSH `auth.attempt` rules (#22 phase 2): the methods [`SSH_PASSWORD_METHOD`] and
+/// [`SSH_KEYBOARD_INTERACTIVE_METHOD`], only from `sensor.decoy` `ssh`. Agreed with the SIEM as additive method values;
+/// not on the wire.
+pub const SSH_AUTH_FIELD_REV: u32 = 1;
+/// `auth.attempt` `method` for the SSH "password" method (RFC 4252 section 8).
+pub const SSH_PASSWORD_METHOD: &str = "ssh_password";
+/// `auth.attempt` `method` for one SSH keyboard-interactive round (RFC 4256): one prompt, the first response captured.
+pub const SSH_KEYBOARD_INTERACTIVE_METHOD: &str = "ssh_keyboard_interactive";
+/// Most distinct key fingerprints in [`SshSummary::publickey_sha256`] (agreed rev 2, #22).
+pub const MAX_SSH_PUBLICKEY_SHA256: usize = 8;
 
 /// How far the SSH client got before the decoy closed the connection. A closed set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1539,14 +1574,66 @@ impl SshHandshake {
     }
 }
 
-/// SSH part of a session summary (#22, agreed rev 1). A closed member set; only for `sensor.decoy` `ssh`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// SSH part of a session summary (#22, agreed rev 2, [`SSH_SUMMARY_FIELD_REV`]). A closed member set; only for
+/// `sensor.decoy` `ssh`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(extend("additionalProperties" = false))]
 pub struct SshSummary {
     /// Bytes of the client's key exchange packet the decoy read (complete or not), an integer from 1 to 2^32-1.
     /// `data.ssh` is omitted when there were none (absent means 0; an explicit 0 is invalid).
     #[schemars(range(min = 1, max = 4_294_967_295u32))]
     pub kexinit_bytes: std::num::NonZeroU32,
+    /// Rev 2: "publickey" authentication requests (offers, with or without a signature), an integer from 1 to
+    /// 2^32-1, saturating. Absent means 0. A publickey offer is never an `auth.attempt` and never succeeds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 4_294_967_295u32))]
+    pub publickey_offers: Option<std::num::NonZeroU32>,
+    /// Rev 2, optional: the distinct offered keys, each the lowercase hex SHA-256 of the raw public key blob (64
+    /// characters), sorted, at most 8. Only beside `publickey_offers`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 8), inner(regex(pattern = "^[0-9a-f]{64}$")))]
+    pub publickey_sha256: Option<Vec<String>>,
+    /// Rev 2: present (and true) only when more distinct keys were offered than `publickey_sha256` holds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(schema_with = "true_or_omitted")]
+    pub publickey_sha256_truncated: bool,
+}
+
+impl SshSummary {
+    /// Check the agreed rev 2 rules.
+    pub fn check(&self) -> Result<(), EnvelopeError> {
+        let bad = |why| Err(EnvelopeError::InvalidSsh(why));
+        match (&self.publickey_sha256, self.publickey_offers) {
+            (Some(_), None) => return bad("publickey_sha256 only beside publickey_offers"),
+            (Some(list), Some(offers)) => {
+                let hex = |h: &str| {
+                    h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                };
+                if list.is_empty() || list.len() > MAX_SSH_PUBLICKEY_SHA256 {
+                    return bad("publickey_sha256 holds 1 to 8 fingerprints");
+                }
+                if !list.iter().all(|h| hex(h)) {
+                    return bad("publickey_sha256 entries are 64 lowercase hex");
+                }
+                if !list.windows(2).all(|w| w[0] < w[1]) {
+                    return bad("publickey_sha256 is sorted and distinct");
+                }
+                if u32::try_from(list.len()).is_ok_and(|n| n > offers.get()) {
+                    return bad("publickey_sha256 has more keys than publickey_offers");
+                }
+            }
+            _ => {}
+        }
+        if self.publickey_sha256_truncated
+            && self
+                .publickey_sha256
+                .as_ref()
+                .is_none_or(|l| l.len() != MAX_SSH_PUBLICKEY_SHA256)
+        {
+            return bad("publickey_sha256_truncated only beside a full publickey_sha256 (8 keys)");
+        }
+        Ok(())
+    }
 }
 
 fn true_or_omitted(_: &mut SchemaGenerator) -> Schema {

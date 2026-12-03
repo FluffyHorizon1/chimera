@@ -10,7 +10,7 @@
           "type": "integer"
         },
         "method": {
-          "description": "Authentication mechanism: `telnet_login`, `http_form` or `http_basic`. New values are additive.",
+          "description": "Authentication mechanism: `telnet_login`, `http_form`, `http_basic`, `ssh_password` or\n`ssh_keyboard_interactive` (the last two only from `sensor.decoy` `ssh`). New values are additive.",
           "type": "string"
         },
         "password": {
@@ -915,7 +915,7 @@
     },
     "SshSummary": {
       "additionalProperties": false,
-      "description": "SSH part of a session summary (#22, agreed rev 1). A closed member set; only for `sensor.decoy` `ssh`.",
+      "description": "SSH part of a session summary (#22, agreed rev 2, [`SSH_SUMMARY_FIELD_REV`]). A closed member set; only for\n`sensor.decoy` `ssh`.",
       "properties": {
         "kexinit_bytes": {
           "description": "Bytes of the client's key exchange packet the decoy read (complete or not), an integer from 1 to 2^32-1.\n`data.ssh` is omitted when there were none (absent means 0; an explicit 0 is invalid).",
@@ -923,6 +923,28 @@
           "maximum": 4294967295,
           "minimum": 1,
           "type": "integer"
+        },
+        "publickey_offers": {
+          "description": "Rev 2: \"publickey\" authentication requests (offers, with or without a signature), an integer from 1 to\n2^32-1, saturating. Absent means 0. A publickey offer is never an `auth.attempt` and never succeeds.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "publickey_sha256": {
+          "description": "Rev 2, optional: the distinct offered keys, each the lowercase hex SHA-256 of the raw public key blob (64\ncharacters), sorted, at most 8. Only beside `publickey_offers`.",
+          "items": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "maxItems": 8,
+          "minItems": 1,
+          "type": "array"
+        },
+        "publickey_sha256_truncated": {
+          "const": true,
+          "description": "Rev 2: present (and true) only when more distinct keys were offered than `publickey_sha256` holds.",
+          "type": "boolean"
         }
       },
       "required": [

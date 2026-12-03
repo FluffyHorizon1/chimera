@@ -130,7 +130,9 @@ shipping-aware retention (`spool.ship_state_dir`), files the shipper has not sen
 | `ssh.session_timeout_secs` | 60 | 1..=3600 | Close a session after this long in total. |
 | `ssh.max_sessions` | 256 | 1..=65536 | Concurrent SSH sessions. |
 | `ssh.max_sessions_per_source` | 4 | 1..=`ssh.max_sessions` | Concurrent SSH sessions of one source. |
-| `ssh.max_session_bytes` | 65536 (64 KiB) | 256..=1048576 | Most bytes read from one connection (the identification line and the key exchange offer). |
+| `ssh.max_session_bytes` | 65536 (64 KiB) | 256..=1048576 | Most bytes read from one connection (everything the client sends, encrypted or not). |
+| `ssh.max_attempts` | 3 | 1..=10 | Credential attempts per connection (password requests and keyboard-interactive rounds together), 1..=10; then the session ends with `max_attempts` (#22 phase 2). |
+| `ssh.failure_delay_ms` | 1000 | 0..=10000 | Every refused authentication request takes this long, in milliseconds (at most 10000). |
 
 ### `[metrics]`
 
