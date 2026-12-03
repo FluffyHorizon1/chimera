@@ -87,7 +87,7 @@ issue tracker or a documented reason.
 | 3.3 | Spoofing | A copied state directory impersonates a sensor. | Each sensor has its own key; the runbook says never to copy keys; revocation at the SIEM invalidates a key. A copied key remains a risk of whoever can read the directory (see 3.1). | [SIGNING.md](SIGNING.md#revocation-key-compromise) |
 | 3.4 | Denial of service | The spool fills the disk. | Daily file cap, total cap, retention by age (30 days by default), and a hard ceiling for unshipped data that prunes oldest first, with an error log and a counter. | `spool.rs`; [CONFIG.md](CONFIG.md); [SHIPPING.md](SHIPPING.md#retention-and-the-shipper-cursor) |
 | 3.5 | Denial of service | A corrupt or missing shipper cursor leads to data loss. | A missing or corrupt cursor fails safe: retention keeps everything. | `spool.rs` (`ShipAware`); `tests` in `spool.rs` |
-| 3.6 | Elevation | A compromised sensor process reads or writes other files. | systemd confinement is the supported control. In-process Landlock is **planned** (#111, [ADR 0003](adr/0003-process-sandboxing.md)); in-process seccomp is deliberately not used. | `packaging/systemd/`; ADR 0003 |
+| 3.6 | Elevation | A compromised sensor process reads or writes other files, or connects out. | The hardened systemd units are the supported confinement. In addition the sensor confines itself with Landlock after start-up (Linux): spool directory only, the shipper's cursor read-only, no outbound TCP connections (#111, [ADR 0003](adr/0003-process-sandboxing.md)); best effort on kernels without Landlock. The shipper is not confined in-process yet. In-process seccomp is deliberately not used. | `crates/chimera-sensor/src/sandbox.rs`; `tests/landlock.rs`; `packaging/systemd/`; [DEPLOYMENT.md](DEPLOYMENT.md#in-process-landlock-confinement-111) |
 | 3.7 | Information disclosure | Personal data is kept longer than needed. | Default retention is 30 days everywhere; documented; unshipped data may be kept up to the ceiling. | DESIGN §6; [DEPLOYMENT.md](DEPLOYMENT.md#what-the-sensor-stores-and-for-how-long-58); `tests/config_docs.rs` |
 
 ### Boundary 4: shipper to SIEM
@@ -117,7 +117,7 @@ issue tracker or a documented reason.
   confinement (3.6), per-sensor keys and revocation (3.3), and not reusing a revoked key.
 - **Source address trust:** events record the TCP peer address; spoofing of established TCP sessions is outside the
   decoy's control.
-- **In-process confinement (#111)** and **release signing and provenance (ADR 0006)** are planned, not delivered.
+- **In-process confinement of the shipper (#111)** and **release signing and provenance (ADR 0006)** are planned, not delivered.
 - **Heartbeat and liveness of the sensor** as seen by the SIEM: `GET /healthz` exists locally (#27); a periodic
   event needs SIEM agreement.
 - **Collector and training store** are not built; they need their own threat model, including pseudonymisation key

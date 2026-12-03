@@ -46,3 +46,12 @@ provides.
 - Confinement on Linux depends on running under the provided units. A test checks their settings and score.
 - The Landlock follow-up needs a dependency review (cargo-deny) and integration tests that skip on kernels without
   Landlock.
+
+## Update: Landlock for the sensor (#111)
+
+In-process Landlock is built for `chimera-sensor` (`crates/chimera-sensor/src/sandbox.rs`), best effort, as described
+above: spool directory read-write, shipper state directory read-only, no outbound TCP connect (ABI v4), applied after
+the identity, keys and listeners are ready, with the ABI level logged, and a no-op on kernels without Landlock
+(`[sandbox] landlock = "auto" | "off" | "required"`). See `docs/DEPLOYMENT.md`. The shipper is not confined in-process
+yet: name resolution and TLS file reads at connect time need a wider allow-list, and "connect only to the SIEM port"
+needs the port from the configuration; that is left for a follow-up.

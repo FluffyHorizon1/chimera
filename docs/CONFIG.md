@@ -146,6 +146,11 @@ shipping-aware retention (`spool.ship_state_dir`), files the shipper has not sen
 | --- | --- | --- | --- |
 | `health.event_interval_secs` | 300 | 0 (off) or 60..=86400 | Write a `sensor.health` event at most this often, in seconds, when events were lost since the previous one (and once more at shutdown): 60..=86400, default `DEFAULT_HEALTH_INTERVAL_SECS` (300). 0 turns it off. |
 
+### `[sandbox]`
+
+| Setting | Default | Allowed values | Meaning |
+| --- | --- | --- | --- |
+| `sandbox.landlock` | `"auto"` | `"auto"`, `"off"`, `"required"` | In-process Landlock confinement after start-up (Linux only, #111; see [DEPLOYMENT.md](DEPLOYMENT.md#in-process-landlock-confinement-111)). `auto` applies it where the kernel supports it and logs a warning where it does not; `off` never applies it; `required` refuses to start unless it is completely enforced (Landlock ABI v4 or later). |
 
 ## chimera-ship (`chimera-ship.toml`)
 

@@ -6,7 +6,11 @@ All notable changes to this project are recorded here.
 
 ### Added
 
+<<<<<<< HEAD
 - `docs/THREAT_MODEL.md`: a STRIDE-style threat model for the sensor, spool, shipper and SIEM path, with the control for each threat linked to code, configuration or documentation (#36, draft).
+=======
+- In-process Landlock confinement of the sensor on Linux (#111, ADR 0003): after start-up it can use only its spool directory (and read the shipper's state directory) and cannot make outbound TCP connections (ABI v4). `[sandbox] landlock = "auto" | "off" | "required"`, `auto` by default with a warning where the kernel lacks Landlock. Adds the `landlock` crate on Linux. See `docs/DEPLOYMENT.md`.
+>>>>>>> origin/main
 - `GET /healthz` liveness check on the metrics endpoint of the sensor and the shipper (#27). See `docs/METRICS.md`.
 - `docs/CONFIG.md`: every sensor and shipper setting with its default and allowed values (#28).
 - `--log-format json` for `chimera-sensor run` and `chimera-ship run`: JSON Lines logs (#26). See `docs/LOGGING.md`.

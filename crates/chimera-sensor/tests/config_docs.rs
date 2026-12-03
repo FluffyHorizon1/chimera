@@ -38,6 +38,7 @@ fn every_setting_is_documented() {
         (sensor, "ssh", "SshConfig"),
         (sensor, "metrics", "MetricsConfig"),
         (sensor, "health", "HealthConfig"),
+        (sensor, "sandbox", "SandboxConfig"),
         (ship, "ship", "ShipConfig"),
         (ship, "siem", "SiemConfig"),
         (ship, "metrics", "MetricsConfig"),
@@ -54,7 +55,7 @@ fn every_setting_is_documented() {
     // Every top-level table of both configurations has a section.
     for table in [
         "sensor", "spool", "capture", "limits", "telnet", "http", "ssh", "metrics", "health",
-        "ship", "siem",
+        "sandbox", "ship", "siem",
     ] {
         assert!(
             doc.contains(&format!("### `[{table}]`")),
