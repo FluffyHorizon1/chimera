@@ -748,11 +748,16 @@ async fn heartbeats_are_emitted_signed_and_monotonic() {
 #[tokio::test]
 async fn no_heartbeat_is_emitted_when_disabled() {
     assert!(
-        Config::parse(BASE)
+        Config::parse(&format!("{BASE}[health]\nheartbeat_secs = 0\n"))
             .unwrap()
             .health
             .heartbeat_interval()
             .is_none()
+    );
+    // The default is on: hourly.
+    assert_eq!(
+        Config::parse(BASE).unwrap().health.heartbeat_interval(),
+        Some(Duration::from_secs(3600))
     );
     let work = tempfile::tempdir().unwrap();
     let signer = common::test_signer(&work.path().join("state"));
