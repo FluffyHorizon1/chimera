@@ -754,7 +754,9 @@ async fn run(config: Config, policy: PasswordPolicy, started: StartedUp) -> Resu
 }
 
 /// Resolves when the process is asked to stop: Ctrl-C (SIGINT) or, on Unix, SIGTERM, which is what `systemctl stop`
-/// and `docker stop` send. The handlers are installed before this returns, so a signal sent right after start-up is
+/// and `docker stop` send. On Windows: Ctrl-C, Ctrl-Break, closing the console and
+/// system shutdown. For the last two, Windows ends the process a few seconds after the event; the handler does not
+/// return, so the process runs until it has stopped by itself or Windows ends it, which leaves time to finish. The handlers are installed before this returns, so a signal sent right after start-up is
 /// not lost. Without a handler SIGTERM ends the process at once, and as a container's first process it is ignored.
 fn stop_signal() -> Result<impl std::future::Future<Output = &'static str>> {
     #[cfg(unix)]
@@ -769,7 +771,23 @@ fn stop_signal() -> Result<impl std::future::Future<Output = &'static str>> {
             }
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_shutdown};
+        let mut c = ctrl_c().context("installing the Ctrl-C handler")?;
+        let mut brk = ctrl_break().context("installing the Ctrl-Break handler")?;
+        let mut close = ctrl_close().context("installing the console-close handler")?;
+        let mut shutdown = ctrl_shutdown().context("installing the system-shutdown handler")?;
+        Ok(async move {
+            tokio::select! {
+                _ = c.recv() => "Ctrl-C",
+                _ = brk.recv() => "Ctrl-Break",
+                _ = close.recv() => "console close",
+                _ = shutdown.recv() => "system shutdown",
+            }
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         Ok(async {
             let _ = tokio::signal::ctrl_c().await;

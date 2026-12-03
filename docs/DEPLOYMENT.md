@@ -286,7 +286,7 @@ CI, but the controls below that exist on Linux do not all have a Windows counter
 | Outbound traffic from the sensor | Refused in-process, and by the unit's restrictions | Only the Windows Firewall rule in [Egress control](#windows-firewall) when you apply it. |
 | Elevation check | Effective UID | Whether the process can open the first physical disk; some hosts read as unprivileged when elevated. Use a virtual service account. |
 | Capture key and TLS client key permissions | Checked at start; a key readable by others is refused | Not checked; restrict the file's ACL yourself. |
-| Stopping the service | `SIGTERM` and `SIGINT` end sessions, write the final statistics and commit the cursor | Ctrl-C only. A service wrapper must send Ctrl-C; there is no service-control integration. |
+| Stopping the service | `SIGTERM` and `SIGINT` end sessions, write the final statistics and commit the cursor | Ctrl-C, Ctrl-Break, closing the console and system shutdown end sessions, write the final statistics and commit the cursor, so a service wrapper that sends Ctrl+C or Ctrl-Break on stop works. The programs have no service-control integration of their own: ending the process without a console event (for example `taskkill /f`) skips the clean stop. |
 | Service definition and installer | systemd units, Debian/Ubuntu package | A reference only: WinSW definitions and an install script in [`packaging/windows`](../packaging/windows/README.md) (not tested on a host by CI beyond parsing). No installer or package. |
 | Container | Linux image | Not applicable (Linux containers only). |
 | Tests | Full suite, including confinement, shutdown and packaging tests | The cross-platform suite on `windows-2025`; Linux-only tests do not run. |
