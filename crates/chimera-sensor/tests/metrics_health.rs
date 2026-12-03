@@ -1,5 +1,7 @@
-//! Runtime metrics (#25) and the sensor-wide `sensor.health` event (#123, agreed with the SIEM). All traffic here is
-//! synthetic and local: the only connections are scrapes of the metrics endpoint on loopback.
+//! Runtime metrics (#25) and the sensor-wide `sensor.health` (#123) and `sensor.heartbeat` (#27) events, agreed with
+//! the SIEM. All traffic here is synthetic and local: the only connections are scrapes of the metrics endpoint on
+//! loopback. Heartbeat emission tests drive the writer through [`HeartbeatSettings::interval`], a test hook that is
+//! independent of the advertised `interval_secs` (and of `health.heartbeat_secs`, which stays 0 or 300..=86400).
 
 // Test helpers outside `#[test]` functions are not covered by clippy's allow-unwrap-in-tests.
 #![allow(clippy::unwrap_used)]
@@ -15,7 +17,8 @@ use std::time::Duration;
 
 use chimera_event::signing::verify_record_with_key;
 use chimera_event::{
-    Endpoint, Environment, Event, EventBody, SENSOR_WIDE, SensorInfo, SessionStart, Transport,
+    Endpoint, Environment, Event, EventBody, SCHEMA_VERSION, SENSOR_WIDE, SensorInfo, SessionStart,
+    Transport,
 };
 use chimera_sensor::admission::Admission;
 use chimera_sensor::config::{Config, LimitsConfig, SpoolConfig};
@@ -570,7 +573,8 @@ fn health_interval_minimum_and_reserved_profile_are_enforced_by_config() {
 
 #[test]
 fn heartbeat_secs_is_off_or_300_to_86400() {
-    for secs in [1, 299, 86401, 100_000] {
+    // Values a test might use as a short sleep (50..=200 ms is not a config unit) stay rejected, as does 299.
+    for secs in [1, 50, 80, 200, 299, 86401, 100_000] {
         let e = Config::parse(&format!("{BASE}[health]\nheartbeat_secs = {secs}\n")).unwrap_err();
         assert!(
             format!("{e:#}").contains("health.heartbeat_secs"),
@@ -654,6 +658,125 @@ async fn heartbeat_is_signed_and_schema_valid() {
             .written_by()
             .contains(&((SENSOR_WIDE.into(), "sensor.heartbeat"), 1))
     );
+}
+
+/// Wait until at least `n` `sensor.heartbeat` lines are in the spool.
+async fn wait_for_heartbeat(spool: &Path, n: usize) -> Vec<String> {
+    timeout(T, async {
+        loop {
+            let found = heartbeat_lines(spool);
+            if found.len() >= n {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("expected at least {n} sensor.heartbeat events in the spool"))
+}
+
+/// Verify one heartbeat line: signature, published schema, and the sensor-wide envelope.
+fn check_heartbeat(line: &str, signer: &EventSigner, validator: &Validator) -> Event {
+    verify_record_with_key(line, &signer.verifying_key()).unwrap();
+    let event = Event::from_json(line).unwrap();
+    validator.check_all(std::slice::from_ref(&event));
+    assert_eq!(event.schema, SCHEMA_VERSION);
+    assert_eq!(event.kind(), "sensor.heartbeat");
+    assert_eq!(event.sensor.decoy, SENSOR_WIDE);
+    assert_eq!(event.sensor.profile, SENSOR_WIDE);
+    let none = Endpoint {
+        ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        port: 0,
+    };
+    assert_eq!((event.src, event.dst), (none, none));
+    event
+}
+
+/// The writer emits at least two signed `sensor.heartbeat` events on a short test interval. The advertised
+/// period on the event stays in the configured range; the sleep is the test hook, not a config knob.
+#[tokio::test]
+async fn heartbeats_are_emitted_signed_and_monotonic() {
+    let work = tempfile::tempdir().unwrap();
+    let signer = common::test_signer(&work.path().join("state"));
+    let spool = work.path().join("spool");
+    let config = SpoolConfig {
+        dir: spool.clone(),
+        ..SpoolConfig::default()
+    };
+    let stats = Arc::new(SpoolStats::default());
+    let (tx, rx) = mpsc::channel(16);
+    let writer = tokio::spawn(run_writer_with_health(
+        config,
+        rx,
+        stats.clone(),
+        signer.clone(),
+        None,
+        Some(heartbeat_settings(Duration::from_millis(100))),
+    ));
+    let found = wait_for_heartbeat(&spool, 2).await;
+    drop(tx);
+    timeout(T, writer).await.unwrap().unwrap().unwrap();
+
+    let validator = Validator::new();
+    let events: Vec<Event> = found
+        .iter()
+        .map(|l| check_heartbeat(l, &signer, &validator))
+        .collect();
+    assert!(events.len() >= 2, "{}", events.len());
+    let session = events[0].session_id;
+    for (i, event) in events.iter().enumerate() {
+        assert_eq!(event.seq, u32::try_from(i).unwrap());
+        assert_eq!(event.session_id, session);
+        match &event.body {
+            EventBody::SensorHeartbeat(b) => assert_eq!(b.interval_secs, 3600),
+            other => panic!("expected sensor.heartbeat, got {other:?}"),
+        }
+        if i > 0 {
+            assert!(
+                event.ts >= events[i - 1].ts,
+                "timestamps must be monotonic: {} then {}",
+                events[i - 1].ts,
+                event.ts
+            );
+            assert_ne!(event.event_id, events[i - 1].event_id);
+        }
+    }
+}
+
+/// With the heartbeat off (`None`, as when `health.heartbeat_secs` is 0) the writer writes no `sensor.heartbeat`,
+/// even if it runs longer than the short interval the emission test uses.
+#[tokio::test]
+async fn no_heartbeat_is_emitted_when_disabled() {
+    assert!(
+        Config::parse(BASE)
+            .unwrap()
+            .health
+            .heartbeat_interval()
+            .is_none()
+    );
+    let work = tempfile::tempdir().unwrap();
+    let signer = common::test_signer(&work.path().join("state"));
+    let spool = work.path().join("spool");
+    let config = SpoolConfig {
+        dir: spool.clone(),
+        ..SpoolConfig::default()
+    };
+    let stats = Arc::new(SpoolStats::default());
+    let (tx, rx) = mpsc::channel(16);
+    let writer = tokio::spawn(run_writer_with_health(
+        config,
+        rx,
+        stats.clone(),
+        signer,
+        None,
+        None,
+    ));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(heartbeat_lines(&spool).is_empty());
+    drop(tx);
+    timeout(T, writer).await.unwrap().unwrap().unwrap();
+    assert!(heartbeat_lines(&spool).is_empty());
+    assert_eq!(stats.written.load(Ordering::Relaxed), 0);
 }
 
 /// A `sensor.heartbeat` arriving through the decoys' queue is dropped, like `sensor.health`.
