@@ -52,6 +52,17 @@ provides.
 In-process Landlock is built for `chimera-sensor` (`crates/chimera-sensor/src/sandbox.rs`), best effort, as described
 above: spool directory read-write, shipper state directory read-only, no outbound TCP connect (ABI v4), applied after
 the identity, keys and listeners are ready, with the ABI level logged, and a no-op on kernels without Landlock
-(`[sandbox] landlock = "auto" | "off" | "required"`). See `docs/DEPLOYMENT.md`. The shipper is not confined in-process
-yet: name resolution and TLS file reads at connect time need a wider allow-list, and "connect only to the SIEM port"
-needs the port from the configuration; that is left for a follow-up.
+(`[sandbox] landlock = "auto" | "off" | "required"`). See `docs/DEPLOYMENT.md`.
+
+## Update: Landlock for the shipper, and every thread (#111 part 2)
+
+`chimera-ship` now confines itself the same way (`crates/chimera-ship/src/sandbox.rs`, its own `[sandbox] landlock`):
+state directory read-write, spool directory read-only, the TLS file directories read-only when a CRL makes it re-read
+them, the resolver's files read-only when `siem.host` is a name, and outbound TCP only to `siem.port` (plus port 53
+for a host name), ABI v4.
+
+Landlock restricts the calling thread and the threads it creates afterwards, not threads that already exist. Both
+binaries therefore apply the restriction on the main thread **before** the async runtime starts its worker and
+blocking threads, so every thread inherits it; start-up work that needs other files (identity, keys, TLS material) is
+done first, synchronously. Binding listeners is not restricted by these rules, so it may happen afterwards. Tests run
+the runtime in a confined child process and check that no worker or blocking thread can read outside the rules.

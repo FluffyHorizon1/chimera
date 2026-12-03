@@ -121,15 +121,31 @@ checks the score stays at or below 2.0. The remaining points are deliberate:
 
 ### In-process Landlock confinement (#111)
 
-On Linux the sensor also confines itself, whatever starts it ([ADR 0003](adr/0003-process-sandboxing.md)). Once the
-identity and keys are loaded, the listeners are bound and the spool directory exists, it uses the kernel's
-[Landlock](https://docs.kernel.org/userspace-api/landlock.html) to restrict itself for the rest of its life to:
+On Linux the sensor and the shipper also confine themselves, whatever starts them
+([ADR 0003](adr/0003-process-sandboxing.md)). Once the sensor's identity and keys are loaded and the spool directory
+exists, and before it starts any other thread, it uses the kernel's
+[Landlock](https://docs.kernel.org/userspace-api/landlock.html) to restrict itself (every thread) for the rest of its
+life to:
 
 - **the spool directory** (`spool.dir`): read, create, append to and delete files;
 - **the shipper's state directory** (`spool.ship_state_dir`), read only, so retention can read the cursor;
 - **no other file system access**, and **no outbound TCP connections** (Landlock ABI v4, Linux 6.7 or later). The
-  decoys only ever accept connections, so this changes nothing in normal operation. Listeners that are already bound
-  keep working.
+  decoys only ever accept connections, so this changes nothing in normal operation. Binding the listeners is not
+  restricted.
+
+The shipper (`chimera-ship`, its own `[sandbox] landlock` in `chimera-ship.toml`) restricts itself, once the sensor
+identity and the TLS material are loaded, to:
+
+- **its state directory** (`ship.state_dir`): read, create, replace (rename) and delete files, for the cursor;
+- **the sensor's spool directory** (`ship.spool_dir`), read only;
+- with `siem.crl_file`: the **directories** of `ca_file`, `client_cert_file`, `client_key_file` and `crl_file`,
+  read only, because every connection re-reads them (a directory, so that a CRL replaced by rename stays readable);
+- with a host name in `siem.host` (not an IP address): what the C library's resolver reads, read only
+  (`/etc/resolv.conf`, `/etc/hosts`, `/etc/nsswitch.conf`, `/etc/host.conf`, `/etc/gai.conf`, `/etc/services`,
+  `/etc/ld.so.cache`, the directory `/etc/resolv.conf` links to if it is outside `/etc`, and the library directories
+  `/lib`, `/lib64`, `/usr/lib`, `/usr/lib64` for the name-service modules), and TCP port 53 for DNS over TCP;
+- **outbound TCP only to `siem.port`** (ABI v4). Landlock rules are per port, not per address; the shipper's own code
+  connects to `siem.host` only, and the host firewall rules above restrict the address.
 
 This is defence in depth on top of the hardened unit above, which stays the supported confinement. A compromised
 process cannot widen the restriction. The log line `landlock: confined ...` names the ABI level in use.
@@ -144,8 +160,11 @@ process cannot widen the restriction. The log line `landlock: confined ...` name
 
 Notes:
 
-- The shipper is not confined yet: it resolves the SIEM's host name and loads certificates at connect time, which needs
-  a wider allow-list than the sensor. It stays under the systemd unit and the egress rules.
+- Use an IP address in `siem.host` (with `siem.server_name` for the certificate name) for the narrowest shipper
+  rules: no resolver files and no port 53.
+- If `ship.spool_dir` does not exist when the shipper starts, it is not allowed (a warning says so): start the sensor
+  first, then restart `chimera-ship`.
+- If `/etc/resolv.conf` is replaced by a file outside the allowed paths while the shipper runs, restart it.
 - If `spool.ship_state_dir` does not exist when the sensor starts, it is not allowed (a warning says so): create it, or
   start `chimera-ship` once, then restart the sensor. Until then retention reads no cursor and keeps every file.
 - Check that Landlock is on: `cat /sys/kernel/security/lsm` should list `landlock`. Some distributions need

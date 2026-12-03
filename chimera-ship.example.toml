@@ -53,3 +53,11 @@ client_key_file = "pki/chimera-ship.key"
 # listen = "127.0.0.1:9465"
 # Log every non-zero counter at info level this often (seconds, 10..=86400; 0 = off).
 log_interval_secs = 0
+
+# In-process Landlock confinement (Linux, #111; docs/DEPLOYMENT.md). After start-up the shipper restricts itself to its
+# state directory, read access to the spool (and to the TLS files with crl_file, and the resolver's files when
+# siem.host is a name), and outbound TCP to siem.port only. "auto" (the default) applies it where the kernel supports
+# it and logs a warning where it does not; "off" never applies it; "required" refuses to start unless it is completely
+# enforced.
+[sandbox]
+landlock = "auto"

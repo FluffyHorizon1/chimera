@@ -80,6 +80,12 @@ fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// At start-up, before the Landlock rules are attached (#111): create the state directory with its configured
+/// permissions if it does not exist yet.
+pub fn prepare_dir(state_dir: &Path, share_with_group: bool) -> io::Result<()> {
+    create_dir(state_dir, if share_with_group { 0o750 } else { 0o700 })
+}
+
 /// At start-up (#21): give an existing state directory its configured permissions again. Unix modes are also set on
 /// every commit; on Windows an existing directory gets the owner-only access control list unless shared.
 pub fn secure_existing(state_dir: &Path, share_with_group: bool) -> io::Result<()> {

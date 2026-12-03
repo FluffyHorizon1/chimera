@@ -26,6 +26,18 @@ pub struct Config {
     /// Local runtime metrics (#25). Off by default.
     #[serde(default)]
     pub metrics: MetricsConfig,
+    /// In-process confinement (#111). Landlock `auto` by default.
+    #[serde(default)]
+    pub sandbox: SandboxConfig,
+}
+
+/// `[sandbox]`: in-process confinement of the shipper (#111, ADR 0003). See [`crate::sandbox`].
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SandboxConfig {
+    /// In-process Landlock confinement after start-up (Linux only): `"auto"` (the default), `"off"` or
+    /// `"required"`.
+    pub landlock: crate::sandbox::LandlockMode,
 }
 
 /// `[metrics]`: the shipper's local runtime counters (#25), never sent anywhere. See `docs/METRICS.md`.
@@ -228,6 +240,10 @@ impl Config {
             ),
             None => "metrics: no endpoint".to_owned(),
         });
+        out.push(format!(
+            "sandbox: landlock {}",
+            self.sandbox.landlock.as_str()
+        ));
         out
     }
 
@@ -374,6 +390,19 @@ mod tests {
             Config::parse("[ship]\nmax_batch_records = 32\nmax_batch_bytes = 262144\n").is_ok()
         );
         assert!(Config::parse("[ship]\nunknown = 1\n").is_err());
+        assert!(Config::parse("[sandbox]\nunknown = 1\n").is_err());
+        assert!(Config::parse("[sandbox]\nlandlock = \"on\"\n").is_err());
+        assert_eq!(
+            Config::parse("[sandbox]\nlandlock = \"required\"\n")
+                .unwrap()
+                .sandbox
+                .landlock,
+            crate::sandbox::LandlockMode::Required
+        );
+        assert_eq!(
+            Config::parse("").unwrap().sandbox.landlock,
+            crate::sandbox::LandlockMode::Auto
+        );
     }
 
     #[test]

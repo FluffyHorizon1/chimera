@@ -113,6 +113,82 @@ fn the_restriction_is_enforced_in_process() {
     assert!(stdout.contains("child ok"), "{stdout}");
 }
 
+/// Landlock confines the calling thread and the threads it creates afterwards. The sensor confines its main thread
+/// before it builds the runtime (#111); this checks that every worker and blocking thread then inherits it.
+fn child_threads_main() {
+    let dir = std::path::PathBuf::from(std::env::var("CHILD_DIR").unwrap());
+    let plan = Plan {
+        read_write: vec![dir.join("rw")],
+        read_only: vec![dir.join("ro")],
+    };
+    match apply(LandlockMode::Auto, &plan).unwrap() {
+        Outcome::Enforced { abi } => println!("enforced abi={abi}"),
+        other => {
+            println!("{SKIP} {other:?}");
+            return;
+        }
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let secret = dir.join("other/secret");
+    rt.block_on(async move {
+        let mut tasks = Vec::new();
+        for i in 0..64 {
+            let secret = secret.clone();
+            tasks.push(tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(i % 4)).await;
+                let worker = std::fs::read(&secret).is_err();
+                let blocking = tokio::task::spawn_blocking(move || std::fs::read(&secret).is_err())
+                    .await
+                    .unwrap();
+                worker && blocking
+            }));
+        }
+        for t in tasks {
+            assert!(t.await.unwrap(), "a runtime thread escaped the restriction");
+        }
+    });
+    println!("child ok");
+}
+
+#[test]
+fn every_thread_of_the_runtime_is_confined() {
+    if std::env::var_os(CHILD).is_some() {
+        child_threads_main();
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for sub in ["rw", "ro", "other"] {
+        std::fs::create_dir(dir.path().join(sub)).unwrap();
+    }
+    std::fs::write(dir.path().join("other/secret"), b"s").unwrap();
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "every_thread_of_the_runtime_is_confined",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD, "1")
+        .env("CHILD_DIR", dir.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "child failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if stdout.contains(SKIP) {
+        eprintln!("skipped: Landlock is not available here ({stdout})");
+        return;
+    }
+    assert!(stdout.contains("child ok"), "{stdout}");
+}
+
 #[test]
 fn off_applies_nothing_and_required_is_complete_or_refuses() {
     // Run in a child as well: `Required` restricts the process when it succeeds.

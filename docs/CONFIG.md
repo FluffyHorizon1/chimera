@@ -194,3 +194,8 @@ shipping-aware retention (`spool.ship_state_dir`), files the shipper has not sen
 | `metrics.expose` | `false` | — | Allow a non-loopback `listen` address (the same explicit opt-in as the sensor's listeners). |
 | `metrics.log_interval_secs` | 0 | 0 (off) or 10..=86400 | Log every non-zero counter at `info` this often, in seconds. 0 (the default) turns it off; otherwise 10..=86400. |
 
+### `[sandbox]` (chimera-ship)
+
+| Setting | Default | Allowed values | Meaning |
+| --- | --- | --- | --- |
+| `sandbox.landlock` | `"auto"` | `"auto"`, `"off"`, `"required"` | In-process Landlock confinement of the shipper after start-up (Linux only, #111): its state directory, the spool read-only, and outbound TCP only to `siem.port`. The same values as the sensor's; see [DEPLOYMENT.md](DEPLOYMENT.md#in-process-landlock-confinement-111). |

@@ -29,6 +29,10 @@ tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 zeroize = { workspace = true }
 
+# In-process Landlock confinement (#111, ADR 0003). Linux only; it has no network code.
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"
+
 [dev-dependencies]
 rcgen = { workspace = true }
 tempfile = { workspace = true }
