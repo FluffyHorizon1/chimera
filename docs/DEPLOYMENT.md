@@ -338,6 +338,19 @@ permissions. There is no other data store, and the sensor never writes captured 
 - **Session input:** the length and the keyed hash; the bytes only under `plain`.
 - **HTTP requests:** method, path, selected headers (credential-bearing values withheld) and the body length and
   keyed hash. Never the body or cookies.
+- **Command lines and URLs (`command.attempt`, off by default):** a line typed at the Telnet username prompt that
+  looks like a shell command, up to 1024 bytes, with userinfo, query and fragment removed from any URL in it, plus up
+  to 8 extracted URLs of at most 256 bytes. The line is also recorded as the username of the `auth.attempt` that
+  follows. Never fetched, resolved or run. Fields are in [EVENT_SCHEMA.md](EVENT_SCHEMA.md#commandattempt).
+- **SSH (off by default; only when `[ssh]` is configured):** the client's identification string (at most 255 bytes,
+  control characters replaced), the key exchange offer (as a hash and its size), passwords and keyboard-interactive
+  responses as for the other decoys (keyed hash by default), and for public-key offers only their count and up to 8
+  SHA-256 fingerprints, never a key. No channel, command or file is ever accepted, and `raw_input` stays empty. The
+  persistent host key (`ssh-host-key`, `0600`) is one more file in the state directory.
+- **Health and liveness:** `sensor.health` (counters of local loss) and, only if `[health] heartbeat_secs` is set, a
+  periodic `sensor.heartbeat` carrying just its interval. Neither carries captured data.
 - **Artifacts:** no uploaded files and no downloaded payloads. Decoys never fetch a URL they are sent.
 - **Retention:** spool files are deleted after `spool.retention_days` (30 by default). Unshipped events are kept at
-  most 60 days when shipping is enabled.
+  most `spool.unshipped_max_days` (60) when shipping is enabled, and the oldest files are deleted, shipped or not,
+  while the spool is larger than `spool.max_total_bytes` (4 GiB); both ceilings are logged and counted when they
+  delete data.
