@@ -7,6 +7,7 @@ All notable changes to this project are recorded here. Crate semver and how sche
 ### Added
 
 - Fuzz targets `ssh_kexinit`, `password_suppression` and `heartbeat_ssh_summary`, each with a synthetic seed corpus under `fuzz/seeds/`. As with every target, CI only builds them and replays the seeds; no random fuzzing runs in CI. See `docs/FUZZING.md`.
+- `docs/dependency-reviews/`: short written reviews of the `russh`, `landlock` and `md-5` dependencies (what they can do, what is constrained, when to review again), and a rule that a new direct dependency needs one. Not an external audit.
 - Docs: `docs/THREAT_MODEL.md` covers the SSH decoy, the shipper's client-key check and shutdown handling, the heartbeat, the container image and the Debian/Ubuntu package, and the Landlock limits; `docs/DEPLOYMENT.md` lists the SSH, command-line and heartbeat data the sensor stores and the spool ceilings.
 - Container docs publish on the host's loopback only (`-p 127.0.0.1:2323:2323`) and say that publishing beyond loopback needs the #49 decision and that Docker bypasses host firewalls.
 - Docs refresh: ADR 0005 (still proposed) no longer calls `command.attempt` provisional or SSH planned, and records the standing constraint that an upload-accepting decoy records hash and length only; `docs/THREAT_MODEL.md` reflects shipper Landlock, the heartbeat and SSH phase 2 as delivered; `docs/OPERATIONS.md` and `docs/SIEM_MAPPING.md` say recorded URLs are never fetched, including by automated enrichment.
