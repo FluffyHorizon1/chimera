@@ -62,7 +62,7 @@ the operator to delete.
 | `/etc/chimera/chimera.toml` | `root:chimera-sensor 0640` | Sensor |
 | `/etc/chimera/chimera-capture.key` | `chimera-sensor:chimera-sensor 0600` | Sensor only (it refuses a group-readable key) |
 | `/etc/chimera/chimera-ship.toml` | `root:chimera-ship 0640` | Shipper |
-| `/etc/chimera/ship/` (TLS client key and certificate, CA) | `chimera-ship`, key `0600` | Shipper only |
+| `/etc/chimera/ship/` (TLS client key and certificate, CA) | `chimera-ship`, key `0600` | Shipper only (it refuses a client key with any group or other permission bit on Unix) |
 | `/var/lib/chimera-sensor/state/` | `chimera-sensor`, `0750` | `sensor-id` (`0640`) is read by the shipper; `signing-key` stays `0600` |
 | `/var/lib/chimera-sensor/spool/` | `chimera-sensor`, `0750`, files `0640` | Read by the shipper |
 | `/var/lib/chimera-ship/` | `chimera-ship`, `0750`, cursor `0640` | Read by the sensor's retention |

@@ -52,6 +52,7 @@ pub fn client_config(siem: &SiemConfig) -> Result<Arc<ClientConfig>> {
     if chain.is_empty() {
         bail!("no certificates in {}", siem.client_cert_file.display());
     }
+    check_key_permissions(&siem.client_key_file)?;
     let key = PrivateKeyDer::from_pem_file(&siem.client_key_file)
         .with_context(|| format!("reading client key {}", siem.client_key_file.display()))?;
     let builder = ClientConfig::builder_with_provider(provider())
@@ -75,6 +76,30 @@ pub fn client_config(siem: &SiemConfig) -> Result<Arc<ClientConfig>> {
         .with_client_auth_cert(chain, key)
         .context("client certificate and key do not match")?;
     Ok(Arc::new(config))
+}
+
+/// Refuse a client key that other users can read or change. On Unix that is any group or other permission bit, as for
+/// the sensor's capture key. Other platforms have no mode bits: restrict the file's ACL (docs/DEPLOYMENT.md).
+#[cfg(unix)]
+fn check_key_permissions(path: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(path)
+        .with_context(|| format!("reading client key {}", path.display()))?;
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        bail!(
+            "siem.client_key_file {} has permissions {mode:04o}, so other users can read or change it; it must be \
+             accessible by its owner only: run `chmod 600 {}`",
+            path.display(),
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_key_permissions(_path: &std::path::Path) -> Result<()> {
+    Ok(())
 }
 
 /// Read every CRL in a PEM file (`-----BEGIN X509 CRL-----`); an empty or unreadable file is an error.

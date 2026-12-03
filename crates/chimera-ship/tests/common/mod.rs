@@ -50,6 +50,16 @@ pub fn write_sensor_id(dir: &std::path::Path, content: &str) {
     std::fs::write(chimera_event::identity::sensor_id_path(dir), content).unwrap();
 }
 
+/// Write a private key file readable by its owner only, as the shipper requires.
+pub fn write_key(path: &std::path::Path, key: impl AsRef<[u8]>) {
+    std::fs::write(path, key).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
 /// A throwaway CA with one server and one client certificate, written as PEM files. TEST-ONLY material.
 pub struct Pki {
     pub dir: tempfile::TempDir,
@@ -124,7 +134,7 @@ impl Pki {
         let client_key_file = dir.path().join("test-only-client.key");
         std::fs::write(&ca_file, ca.pem()).unwrap();
         std::fs::write(&client_cert_file, client_pem).unwrap();
-        std::fs::write(&client_key_file, client_key).unwrap();
+        write_key(&client_key_file, client_key);
         let sensor_state_dir = dir.path().join("sensor-state");
         write_sensor_id(&sensor_state_dir, &format!("{TEST_SENSOR_ID}\n"));
         Self {
@@ -189,7 +199,7 @@ impl Pki {
         let c = self.dir.path().join("test-only-foreign.pem");
         let k = self.dir.path().join("test-only-foreign.key");
         std::fs::write(&c, pem).unwrap();
-        std::fs::write(&k, key).unwrap();
+        write_key(&k, key);
         (c, k)
     }
 }
