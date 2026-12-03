@@ -31,6 +31,7 @@ limits (below) stop one noisy peer from dominating the event queue or the daily 
 - Runtime metrics and the `sensor.health` event: [`docs/METRICS.md`](docs/METRICS.md)
 - Fuzzing the parsers: [`docs/FUZZING.md`](docs/FUZZING.md)
 - Tests, property tests and the load and soak procedure: [`docs/TESTING.md`](docs/TESTING.md)
+- Threat model: [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)
 - Decoy profiles: [`docs/PROFILES.md`](docs/PROFILES.md)
 
 ## Build

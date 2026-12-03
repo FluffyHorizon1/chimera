@@ -1,8 +1,8 @@
 name: Coverage
 
-# Line, function and region coverage of the workspace tests (#33), with cargo-llvm-cov. Report only: it publishes the
-# summary in the job summary and the LCOV file as an artefact, and enforces no floor yet. Not a required check; it is
-# separate from ci.yml.
+# Line, function and region coverage of the workspace tests (#33), with cargo-llvm-cov. It publishes the summary in the
+# job summary and the LCOV file as an artefact, then fails if workspace line coverage is below the agreed floor (90%,
+# docs/TESTING.md). Not a required check; it is separate from ci.yml. The job name is kept stable.
 on:
   pull_request:
     paths:
@@ -49,7 +49,7 @@ jobs:
       - name: Summary
         run: |
           {
-            echo '## Coverage (report only, no floor yet)'
+            echo '## Coverage (floor: 90% of lines)'
             echo '```'
             cargo llvm-cov report --summary-only
             echo '```'
@@ -59,3 +59,5 @@ jobs:
           name: coverage-lcov
           path: lcov.info
           retention-days: 14
+      - name: Enforce the line-coverage floor (90%, agreed in #33)
+        run: cargo llvm-cov report --fail-under-lines 90
