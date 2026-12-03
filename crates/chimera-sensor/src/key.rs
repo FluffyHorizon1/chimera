@@ -6,7 +6,9 @@
 //!
 //! **Checks.** The file must be a regular file. On Unix the sensor **refuses** a key file that any group or other user
 //! can read or write (any of the `0o077` permission bits set), as OpenSSH does for private keys: fix it with
-//! `chmod 600`. Windows has no such mode bits; restrict the file's ACL to the service account instead.
+//! `chmod 600`. On Windows the sensor refuses a key file whose access control list grants access to any account other than
+//! the running one, `SYSTEM` and `Administrators` (inherited entries included), and `gen-key` restricts the file it
+//! creates the same way; to fix an existing file, disable inheritance and grant the service account only.
 //!
 //! **Handling.** The key is read into zeroizing buffers, kept only in [`CaptureKey`] (zeroized on drop, redacted in
 //! `Debug`), and never logged or written to events; error messages name the file, never its content. There is no
@@ -79,9 +81,15 @@ fn check_permissions(path: &Path, meta: &std::fs::Metadata) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn check_permissions(_path: &Path, _meta: &std::fs::Metadata) -> Result<()> {
-    // No POSIX mode bits; see the module documentation (restrict the ACL).
-    Ok(())
+fn check_permissions(path: &Path, _meta: &std::fs::Metadata) -> Result<()> {
+    // No POSIX mode bits. On Windows the access control list must grant nobody but the running account, SYSTEM and
+    // Administrators (a no-op on other platforms).
+    chimera_event::fs_perm::check_private_file(path).map_err(|e| {
+        anyhow::anyhow!(
+            "capture.key_file {} can be read or changed by other accounts: {e}",
+            path.display()
+        )
+    })
 }
 
 /// Decode the key text. Errors describe the problem, never the content.
@@ -141,6 +149,9 @@ pub fn generate_key_file(path: &Path) -> Result<()> {
     file.write_all(text.as_bytes())
         .and_then(|()| file.sync_all())
         .with_context(|| format!("writing {shown}"))?;
+    // Windows: the counterpart of mode 0600, so the file is accepted by `load_key_file` (a no-op elsewhere).
+    chimera_event::fs_perm::restrict_file(path)
+        .with_context(|| format!("restricting access to {shown}"))?;
     Ok(())
 }
 

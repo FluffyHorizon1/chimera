@@ -79,7 +79,7 @@ pub fn client_config(siem: &SiemConfig) -> Result<Arc<ClientConfig>> {
 }
 
 /// Refuse a client key that other users can read or change. On Unix that is any group or other permission bit, as for
-/// the sensor's capture key. Other platforms have no mode bits: restrict the file's ACL (docs/DEPLOYMENT.md).
+/// the sensor's capture key. On Windows the check is on the file's access control list (docs/DEPLOYMENT.md).
 #[cfg(unix)]
 fn check_key_permissions(path: &std::path::Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -98,8 +98,15 @@ fn check_key_permissions(path: &std::path::Path) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn check_key_permissions(_path: &std::path::Path) -> Result<()> {
-    Ok(())
+fn check_key_permissions(path: &std::path::Path) -> Result<()> {
+    // Windows: the access control list must grant nobody but the running account, SYSTEM and Administrators (a no-op
+    // on other platforms).
+    chimera_event::fs_perm::check_private_file(path).map_err(|e| {
+        anyhow::anyhow!(
+            "siem.client_key_file {} can be read or changed by other accounts: {e}",
+            path.display()
+        )
+    })
 }
 
 /// Read every CRL in a PEM file (`-----BEGIN X509 CRL-----`); an empty or unreadable file is an error.
