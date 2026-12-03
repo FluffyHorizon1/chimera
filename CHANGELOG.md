@@ -6,6 +6,7 @@ All notable changes to this project are recorded here.
 
 ### Added
 
+- `docs/SECURITY_REVIEW_CHECKLIST.md`: the internal checklist to work through before each release candidate (#37); outcomes are recorded privately.
 - Non-required `SBOM` workflow (#45): CycloneDX SBOMs for the Linux release binaries on every push to `main`, kept as workflow artefacts. See `docs/RELEASING.md`.
 - Non-required `Draft artefacts` workflow (#46): Linux and Windows release binaries with SHA256SUMS on every push to `main`, kept as workflow artefacts only (never a release). See `docs/RELEASING.md`.
 - Release profile (fat LTO, one codegen unit, unwinding panics, overflow checks, stripped symbols), the git commit in `--version` of both binaries, `tools/reproducible-build.sh`, and a non-required `Reproducible build` workflow that builds twice and compares the binaries (#42). See `docs/RELEASING.md`.
