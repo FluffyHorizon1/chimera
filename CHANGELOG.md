@@ -6,7 +6,9 @@ All notable changes to this project are recorded here.
 
 ### Added
 
-- `docs/THREAT_MODEL.md`: a STRIDE-style threat model for the sensor, spool, shipper and SIEM path, with the control for each threat linked to code, configuration or documentation (#36, draft).
+- `docs/THREAT_MODEL.md`: a STRIDE-style threat model for the sensor, spool, shipper and SIEM path, with the control for each threat linked to code, configuration or documentation (#36).
+- Load and soak test for session and event limits (`crates/chimera-sensor/tests/load_soak.rs`, `#[ignore]` so required CI stays fast) and `docs/TESTING.md` (#34).
+- A non-required `Coverage` workflow (#33): `cargo llvm-cov` over the workspace tests, with the summary in the job summary and the LCOV file as an artefact. Report only; no floor is enforced yet.
 - In-process Landlock confinement of the sensor on Linux (#111, ADR 0003): after start-up it can use only its spool directory (and read the shipper's state directory) and cannot make outbound TCP connections (ABI v4). `[sandbox] landlock = "auto" | "off" | "required"`, `auto` by default with a warning where the kernel lacks Landlock. Adds the `landlock` crate on Linux. See `docs/DEPLOYMENT.md`.
 - `GET /healthz` liveness check on the metrics endpoint of the sensor and the shipper (#27). See `docs/METRICS.md`.
 - `docs/CONFIG.md`: every sensor and shipper setting with its default and allowed values (#28).
