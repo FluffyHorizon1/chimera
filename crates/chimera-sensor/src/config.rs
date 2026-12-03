@@ -31,6 +31,9 @@ pub struct Config {
     pub telnet: Option<TelnetConfig>,
     /// The HTTP admin-panel decoy runs when this table is present.
     pub http: Option<HttpConfig>,
+    /// The SSH decoy (#22 phase 1) runs when this table is present. Off by default: the SIEM accepts its events only
+    /// once its `ssh.handshake` support ships.
+    pub ssh: Option<SshConfig>,
     /// Local runtime metrics (#25). Off by default.
     #[serde(default)]
     pub metrics: MetricsConfig,
@@ -600,6 +603,110 @@ impl CaptureConfig {
     }
 }
 
+/// `[ssh]`: the SSH decoy, phase 1 (#22, agreed with the SIEM as `ssh.handshake` rev 1). It reads the client's
+/// clear-text identification string and key exchange offer, sends its own, and closes: no SSH cryptography, no key
+/// exchange, no credentials. Runs only when the table is present (off by default).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SshConfig {
+    /// Listen address: an IP literal with a port. Defaults to loopback; any other address needs `expose = true`.
+    #[serde(deserialize_with = "crate::bind::deserialize_listen")]
+    pub listen: SocketAddr,
+    /// Explicit opt-in to listen on a non-loopback address. Off by default; rejected with a loopback `listen`.
+    pub expose: bool,
+    /// Persona name recorded in events. A name from the built-in catalogue ([`crate::profiles::SSH`]) also selects
+    /// the profile's identification string.
+    pub profile: String,
+    /// The server identification string sent first (`SSH-2.0-<softwareversion>[ <comments>]`, without CR LF).
+    /// Unset: the profile's. An explicit value wins over the profile.
+    pub server_version: Option<String>,
+    pub idle_timeout_secs: u64,
+    pub session_timeout_secs: u64,
+    pub max_sessions: usize,
+    pub max_sessions_per_source: usize,
+    /// Most bytes read from one connection (the identification line and the key exchange offer).
+    pub max_session_bytes: u64,
+}
+
+impl Default for SshConfig {
+    fn default() -> Self {
+        Self {
+            listen: SocketAddr::from(([127, 0, 0, 1], 2222)),
+            expose: false,
+            profile: crate::profiles::DEFAULT_SSH.into(),
+            server_version: None,
+            idle_timeout_secs: 30,
+            session_timeout_secs: 60,
+            max_sessions: 256,
+            max_sessions_per_source: 4,
+            max_session_bytes: 64 * 1024,
+        }
+    }
+}
+
+impl SshConfig {
+    /// The effective identification string: an explicit `server_version` wins over the profile's.
+    pub fn server_version(&self) -> String {
+        self.server_version.clone().unwrap_or_else(|| {
+            crate::profiles::ssh_or_default(&self.profile)
+                .server_version
+                .into()
+        })
+    }
+
+    pub fn idle_timeout(&self) -> Duration {
+        Duration::from_secs(self.idle_timeout_secs)
+    }
+
+    pub fn session_timeout(&self) -> Duration {
+        Duration::from_secs(self.session_timeout_secs)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        bind::check_listener("ssh", self.listen, self.expose)?;
+        check_profile("ssh", &self.profile)?;
+        ensure!(
+            (256..=1024 * 1024).contains(&self.max_session_bytes),
+            "ssh.max_session_bytes must be 256..=1048576"
+        );
+        ensure!(
+            (1..=65_536).contains(&self.max_sessions),
+            "ssh.max_sessions must be 1..=65536"
+        );
+        ensure!(
+            self.max_sessions_per_source >= 1,
+            "ssh.max_sessions_per_source must be at least 1"
+        );
+        ensure!(
+            (1..=3600).contains(&self.idle_timeout_secs),
+            "ssh.idle_timeout_secs must be 1..=3600"
+        );
+        ensure!(
+            (1..=3600).contains(&self.session_timeout_secs),
+            "ssh.session_timeout_secs must be 1..=3600"
+        );
+        let version = self.server_version();
+        // RFC 4253 section 4.2: `SSH-2.0-softwareversion SP comments`, at most 255 bytes with CR LF; the software
+        // version is printable ASCII without spaces or minus signs.
+        let software = version.strip_prefix("SSH-2.0-").unwrap_or_default();
+        let (software, comments) = software.split_once(' ').unwrap_or((software, ""));
+        ensure!(
+            version.len() <= 253
+                && !software.is_empty()
+                && software.bytes().all(|b| b.is_ascii_graphic() && b != b'-')
+                && comments.bytes().all(|b| (b' '..=b'~').contains(&b)),
+            "ssh.server_version must be SSH-2.0-<software version>[ <comments>], printable ASCII, at most 253 \
+             bytes, with no spaces or minus signs in the software version"
+        );
+        if let Some(why) = persona::credential_like(&version) {
+            bail!(
+                "ssh.server_version {why}; decoy persona text must never carry credentials or secrets (issue #19)"
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct TelnetConfig {
@@ -852,14 +959,21 @@ impl Config {
         if let Some(h) = &self.http {
             h.validate()?;
         }
-        if let (Some(t), Some(h)) = (&self.telnet, &self.http) {
-            ensure!(
-                t.listen != h.listen,
-                "telnet.listen and http.listen must differ"
-            );
+        if let Some(s) = &self.ssh {
+            s.validate()?;
         }
-        if self.telnet.is_none() && self.http.is_none() {
-            bail!("no decoy configured: add a [telnet] and/or [http] table");
+        let listens = [
+            self.telnet.as_ref().map(|t| ("telnet", t.listen)),
+            self.http.as_ref().map(|h| ("http", h.listen)),
+            self.ssh.as_ref().map(|s| ("ssh", s.listen)),
+        ];
+        for (i, a) in listens.iter().flatten().enumerate() {
+            for b in listens.iter().flatten().skip(i + 1) {
+                ensure!(a.1 != b.1, "{}.listen and {}.listen must differ", a.0, b.0);
+            }
+        }
+        if self.telnet.is_none() && self.http.is_none() && self.ssh.is_none() {
+            bail!("no decoy configured: add a [telnet], [http] and/or [ssh] table");
         }
         self.metrics.validate()?;
         self.health.validate()?;
@@ -867,6 +981,7 @@ impl Config {
             let decoys = [
                 self.telnet.as_ref().map(|t| t.listen),
                 self.http.as_ref().map(|h| h.listen),
+                self.ssh.as_ref().map(|s| s.listen),
             ];
             ensure!(
                 !decoys.contains(&Some(m)),
@@ -880,9 +995,11 @@ impl Config {
     pub fn exposed_listeners(&self) -> Vec<ExposedListener> {
         let telnet = self.telnet.as_ref().map(|t| ("telnet", t.listen, t.expose));
         let http = self.http.as_ref().map(|h| ("http", h.listen, h.expose));
+        let ssh = self.ssh.as_ref().map(|s| ("ssh", s.listen, s.expose));
         telnet
             .into_iter()
             .chain(http)
+            .chain(ssh)
             .filter(|(_, _, expose)| *expose)
             .filter_map(|(decoy, listen, _)| {
                 let scope = bind::classify(listen.ip()).ok()?;

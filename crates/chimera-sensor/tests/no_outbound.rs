@@ -110,6 +110,7 @@ fn sensor_dependencies_are_the_reviewed_set() {
         "clap",
         "getrandom",
         "hmac",
+        "md-5",
         "rustix",
         "serde",
         "serde_json",

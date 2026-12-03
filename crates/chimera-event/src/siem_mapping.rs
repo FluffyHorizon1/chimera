@@ -151,6 +151,43 @@ pub const REPEAT_RULES: [RepeatRule; 4] = [
     },
 ];
 
+/// A SIEM grouping rule over a client fingerprint (#22 phase 1, agreed rev 1). Unlike [`REPEAT_RULES`] it gives at
+/// most `medium`, never feeds a `high` rule or the `critical` escalation, and is kept out of the critical feed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FingerprintRule {
+    /// Rule name.
+    pub name: &'static str,
+    /// Category counted.
+    pub category: &'static str,
+    /// What the events are grouped by.
+    pub group_by: &'static str,
+    /// What is counted within a group.
+    pub count: &'static str,
+    /// Least count that fires the rule.
+    pub threshold: u32,
+    /// Sliding window, in seconds.
+    pub window_secs: u64,
+    /// Severity of the resulting alert (at most `medium`).
+    pub severity: Severity,
+    /// Alert deduplication / cooldown.
+    pub alert_once_per: &'static str,
+    /// The SIEM's bound on tracked groups.
+    pub cap: &'static str,
+}
+
+/// Fingerprint rules: verified production events only, per tenant, never `high` or `critical`.
+pub const FINGERPRINT_RULES: [FingerprintRule; 1] = [FingerprintRule {
+    name: "deception_ssh_hassh_campaign",
+    category: CATEGORY_SSH_HANDSHAKE,
+    group_by: "(tenant, data.hassh)",
+    count: "distinct sources, indicator aggregated to the prefix lengths in indicator_prefix_len",
+    threshold: 10,
+    window_secs: 86_400,
+    severity: Severity::Medium,
+    alert_once_per: "(tenant, hassh) per 24 h",
+    cap: "4096 hassh values per tenant; overflow is counted, never evicted",
+}];
+
 /// A further SIEM rule Chimera suggests (names for the SIEM to adopt or change; not on the wire).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SuggestedRule {
@@ -240,6 +277,9 @@ pub const MAX_DETAIL_TARGET_BYTES: usize = 256;
 /// Category of a `command.attempt` (#103, agreed, field rev 1).
 pub const CATEGORY_COMMAND: &str = "deception.command.attempt";
 
+/// Category of an `ssh.handshake` (#22 phase 1, agreed rev 1).
+pub const CATEGORY_SSH_HANDSHAKE: &str = "deception.ssh.handshake";
+
 /// Category of an `auth.attempt` that submitted a non-empty password.
 pub const CATEGORY_CREDENTIAL: &str = "deception.auth.credential";
 
@@ -255,6 +295,7 @@ pub fn category(event: &Event) -> &'static str {
         EventBody::HttpRequest(_) => "deception.http.request",
         EventBody::SensorHealth(_) => "deception.sensor.health",
         EventBody::CommandAttempt(_) => CATEGORY_COMMAND,
+        EventBody::SshHandshake(_) => CATEGORY_SSH_HANDSHAKE,
     }
 }
 
@@ -275,6 +316,9 @@ pub fn suggested_severity(event: &Event) -> Severity {
         // #103 (agreed, field rev 1): a command sent blind to a decoy. `medium` per event; `high` only through the
         // SIEM's HIGH-A / HIGH-B repeat rules (docs/SIEM_MAPPING.md), never `critical`.
         EventBody::CommandAttempt(_) => Severity::Medium,
+        // #22 phase 1 (agreed, rev 1): a client fingerprint, like a banner probe. `medium` at most through the
+        // fingerprint rule, never `high` or `critical`.
+        EventBody::SshHandshake(_) => Severity::Low,
     }
 }
 
@@ -356,6 +400,9 @@ fn detail(event: &Event) -> String {
             d.insert("duration_ms".into(), e.duration_ms.into());
             d.insert("bytes_in".into(), e.bytes_in.into());
             d.insert("auth_attempts".into(), e.auth_attempts.into());
+            if let Some(ssh) = e.ssh {
+                d.insert("kexinit_bytes".into(), ssh.kexinit_bytes.get().into());
+            }
             if let Some(n) = e.events_dropped_oversized {
                 d.insert("events_dropped_oversized".into(), n.get().into());
             }
@@ -388,6 +435,25 @@ fn detail(event: &Event) -> String {
             }
             if c.urls_truncated {
                 d.insert("urls_truncated".into(), true.into());
+            }
+        }
+        EventBody::SshHandshake(h) => {
+            // The stage, the HASSH fingerprint (hex) and the flags; never the client's text.
+            d.insert("stage".into(), enum_str(&h.stage));
+            if let Some(hassh) = &h.hassh {
+                d.insert("hassh".into(), prefix(hassh, 32).into());
+            }
+            for (k, v) in [
+                ("client_version_truncated", h.client_version_truncated),
+                ("hassh_algorithms_truncated", h.hassh_algorithms_truncated),
+                (
+                    "server_host_key_algorithms_truncated",
+                    h.server_host_key_algorithms_truncated,
+                ),
+            ] {
+                if v {
+                    d.insert(k.into(), true.into());
+                }
             }
         }
         EventBody::HttpRequest(h) => {
@@ -511,6 +577,21 @@ pub fn mapping_table() -> Value {
                 "alert_once_per": r.alert_once_per,
                 "feeds_critical": r.feeds_critical,
             })).collect::<Vec<_>>(),
+            "fingerprint_rules": FINGERPRINT_RULES.iter().map(|r| json!({
+                "name": r.name,
+                "category": r.category,
+                "group_by": r.group_by,
+                "count": r.count,
+                "threshold": r.threshold,
+                "window_secs": r.window_secs,
+                "severity": r.severity.as_str(),
+                "alert_once_per": r.alert_once_per,
+                "cap": r.cap,
+                "feeds_high": false,
+                "feeds_critical": false,
+                "environments": ["production"],
+                "requires_verified_signature": true,
+            })).collect::<Vec<_>>(),
             "suggested_rules": SUGGESTED_RULES.iter().map(|r| json!({
                 "name": r.name,
                 "matches": r.matches,
@@ -556,6 +637,8 @@ pub fn mapping_table() -> Value {
              "meaning": "sensor-wide counts of events the sensor lost (#123, agreed, counter set field rev 1); a sensor-health signal for the SIEM's health view that never feeds correlation, alerts or response; machine_ip and indicator are empty"},
             {"kind": "command.attempt", "category": CATEGORY_COMMAND, "severity": "medium", "field_rev": crate::COMMAND_ATTEMPT_FIELD_REV,
              "meaning": "a line that looks like a shell command, sent to a decoy that never runs anything (#103, agreed, field rev 1); off by default on sensors; detail carries context, command number and the truncated / urls_truncated flags when present, never the line or URLs; URLs are shown defanged and never fetched; high only through repeat rules HIGH-A and HIGH-B, never critical, and command highs stay out of the critical escalation feed"},
+            {"kind": "ssh.handshake", "category": CATEGORY_SSH_HANDSHAKE, "severity": "low", "field_rev": crate::SSH_HANDSHAKE_FIELD_REV,
+             "meaning": "the clear-text start of an SSH connection: client identification string and, at stage kexinit, the HASSH fingerprint (#22 phase 1, agreed, rev 1); SSH decoy only, off by default on sensors; at most one per session; detail carries stage, hassh and the truncation flags when present, never the client's text; medium at most through the fingerprint rule, never high or critical, out of the critical feed and never an input to high rules"},
         ],
     })
 }

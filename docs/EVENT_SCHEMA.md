@@ -97,12 +97,14 @@ Tests cover each rule (`crates/chimera-event/tests/`).
 Readers are tolerant of unknown fields: an unrecognised field is ignored, not rejected, so a producer that adds an
 optional field does not break older consumers of `chimera.event/1`. (`deny_unknown_fields` is deliberately not used;
 it is also incompatible with the flattened `kind`/`data` body.) The JSON Schema allows unknown fields for the same
-reason.
+reason, except inside `ssh.handshake` `data` and `session.end` `ssh`, whose member sets the SIEM agreement closes
+(#22).
 
 SIEM v5.2 strict parse is tighter: unknown keys are rejected, except for kinds and fields that have been
 whitelisted by a field-rev marker, as agreed for #120 (`events_dropped_oversized`, field rev 1), #123
-(`sensor.health`, field rev 1, `SENSOR_HEALTH_FIELD_REV`) and #103 (`command.attempt`, field rev 1,
-`COMMAND_ATTEMPT_FIELD_REV`). A kind the SIEM does not know is rejected as `unknown_kind`; a rev higher
+(`sensor.health`, field rev 1, `SENSOR_HEALTH_FIELD_REV`), #103 (`command.attempt`, field rev 1,
+`COMMAND_ATTEMPT_FIELD_REV`) and #22 phase 1 (`ssh.handshake` and `session.end` `ssh`, rev 1,
+`SSH_HANDSHAKE_FIELD_REV`). A kind the SIEM does not know is rejected as `unknown_kind`; a rev higher
 than the SIEM knows is rejected as `unknown_rev`. In both cases the SIEM still verifies the record, stores
 it as rejected, counts it per sensor on the health view, and never maps, alerts on, correlates or partially
 parses it. See [SIEM_MAPPING.md](SIEM_MAPPING.md).
@@ -393,6 +395,7 @@ raises the alert for the attempt (SecureSeaHorseSIEM#28).
 | `telnet.options` | array of `{command, option}` | Negotiations the client sent, in order. `command` is one of `will`, `wont`, `do`, `dont` or `sb`; `option` is the code (0–255). At most 64 entries. |
 | `telnet.options_truncated` | `true`, optional | The client sent more than 64 negotiations |
 | `http.requests` | integer | HTTP sessions only: complete requests answered |
+| `ssh.kexinit_bytes` | integer, optional | **Agreed, rev 1** (#22 phase 1). SSH decoy sessions only (`sensor.decoy` `ssh`): `ssh` is a closed object with this one member, the bytes of the client's key exchange packet the decoy read (complete or not), a JSON integer from 1 to 2^32−1. `ssh` is omitted when there were none (absent means 0; an explicit 0 fails parse). Any other decoy with `ssh` fails parse. Current SIEM ingest rejects this member until its `ssh.handshake` support ships, which is why the SSH decoy is off by default. |
 | `events_dropped_oversized` | integer, optional | **Agreed for 0.1.0, field rev 1** (#86, PR #121). A sensor-health signal, not a security one. An informational counter: indexed, shown in detail only when non-zero, and never used to change severity or to feed correlation, alerts or response. Valid only on `session.end`, as a JSON integer from 1 to 2^32−1. Absent means 0. An explicit 0, a negative, a float, a string or an out-of-range value fails strict parse and is not coerced. Counts events of this session the sensor dropped because their signed line exceeded the 64 KiB per-event limit (#71); dropped whole, never truncated. Omitted when 0. Set by the spool writer and covered by the signature. Drops that cannot be reported here — the `session.end` itself was dropped, too many sessions had unreported drops at once, or the session never emitted `session.end` (for example a crash or a killed connection) — are only counted on the sensor (`oversized_unreported`). The sensor-wide `sensor.health` event (**agreed, counter set field rev 1**; #123, PRs #128 and #131) reports those as `events_dropped_oversized_unreported`. Additive within `chimera.event/1`: readers that ignore unknown members are unaffected. |
 
 ### `http.request`
@@ -478,6 +481,42 @@ only: the sensor never fetches or resolves them.
 
 The SIEM mapping is in [SIEM_MAPPING.md](SIEM_MAPPING.md#commandattempt).
 
+### `ssh.handshake`
+
+**Agreed with the SIEM (#22 phase 1), rev 1** (`SSH_HANDSHAKE_FIELD_REV` in `chimera-event`, and `field_rev` in
+`schemas/siem-mapping.v1.json`). The revision is not on the wire: an incompatible change needs a new kind or a new
+schema version. Only the SSH decoy (`sensor.decoy` `ssh`) emits it, and that decoy is **off by default** (it runs
+only when an `[ssh]` table is configured). Phase 1 uses no SSH cryptography library: the decoy sends its
+identification string and key exchange offer, reads the client's (both are clear text before any key exchange),
+and closes with `session.end` reason `protocol_error` once the client's offer is in (it never continues the key
+exchange), so it never receives credentials.
+
+At most one per session, emitted when the session ends, before `session.end`, and only if the client sent a
+complete line starting `SSH-`. A client that sends anything else (an HTTP request, a TLS hello, a bare word) gets
+no `ssh.handshake`, and its session ends with `protocol_error`.
+
+`data` is a closed member set:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `stage` | string | Closed enum: `version` (identification line only) or `kexinit` (the client's key exchange offer too) |
+| `client_version` | string | Required. The client's identification line with CR/LF stripped, decoded as UTF-8 with invalid sequences replaced, C0, DEL, C1 and bidirectional controls (U+061C, U+200E, U+200F, U+202A–U+202E, U+2066–U+2069) replaced with U+FFFD, then cut to at most 255 bytes on a character boundary. Starts with `SSH-`. No raw bytes member. |
+| `client_version_truncated` | `true`, optional | `client_version` was cut. `true` or omitted, never `false`. |
+| `hassh` | lowercase hex (32) | Only at stage `kexinit`, and required there. HASSH: MD5 of the full, uncut `hassh_algorithms` (a fingerprint for grouping clients, not a security hash). |
+| `hassh_algorithms` | string | Only at stage `kexinit`, and required there. The client's `kex;enc_c2s;mac_c2s;comp_c2s` algorithm lists joined by `;`: ASCII without spaces, at most 2048 bytes. |
+| `hassh_algorithms_truncated` | `true`, optional | `hassh_algorithms` was cut (`hassh` is still over the full lists). Only alongside `hassh_algorithms`. |
+| `server_host_key_algorithms` | string, optional | Only at stage `kexinit`: the client's host key algorithm list, ASCII without spaces, at most 1024 bytes; omitted when empty. |
+| `server_host_key_algorithms_truncated` | `true`, optional | `server_host_key_algorithms` was cut. Only alongside it. |
+
+A key exchange offer whose recorded lists are not printable ASCII without spaces, or that is malformed or larger
+than 32 KiB, is not recorded: the event keeps stage `version` and the session ends with `protocol_error`. The
+Chimera reader (`Event::from_json`, through `SshHandshake::check`) and the JSON Schema enforce these rules (the
+schema's `maxLength` counts characters, so the byte bounds are enforced by the reader and the SIEM); the JSON
+Schema also closes the member set, while the typed reader ignores unknown members as for every kind. The SIEM
+rejects anything outside them.
+
+The SIEM mapping is in [SIEM_MAPPING.md](SIEM_MAPPING.md#sshhandshake).
+
 ### `sensor.health`
 
 **Agreed with the SIEM (#123, PR #128), counter set field rev 1.** A sensor-wide report of events the sensor lost
@@ -537,7 +576,7 @@ capture), then the SIEM transport (SecureSeaHorseSIEM#28), then wire compatibili
 
 | Draft proposal | Decision | Why |
 | --- | --- | --- |
-| `schema`, `event_id` (UUIDv7), JSON Lines, `snake_case`, unknown keys ignored, breaking change → `/2` | Kept for the JSON Schema and the typed reader, which ignore unknown members. SIEM v5.2 strict parse rejects unknown keys, except for kinds and fields whitelisted by field revision, as agreed for #120 (`events_dropped_oversized`, field rev 1), #123 (`sensor.health`, field rev 1, `SENSOR_HEALTH_FIELD_REV`) and #103 (`command.attempt`, field rev 1, `COMMAND_ATTEMPT_FIELD_REV`). Unknown kinds and higher revs are rejected as `unknown_kind` / `unknown_rev` and never partially parsed. | The schema stays additive for older Chimera readers; the SIEM's strict parser is tighter. See [SIEM_MAPPING.md](SIEM_MAPPING.md). |
+| `schema`, `event_id` (UUIDv7), JSON Lines, `snake_case`, unknown keys ignored, breaking change → `/2` | Kept for the JSON Schema and the typed reader, which ignore unknown members. SIEM v5.2 strict parse rejects unknown keys, except for kinds and fields whitelisted by field revision, as agreed for #120 (`events_dropped_oversized`, field rev 1), #123 (`sensor.health`, field rev 1, `SENSOR_HEALTH_FIELD_REV`), #103 (`command.attempt`, field rev 1, `COMMAND_ATTEMPT_FIELD_REV`) and #22 phase 1 (`ssh.handshake`, rev 1, `SSH_HANDSHAKE_FIELD_REV`). Unknown kinds and higher revs are rejected as `unknown_kind` / `unknown_rev` and never partially parsed. | The schema stays additive for older Chimera readers; the SIEM's strict parser is tighter. See [SIEM_MAPPING.md](SIEM_MAPPING.md). |
 | `ts` RFC 3339 UTC with milliseconds | Adopted: producers write milliseconds with `Z`; readers accept any precision | Compatible with existing records |
 | Max 64 KiB per event | Adopted (`MAX_EVENT_BYTES`), measured on the signed line. The sensor bounds captured input and drops (never truncates) anything still over the limit (#71); the shipper also counts and skips larger records | Truncating a signed record would break its signature |
 | `sensor.id` (operator string such as `chm-lab-01`) | `sensor.sensor_id` kept, defined as the persisted random UUID; `sensor.display_name` added | Owner decision #13 overrides the draft |

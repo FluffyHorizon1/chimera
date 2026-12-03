@@ -15,6 +15,7 @@ needs a nightly toolchain and `libfuzzer-sys`. The workspace builds, checks and 
 | `timestamp` | `ts` (RFC 3339) and spool-date parsing | Accepted values format and re-parse stably |
 | `config` | `chimera.toml` and `chimera-ship.toml` parsing and validation | No panic (validation runs as part of parsing) |
 | `command` | Command classification and URL extraction for login-prompt lines (#103) | At most 8 URLs, each 1-256 bytes with no user information, query or fragment; the recorded line fits 1024 bytes of JSON |
+| `ssh` | SSH decoy input: the client identification line and key exchange offer (`ClientDecoder`), in arbitrary chunks, and the `ssh.handshake` built from them (#22) | Chunked decoding equals one-shot decoding; every resulting `ssh.handshake` passes the agreed rev 1 checks; `client_version` fits 255 bytes |
 
 Seed inputs are in `fuzz/seeds/<target>/`. They are synthetic only: the published examples, golden records and
 signature test vectors, the example configurations, and hand-written protocol samples. Inputs that once crashed a

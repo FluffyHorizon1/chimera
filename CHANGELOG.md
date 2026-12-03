@@ -8,6 +8,11 @@ All notable changes to this project are recorded here.
 
 - Shipper backlog gauges `chimera_ship_backlog_bytes` and `chimera_ship_backlog_files`: spool data after the
   committed cursor, on the metrics endpoint and in the periodic metrics logs (#130). See `docs/METRICS.md`.
+- SSH decoy, phase 1 (#22), **off by default** (`[ssh]` table): records the client's identification string and
+  HASSH fingerprint as the new `ssh.handshake` kind (agreed with the SIEM as rev 1), then closes. No SSH
+  cryptography library, no key exchange, no credentials. `session.end` gains `ssh.kexinit_bytes` for SSH
+  sessions. Keep the decoy off until the SIEM supports `ssh.handshake`. See `docs/EVENT_SCHEMA.md`,
+  `docs/SIEM_MAPPING.md` and `docs/PROFILES.md`.
 
 ## 0.2.0 — 2026-12-02 (pre-release)
 

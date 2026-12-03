@@ -17,6 +17,25 @@
     "environments": [
       "production"
     ],
+    "fingerprint_rules": [
+      {
+        "alert_once_per": "(tenant, hassh) per 24 h",
+        "cap": "4096 hassh values per tenant; overflow is counted, never evicted",
+        "category": "deception.ssh.handshake",
+        "count": "distinct sources, indicator aggregated to the prefix lengths in indicator_prefix_len",
+        "environments": [
+          "production"
+        ],
+        "feeds_critical": false,
+        "feeds_high": false,
+        "group_by": "(tenant, data.hassh)",
+        "name": "deception_ssh_hassh_campaign",
+        "requires_verified_signature": true,
+        "severity": "medium",
+        "threshold": 10,
+        "window_secs": 86400
+      }
+    ],
     "indicator_prefix_len": {
       "ipv4": 32,
       "ipv6": 64
@@ -228,6 +247,21 @@
       },
       "device_id": 1988090721,
       "input": "schemas/examples/command.attempt.json"
+    },
+    {
+      "corr_event": {
+        "category": "deception.ssh.handshake",
+        "detail": "{\"decoy\":\"ssh\",\"dst_port\":2222,\"event_id\":\"01a22379-f9b4-7c11-8d2e-3f405162738b\",\"hassh\":\"a4b98140b195dbb880994ff2d43ec8dc\",\"kind\":\"ssh.handshake\",\"profile\":\"openssh-linux\",\"sensor_id\":\"3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93\",\"session_id\":\"01a22379-f95c-710a-8918-45bbf10579c0\",\"src_port\":51234,\"stage\":\"kexinit\",\"tenant\":\"scs\"}",
+        "device_id": 1988090721,
+        "indicator": "203.0.113.7",
+        "machine_ip": "198.51.100.2",
+        "severity": "low",
+        "source": "chimera",
+        "target_user": "",
+        "timestamp_ms": 1795891527500
+      },
+      "device_id": 1988090721,
+      "input": "schemas/examples/ssh.handshake.json"
     }
   ],
   "fields": {
@@ -293,6 +327,13 @@
       "kind": "command.attempt",
       "meaning": "a line that looks like a shell command, sent to a decoy that never runs anything (#103, agreed, field rev 1); off by default on sensors; detail carries context, command number and the truncated / urls_truncated flags when present, never the line or URLs; URLs are shown defanged and never fetched; high only through repeat rules HIGH-A and HIGH-B, never critical, and command highs stay out of the critical escalation feed",
       "severity": "medium"
+    },
+    {
+      "category": "deception.ssh.handshake",
+      "field_rev": 1,
+      "kind": "ssh.handshake",
+      "meaning": "the clear-text start of an SSH connection: client identification string and, at stage kexinit, the HASSH fingerprint (#22 phase 1, agreed, rev 1); SSH decoy only, off by default on sensors; at most one per session; detail carries stage, hassh and the truncation flags when present, never the client's text; medium at most through the fingerprint rule, never high or critical, out of the critical feed and never an input to high rules",
+      "severity": "low"
     }
   ],
   "max_event_severity": "medium",

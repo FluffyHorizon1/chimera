@@ -29,6 +29,7 @@ pub mod server;
 pub mod signing;
 pub mod sink;
 pub mod spool;
+pub mod ssh;
 pub mod telnet;
 #[cfg(test)]
 mod test_fixtures;

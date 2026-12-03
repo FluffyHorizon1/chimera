@@ -1,9 +1,10 @@
 //! Built-in decoy profiles (issue #23): the text a decoy presents, selected by the decoy's `profile` setting.
 //!
 //! Profiles are generic. They imitate a class of device, never a vendor or product, and contain no trademarks.
-//! Explicit settings in the configuration (`telnet.hostname`, `telnet.banner`, `http.server_header`, `http.title`)
-//! always win over the profile. A `profile` name that is not in the catalogue is a custom persona: it is recorded in
-//! events as configured and uses the default profile's text unless the settings above are given.
+//! Explicit settings in the configuration (`telnet.hostname`, `telnet.banner`, `http.server_header`, `http.title`,
+//! `ssh.server_version`) always win over the profile. A `profile` name that is not in the catalogue is a custom
+//! persona: it is recorded in events as configured and uses the default profile's text unless the settings above are
+//! given.
 //!
 //! Profile names, hostnames, banners, titles and server headers pass the same persona checks as configured text
 //! (issue #19): see the tests below.
@@ -35,10 +36,20 @@ pub struct HttpProfile {
     pub title: &'static str,
 }
 
+/// What an SSH decoy presents (#22 phase 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SshProfile {
+    pub name: &'static str,
+    /// The server identification string, without CR LF (RFC 4253 section 4.2).
+    pub server_version: &'static str,
+}
+
 /// Default Telnet profile.
 pub const DEFAULT_TELNET: &str = "generic-router";
 /// Default HTTP profile.
 pub const DEFAULT_HTTP: &str = "generic-router-admin";
+/// Default SSH profile.
+pub const DEFAULT_SSH: &str = "generic-linux-server";
 
 /// The Telnet catalogue. The first entry is the default.
 pub const TELNET: &[TelnetProfile] = &[
@@ -99,6 +110,32 @@ pub const HTTP: &[HttpProfile] = &[
         title: "Printer Status",
     },
 ];
+
+/// The SSH catalogue. The first entry is the default.
+pub const SSH: &[SshProfile] = &[
+    SshProfile {
+        name: DEFAULT_SSH,
+        server_version: "SSH-2.0-sshd",
+    },
+    SshProfile {
+        name: "generic-router",
+        server_version: "SSH-2.0-sshd_embedded",
+    },
+    SshProfile {
+        name: "generic-camera",
+        server_version: "SSH-2.0-ipcam_sshd",
+    },
+];
+
+/// The SSH profile for `name`, or `None` for a custom persona.
+pub fn ssh(name: &str) -> Option<&'static SshProfile> {
+    SSH.iter().find(|p| p.name == name)
+}
+
+/// The profile for `name`, falling back to the default for a custom persona.
+pub fn ssh_or_default(name: &str) -> &'static SshProfile {
+    ssh(name).unwrap_or(&SSH[0])
+}
 
 /// The Telnet profile for `name`, or `None` for a custom persona.
 pub fn telnet(name: &str) -> Option<&'static TelnetProfile> {
@@ -208,6 +245,10 @@ mod tests {
         assert_eq!(h.len(), HTTP.len());
         assert_eq!(TELNET[0].name, DEFAULT_TELNET);
         assert_eq!(HTTP[0].name, DEFAULT_HTTP);
+        let s: HashSet<_> = SSH.iter().map(|p| p.name).collect();
+        assert!(SSH.len() >= 3);
+        assert_eq!(s.len(), SSH.len());
+        assert_eq!(SSH[0].name, DEFAULT_SSH);
     }
 
     #[test]
@@ -223,6 +264,11 @@ mod tests {
         }
         for p in HTTP {
             for text in [p.name, p.server_header, p.title] {
+                assert_generic(text, true);
+            }
+        }
+        for p in SSH {
+            for text in [p.name, p.server_version] {
                 assert_generic(text, true);
             }
         }
@@ -250,6 +296,14 @@ mod tests {
             assert_eq!(cfg.server_header(), p.server_header);
             assert_eq!(cfg.title(), p.title);
         }
+        for p in SSH {
+            let cfg = crate::config::SshConfig {
+                profile: p.name.into(),
+                ..crate::config::SshConfig::default()
+            };
+            cfg.validate().unwrap();
+            assert_eq!(cfg.server_version(), p.server_version);
+        }
     }
 
     #[test]
@@ -257,5 +311,6 @@ mod tests {
         assert_eq!(telnet("lab-persona"), None);
         assert_eq!(telnet_or_default("lab-persona").name, DEFAULT_TELNET);
         assert_eq!(http_or_default("lab-persona").name, DEFAULT_HTTP);
+        assert_eq!(ssh_or_default("lab-persona").name, DEFAULT_SSH);
     }
 }

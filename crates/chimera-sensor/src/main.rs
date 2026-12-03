@@ -14,6 +14,7 @@ use chimera_sensor::metrics::SensorMetrics;
 use chimera_sensor::signing;
 use chimera_sensor::sink::EventSink;
 use chimera_sensor::spool::{HealthSettings, SpoolStats, run_writer_with_health};
+use chimera_sensor::ssh::SshDecoy;
 use chimera_sensor::telnet::TelnetDecoy;
 use clap::{Parser, Subcommand};
 use std::net::SocketAddr;
@@ -522,6 +523,22 @@ async fn run(config: Config, policy: PasswordPolicy) -> Result<()> {
                 config.sensor.tenant.clone(),
                 sensor.clone(),
                 policy.clone(),
+                sink.clone(),
+            )
+            .with_admission(Arc::clone(&admission)),
+        );
+        servers.spawn(decoy.serve(listener, stop_rx.clone()));
+    }
+
+    if let Some(ssh) = config.ssh.clone() {
+        let listener = bind("ssh", ssh.listen).await?;
+        let decoy = Arc::new(
+            SshDecoy::new(
+                ssh,
+                config.sensor.tenant.clone(),
+                sensor.clone(),
+                policy.clone(),
+                config.capture.raw_input_max_bytes,
                 sink.clone(),
             )
             .with_admission(Arc::clone(&admission)),

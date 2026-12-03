@@ -401,6 +401,7 @@ impl<'a> Session<'a> {
             raw_input: raw.finish(),
             telnet: Some(decoder.into_fingerprint()),
             http: None,
+            ssh: None,
             // Filled in by the spool writer (#86).
             events_dropped_oversized: None,
         }));
