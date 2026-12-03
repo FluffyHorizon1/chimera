@@ -1,0 +1,14 @@
+# Build context for packaging/container/Dockerfile: sources only. Never send build output, local configuration,
+# keys, spools or sensor state to the builder.
+.git
+.github
+**/target
+fuzz
+spool
+state
+ship-state
+*.key
+chimera.toml
+chimera-ship.toml
+*.jsonl
+!crates/chimera-event/tests/golden/*.jsonl
