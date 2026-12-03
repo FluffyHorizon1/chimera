@@ -7,6 +7,7 @@ All notable changes to this project are recorded here.
 ### Added
 
 - Debian/Ubuntu package (#44): `packaging/deb/build-deb.sh` (binaries, hardened units, service accounts, examples; never enables a service) and a non-required `Packages` workflow that builds it and installs it in a clean Ubuntu 24.04 container. Workflow artefact only, never published. See `docs/DEPLOYMENT.md`.
+- `docs/SECURITY_REVIEW_CHECKLIST.md`: the internal checklist to work through before each release candidate (#37); outcomes are recorded privately.
 - Non-required `SBOM` workflow (#45): CycloneDX SBOMs for the Linux release binaries on every push to `main`, kept as workflow artefacts. See `docs/RELEASING.md`.
 - Non-required `Draft artefacts` workflow (#46): Linux and Windows release binaries with SHA256SUMS on every push to `main`, kept as workflow artefacts only (never a release). See `docs/RELEASING.md`.
 - Release profile (fat LTO, one codegen unit, unwinding panics, overflow checks, stripped symbols), the git commit in `--version` of both binaries, `tools/reproducible-build.sh`, and a non-required `Reproducible build` workflow that builds twice and compares the binaries (#42). See `docs/RELEASING.md`.
