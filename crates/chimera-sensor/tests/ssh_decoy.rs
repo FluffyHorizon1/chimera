@@ -809,6 +809,7 @@ async fn a_client_offering_only_a_dh_group_gets_no_key_exchange() {
 }
 
 /// A decoy that admits many sessions, for the slot tests.
+#[cfg(target_os = "linux")]
 async fn start_wide() -> Harness {
     start_with(
         SshConfig {
@@ -862,6 +863,7 @@ async fn stall_in_key_exchange(addr: std::net::SocketAddr, src: [u8; 4]) -> TcpS
 }
 
 /// A complete, ordinary login attempt from loopback; returns how long it took.
+#[cfg(target_os = "linux")]
 async fn legitimate_attempt(addr: std::net::SocketAddr) -> Duration {
     let started = std::time::Instant::now();
     let mut c = connect(addr).await;
