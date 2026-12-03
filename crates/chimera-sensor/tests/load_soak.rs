@@ -22,9 +22,10 @@ use std::time::{Duration, Instant};
 use chimera_event::{Environment, Event, SensorInfo};
 use chimera_sensor::admission::{Admission, json_line_len};
 use chimera_sensor::capture::PasswordPolicy;
-use chimera_sensor::config::{LimitsConfig, SpoolConfig, TelnetConfig};
+use chimera_sensor::config::{LimitsConfig, SpoolConfig, SshConfig, TelnetConfig};
 use chimera_sensor::sink::EventSink;
 use chimera_sensor::spool::{SpoolStats, run_writer};
+use chimera_sensor::ssh::SshDecoy;
 use chimera_sensor::telnet::TelnetDecoy;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
@@ -405,6 +406,237 @@ async fn load_and_soak_limits_hold() {
         && a.events_dropped_budget.load(Ordering::Relaxed) == 0
     {
         assert_eq!(missing_ends, 0, "{missing_ends} sessions never ended");
+    }
+
+    // Memory stays bounded: after warm-up (the first quarter), RSS grows by at most 50% plus 32 MiB.
+    let rss: Vec<(u64, u64)> = samples
+        .iter()
+        .filter_map(|(t, r)| r.map(|r| (*t, r)))
+        .collect();
+    if let (Some(warm), Some(last)) = (rss.iter().find(|(t, _)| *t >= secs / 4), rss.last()) {
+        assert!(
+            last.1 <= warm.1 + warm.1 / 2 + 32 * 1024,
+            "RSS grew from {} KiB to {} KiB",
+            warm.1,
+            last.1
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// SSH decoy
+// ---------------------------------------------------------------------------------------------------------------
+
+struct SshClient;
+
+impl russh::client::Handler for SshClient {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        _key: &russh::keys::PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+}
+
+/// One synthetic SSH client: connect from `src`, make one failed password attempt, hang up. Returns whether the
+/// attempt was answered.
+async fn one_ssh_session(src: Ipv4Addr, addr: SocketAddr, n: u64, out: &Outcomes) -> bool {
+    let socket = TcpSocket::new_v4().unwrap();
+    if socket.bind(SocketAddr::new(IpAddr::V4(src), 0)).is_err() {
+        out.connect_errors.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    let Ok(Ok(stream)) = timeout(IO_T, socket.connect(addr)).await else {
+        out.connect_errors.fetch_add(1, Ordering::Relaxed);
+        return false;
+    };
+    let config = Arc::new(russh::client::Config::default());
+    let Ok(Ok(mut handle)) = timeout(
+        IO_T,
+        russh::client::connect_stream(config, stream, SshClient),
+    )
+    .await
+    else {
+        out.refused.fetch_add(1, Ordering::Relaxed);
+        return false;
+    };
+    let answered = matches!(
+        timeout(IO_T, handle.authenticate_password(format!("load{}", n % 97), "not-a-real-password"))
+            .await,
+        Ok(Ok(r)) if !r.success()
+    );
+    if answered {
+        out.logins.fetch_add(1, Ordering::Relaxed);
+    } else {
+        out.refused.fetch_add(1, Ordering::Relaxed);
+    }
+    true
+}
+
+/// The SSH decoy under many short sessions from several sources: concurrent sessions never exceed the decoy's
+/// limit, every started session ends, memory stays bounded and a session is admitted afterwards. Shorter and
+/// smaller than the Telnet run (defaults: 20 s, 24 clients); `CHIMERA_SOAK_SECS` and `CHIMERA_LOAD_CLIENTS`
+/// scale it. Loopback only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "load/soak test: run with --ignored (see docs/TESTING.md)"]
+async fn ssh_load_and_soak_limits_hold() {
+    const SSH_MAX_SESSIONS: usize = 16;
+    let secs = env_u64("CHIMERA_SOAK_SECS", 20);
+    let clients = env_u64("CHIMERA_LOAD_CLIENTS", 24);
+    let sample_every = Duration::from_secs(env_u64("CHIMERA_SOAK_SAMPLE_SECS", 5).max(1));
+
+    let (sink, mut rx) = EventSink::channel(65_536);
+    let limits = LimitsConfig {
+        max_sessions: 64,
+        max_sessions_per_source: 8,
+        connect_burst_per_source: 50,
+        connect_per_minute_per_source: 600,
+        ..LimitsConfig::default()
+    };
+    let admission = Arc::new(Admission::new(&limits));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let decoy = Arc::new(
+        SshDecoy::new(
+            SshConfig {
+                failure_delay_ms: 0,
+                idle_timeout_secs: 5,
+                session_timeout_secs: 20,
+                max_sessions: SSH_MAX_SESSIONS,
+                max_sessions_per_source: DECOY_MAX_PER_SOURCE,
+                ..SshConfig::default()
+            },
+            "test-tenant".into(),
+            sensor(),
+            PasswordPolicy::LengthOnly,
+            4096,
+            sink,
+        )
+        .with_admission(Arc::clone(&admission)),
+    );
+    let (stop, stop_rx) = watch::channel(false);
+    let server = tokio::spawn(Arc::clone(&decoy).serve(listener, stop_rx));
+
+    // Collect the events as they are written, in order (no spool: the limits are what is under test).
+    let collector = tokio::spawn(async move {
+        let mut events: Vec<(&'static str, uuid::Uuid)> = Vec::new();
+        while let Some(e) = rx.recv().await {
+            events.push((e.kind(), e.session_id));
+        }
+        events
+    });
+
+    let out = Arc::new(Outcomes::default());
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let srcs = Arc::new(sources(env_u64("CHIMERA_LOAD_SOURCES", 8)));
+    let mut tasks = Vec::new();
+    for c in 0..clients {
+        let (out, srcs) = (Arc::clone(&out), Arc::clone(&srcs));
+        tasks.push(tokio::spawn(async move {
+            let mut n = c;
+            while Instant::now() < deadline {
+                let src = srcs[usize::try_from(n).unwrap() % srcs.len()];
+                one_ssh_session(src, addr, n, &out).await;
+                n += clients;
+            }
+        }));
+    }
+
+    let started = Instant::now();
+    let mut samples: Vec<(u64, Option<u64>)> = Vec::new();
+    eprintln!("elapsed_s,rss_kib,logins,refused,connect_errors");
+    loop {
+        let rss = rss_kib();
+        let elapsed = started.elapsed().as_secs();
+        eprintln!(
+            "{elapsed},{},{},{},{}",
+            rss.map_or_else(|| "-".into(), |r| r.to_string()),
+            out.logins.load(Ordering::Relaxed),
+            out.refused.load(Ordering::Relaxed),
+            out.connect_errors.load(Ordering::Relaxed),
+        );
+        samples.push((elapsed, rss));
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        tokio::time::sleep(sample_every.min(deadline - now)).await;
+    }
+    for t in tasks {
+        timeout(Duration::from_secs(60), t).await.unwrap().unwrap();
+    }
+
+    // Afterwards a fresh source completes a login: no slot leaked.
+    if cfg!(target_os = "linux") {
+        let after = Outcomes::default();
+        for i in 1..=30u8 {
+            one_ssh_session(Ipv4Addr::new(127, 254, 0, i), addr, 0, &after).await;
+            if after.logins.load(Ordering::Relaxed) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert_eq!(
+            after.logins.load(Ordering::Relaxed),
+            1,
+            "a session is admitted after the load (admission {:?})",
+            admission.stats()
+        );
+    }
+
+    stop.send(true).unwrap();
+    timeout(Duration::from_secs(60), server)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(decoy);
+    let events = timeout(Duration::from_secs(60), collector)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Only sessions with both a start and an end count (the per-source event budget may drop either).
+    let started_ids: HashSet<_> = events
+        .iter()
+        .filter(|(k, _)| *k == "session.start")
+        .map(|(_, s)| *s)
+        .collect();
+    let ended_ids: HashSet<_> = events
+        .iter()
+        .filter(|(k, _)| *k == "session.end")
+        .map(|(_, s)| *s)
+        .collect();
+    let complete: HashSet<_> = started_ids.intersection(&ended_ids).copied().collect();
+    let (mut open, mut peak) = (0usize, 0usize);
+    for (kind, id) in &events {
+        if !complete.contains(id) {
+            continue;
+        }
+        match *kind {
+            "session.start" => {
+                open += 1;
+                peak = peak.max(open);
+            }
+            "session.end" => open = open.saturating_sub(1),
+            _ => {}
+        }
+    }
+    eprintln!(
+        "ssh: peak concurrent completed sessions {peak} (cap {SSH_MAX_SESSIONS}); started {} ended {}; logins {}",
+        started_ids.len(),
+        ended_ids.len(),
+        out.logins.load(Ordering::Relaxed)
+    );
+    assert!(peak <= SSH_MAX_SESSIONS, "peak {peak} > {SSH_MAX_SESSIONS}");
+    assert!(
+        out.logins.load(Ordering::Relaxed) > 0,
+        "no session completed"
+    );
+    let a = admission.stats();
+    if a.events_dropped_budget.load(Ordering::Relaxed) == 0 {
+        assert_eq!(started_ids.len(), ended_ids.len(), "sessions never ended");
     }
 
     // Memory stays bounded: after warm-up (the first quarter), RSS grows by at most 50% plus 32 MiB.
