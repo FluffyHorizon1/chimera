@@ -1,0 +1,75 @@
+name: Draft artefacts
+
+# Builds the release binaries for Linux and Windows and keeps them, with SHA256SUMS, as workflow artefacts (#46): the
+# draft of what a release would contain, for testing. It never creates, edits or publishes a release, never pushes a
+# tag and never publishes to a registry; attaching assets to a release stays with release.yml and the owner (#48).
+# Runs on pushes to main, by hand, and on pull requests that change this workflow (its dry run). Not a required check;
+# it needs only a read token and no secrets.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - .github/workflows/artefacts.yml
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+# Actions are pinned to full commit SHAs (the release tag is in the comment). No build cache: artefacts are always
+# built from a clean tree.
+jobs:
+  build:
+    name: draft artefacts (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            ext: ""
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            ext: .exe
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build release binaries
+        env:
+          # The commit shown by `--version` (#42).
+          CHIMERA_BUILD_COMMIT: ${{ github.sha }}
+        run: cargo build --release --locked --target "${{ matrix.target }}" -p chimera-sensor -p chimera-ship
+      - name: Stage the draft artefacts
+        env:
+          TARGET: ${{ matrix.target }}
+          EXT: ${{ matrix.ext }}
+          SHA: ${{ github.sha }}
+        run: |
+          short=${SHA:0:12}
+          mkdir -p dist
+          for bin in chimera-sensor chimera-ship; do
+            cp "target/$TARGET/release/$bin$EXT" "dist/$bin-$short-$TARGET$EXT"
+          done
+          "dist/chimera-sensor-$short-$TARGET$EXT" --version
+          "dist/chimera-ship-$short-$TARGET$EXT" --version
+          (cd dist && sha256sum -- * > "SHA256SUMS-$TARGET" && cat "SHA256SUMS-$TARGET")
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: draft-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14

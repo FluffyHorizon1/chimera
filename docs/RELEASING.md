@@ -4,6 +4,14 @@
 once it exists. It never creates, edits or publishes a release, never pushes a tag and never publishes to a registry.
 A maintainer pushes the tag and publishes the release; the workflow only builds and uploads assets.
 
+## Draft artefacts (every push to `main`)
+
+`.github/workflows/artefacts.yml` (#46, not a required check) builds the same Linux and Windows release binaries on
+every push to `main`, by hand (`workflow_dispatch`), and on pull requests that change the workflow (its dry run). It
+keeps them as **workflow artefacts only** (`draft-<target>`, 14 days), named `<binary>-<commit12>-<target>[.exe]`,
+with `SHA256SUMS-<target>`. It never creates, edits or publishes a release, pushes no tag, publishes to no registry,
+and uses only a read token. Download them from the run's summary page to test a build before any release.
+
 ## Triggers
 
 Per the SCS CI & Security Standard v1.0 (§8.2), the workflow runs only on a tag or by hand, never on a push to `main`
