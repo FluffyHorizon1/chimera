@@ -110,6 +110,21 @@ health view and never mapped, alerted on, correlated or partially parsed. In ord
 
 - The condition uses `password.length`, which is present in every password mode, so the result does not depend on
   how the sensor captures passwords.
+
+`auth.attempt` `method` values (additive: the SIEM accepts any method string of 1–128 characters, and a value it
+does not know maps like any other `auth.attempt`, at `medium`):
+
+| `method` | Decoy | Meaning |
+| --- | --- | --- |
+| `telnet_login` | `telnet` | A login and password pair at the Telnet prompt |
+| `http_form` | `http` | Credential fields in a form or query |
+| `http_basic` | `http` | `Authorization: Basic` |
+| `ssh_password` | `ssh` | The SSH "password" method (#22 phase 2) |
+| `ssh_keyboard_interactive` | `ssh` | One SSH keyboard-interactive round: one prompt, the first response captured (#22 phase 2) |
+
+The two SSH values were agreed as additive method values with no wire revision (`SSH_AUTH_FIELD_REV` in
+`chimera-event` is internal only). They map exactly like the other methods (`medium`; `high` only through the repeat
+rules), with the same capture key, so an SSH password correlates with the same password at the other decoys.
 - The SIEM may still raise a single `http.request` with its own content rules (for example its Sigma
   rules), **at most to `medium`**.
 - New kinds are additive (EVENT_SCHEMA.md). A kind the SIEM does not know (`unknown_kind`) and fields outside
@@ -185,11 +200,11 @@ kind or a new schema version. Only the SSH decoy (`sensor.decoy` `ssh`) emits it
 SIEM rejects a second one per `tenant`, `sensor_id`, `session_id` and kind). A single event maps to category
 `deception.ssh.handshake` at `low`.
 
-**Rollout.** The SSH decoy is **off by default** (it runs only when an `[ssh]` table is configured) and is phase 1
-only: it reads the client's clear-text identification string and key exchange offer, sends its own, and closes. It
-uses no SSH cryptography library, completes no key exchange and receives no credentials. Current SIEM ingest
-rejects a `session.end` with an `ssh` member, so the SSH decoy must not be enabled by default until SIEM support
-ships. (`command.attempt` likewise stays off by default until the SIEM supports it.)
+**Rollout.** The SSH decoy is **off by default** (it runs only when an `[ssh]` table is configured). Phase 1 reads
+the client's clear-text identification string and key exchange offer; phase 2 (#22, agreed) completes the key
+exchange and records password and keyboard-interactive attempts as `auth.attempt` and publickey offers in
+`session.end` `data.ssh` rev 2 (below). Current SIEM ingest rejects a `session.end` with an `ssh` member, so the SSH
+decoy must not be enabled by default until SIEM support ships. (`command.attempt` likewise stays off by default until the SIEM supports it.)
 
 SIEM strict parse (rev 1):
 
@@ -207,9 +222,16 @@ SIEM strict parse (rev 1):
 - `server_host_key_algorithms` is optional, only at stage `kexinit`: ASCII without spaces, at most 1024 bytes.
 - `client_version_truncated`, `hassh_algorithms_truncated` and `server_host_key_algorithms_truncated` are `true` or
   omitted, never `false`, and only alongside their field.
-- `session.end` `data.ssh` is a closed object `{"kexinit_bytes": n}`, only for `sensor.decoy` `ssh`: `n` is a JSON
-  integer from 1 to 2^32−1 (bytes of the client's key exchange packet the decoy read). Absent means 0; an explicit
-  0 fails parse.
+- `session.end` `data.ssh` is a closed object, only for `sensor.decoy` `ssh`. Rev 1: `{"kexinit_bytes": n}`, `n` a
+  JSON integer from 1 to 2^32−1 (bytes of the client's key exchange packet the decoy read); absent means 0, an
+  explicit 0 fails parse. **Rev 2** (#22 phase 2, agreed) keeps `kexinit_bytes` and adds three optional members:
+  `publickey_offers` (JSON integer 1 to 2^32−1, saturating; absent means 0), `publickey_sha256` (1 to 8 distinct
+  values, each 64 lowercase hex: SHA-256 of the raw public key blob; sorted; only beside `publickey_offers`) and
+  `publickey_sha256_truncated` (`true` or omitted; only beside 8 values). A publickey offer is never an
+  `auth.attempt`, never `success = true` and never raises severity; `session.end` stays `low`.
+- SSH `auth.attempt` (phase 2): `method` `ssh_password` or `ssh_keyboard_interactive` (see the method table above),
+  `success` always false; mapping `medium` as for every `auth.attempt`. `session.end` `raw_input` is always empty for
+  SSH.
 
 `client_version` is attacker text: stored and searchable, always escaped, and never placed in `detail` or in SIEM
 log lines.
@@ -387,7 +409,7 @@ the counters (`suppressed`, `events_dropped`, `events_dropped_oversized`, `durat
 `raw_input.key_id`, `telnet.options`, `http.request` `method`, `target`, `version`, `status` and header **names**,
 `body.declared_length`, `command.attempt` `context`, `command`, `truncated` and `urls_truncated`,
 `ssh.handshake` `stage`, `hassh`, `hassh_algorithms`, `server_host_key_algorithms` and the truncation flags,
-`session.end` `ssh.kexinit_bytes`, and `sig.key_id` with the SIEM's signature state. `command.attempt` `line` may be stored and searched
+`session.end` `ssh.kexinit_bytes`, `ssh.publickey_offers` and `ssh.publickey_sha256` (rev 2), and `sig.key_id` with the SIEM's signature state. `command.attempt` `line` may be stored and searched
 by analysts (always escaped) but is not placed in `detail` or in log lines. `urls` may be stored
 after stripping and shown only as defanged text, never as links, and are not placed in `detail`.
 

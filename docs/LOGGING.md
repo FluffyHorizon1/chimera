@@ -48,6 +48,7 @@ Every log event about a decoy session carries the same three fields:
 | `telnet: command attempt` | `command` (count in the session), `urls` (count) |
 | `http: request` | `request` (count in the session), `method`, `path`, `status` |
 | `ssh: handshake` | `stage`, `hassh` |
+| `ssh: login attempt` | `attempt`, `method` (`ssh_password` or `ssh_keyboard_interactive`), `username` |
 
 Other sensor log events use `decoy` for the decoy they concern (for example `decoy listening`, `accept failed` and
 `connection rejected`, which also has `src`). Spool warnings name the event's `kind` and `session_id`, never its

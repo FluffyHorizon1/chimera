@@ -1,4 +1,4 @@
-//! End-to-end tests of the SSH decoy, phase 1 (#22), over loopback. All traffic here is synthetic and local.
+//! End-to-end tests of the SSH decoy (#22 phases 1 and 2), over loopback. All traffic here is synthetic and local.
 
 // Test helpers outside `#[test]` functions are not covered by clippy's allow-unwrap-in-tests.
 #![allow(clippy::unwrap_used)]
@@ -8,11 +8,16 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chimera_event::{EndReason, Environment, Event, EventBody, SensorInfo, SshHandshake, SshStage};
+use chimera_event::{
+    AuthAttempt, EndReason, Environment, Event, EventBody, PasswordMode, SensorInfo, SshHandshake,
+    SshStage,
+};
 use chimera_sensor::capture::PasswordPolicy;
 use chimera_sensor::config::SshConfig;
 use chimera_sensor::sink::EventSink;
 use chimera_sensor::ssh::SshDecoy;
+use russh::client::KeyboardInteractiveAuthResponse;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
@@ -144,13 +149,11 @@ fn end(events: &[Event]) -> &chimera_event::SessionEnd {
         .unwrap()
 }
 
-/// Read the decoy's identification line and the start of its key exchange offer.
+/// Read the decoy's identification line.
 async fn read_server_hello(s: &mut TcpStream) -> Vec<u8> {
     let mut seen = Vec::new();
     let mut buf = [0u8; 2048];
-    while !(seen.contains(&b'\n')
-        && seen.len() > seen.iter().position(|&b| b == b'\n').unwrap() + 6)
-    {
+    while !seen.contains(&b'\n') {
         let n = timeout(T, s.read(&mut buf)).await.unwrap().unwrap();
         assert!(n > 0, "decoy closed early");
         seen.extend_from_slice(&buf[..n]);
@@ -158,23 +161,48 @@ async fn read_server_hello(s: &mut TcpStream) -> Vec<u8> {
     seen
 }
 
+fn fast() -> SshConfig {
+    SshConfig {
+        failure_delay_ms: 0,
+        ..SshConfig::default()
+    }
+}
+
+/// Every event passes the published schema and the reader's envelope rules.
+fn validate(events: &[Event]) {
+    Validator::new().check_all(events);
+    for e in events {
+        let line = serde_json::to_string(e).unwrap();
+        Event::from_json(&line).unwrap_or_else(|err| panic!("{err}: {line}"));
+    }
+}
+
+fn attempts(events: &[Event]) -> Vec<&AuthAttempt> {
+    events
+        .iter()
+        .filter_map(|e| match &e.body {
+            EventBody::AuthAttempt(a) => Some(a),
+            _ => None,
+        })
+        .collect()
+}
+
 #[tokio::test]
-async fn records_version_and_hassh_then_closes() {
-    let mut h = start(SshConfig::default()).await;
+async fn records_version_and_hassh_from_the_clear_text_offer() {
+    let mut h = start(fast()).await;
     let mut s = TcpStream::connect(h.addr).await.unwrap();
     let hello = read_server_hello(&mut s).await;
     assert!(hello.starts_with(b"SSH-2.0-sshd\r\n"), "{hello:?}");
-    // The decoy's KEXINIT follows (message number 20 after length and padding length).
-    assert_eq!(hello[14 + 5], 20);
     let packet = kexinit_packet(LISTS);
     s.write_all(b"SSH-2.0-Synthetic_1.0\r\n").await.unwrap();
     s.write_all(&packet).await.unwrap();
-    // The decoy closes after the offer: it never continues the key exchange.
+    // The client gives up before the key exchange.
+    s.shutdown().await.unwrap();
     let mut rest = Vec::new();
-    timeout(T, s.read_to_end(&mut rest)).await.unwrap().unwrap();
+    let _ = timeout(T, s.read_to_end(&mut rest)).await.unwrap();
     let events = h.session().await;
     h.stop().await;
-    Validator::new().check_all(&events);
+    validate(&events);
     let kinds: Vec<_> = events.iter().map(Event::kind).collect();
     assert_eq!(kinds, ["session.start", "ssh.handshake", "session.end"]);
     for e in &events {
@@ -200,20 +228,27 @@ async fn records_version_and_hassh_then_closes() {
         Some("ssh-ed25519,rsa-sha2-256")
     );
     let end = end(&events);
-    assert_eq!(end.reason, EndReason::ProtocolError);
-    assert_eq!(end.auth_attempts, 0);
-    assert_eq!(
-        end.ssh.map(|s| s.kexinit_bytes.get()),
-        Some(packet.len() as u32)
+    assert!(
+        matches!(
+            end.reason,
+            EndReason::ClientClosed | EndReason::ProtocolError
+        ),
+        "{:?}",
+        end.reason
     );
+    assert_eq!(end.auth_attempts, 0);
+    let ssh = end.ssh.as_ref().unwrap();
+    assert_eq!(ssh.kexinit_bytes.get(), packet.len() as u32);
+    assert!(ssh.publickey_offers.is_none() && ssh.publickey_sha256.is_none());
     assert!(end.telnet.is_none() && end.http.is_none());
-    // Keyed mode: no raw bytes stored.
-    assert!(end.raw_input.b64.is_empty());
+    // Never any raw bytes or hash for SSH.
+    assert!(end.raw_input.b64.is_empty() && end.raw_input.captured_bytes == 0);
+    assert!(end.raw_input.hmac_sha256.is_none() && end.raw_input.sha256.is_empty());
 }
 
 #[tokio::test]
 async fn version_only_sessions_record_stage_version_and_no_ssh_summary() {
-    let mut h = start(SshConfig::default()).await;
+    let mut h = start(fast()).await;
     let mut s = TcpStream::connect(h.addr).await.unwrap();
     read_server_hello(&mut s).await;
     // Controls and a bidi override in the version are replaced; the client then hangs up.
@@ -223,20 +258,27 @@ async fn version_only_sessions_record_stage_version_and_no_ssh_summary() {
     s.shutdown().await.unwrap();
     let events = h.session().await;
     h.stop().await;
-    Validator::new().check_all(&events);
+    validate(&events);
     let hs = handshakes(&events);
     assert_eq!(hs.len(), 1);
     assert_eq!(hs[0].stage, SshStage::Version);
     assert_eq!(hs[0].client_version, "SSH-2.0-Go\u{fffd}x\u{fffd}[2J");
     assert!(hs[0].hassh.is_none());
     let end = end(&events);
-    assert_eq!(end.reason, EndReason::ClientClosed);
+    assert!(
+        matches!(
+            end.reason,
+            EndReason::ClientClosed | EndReason::ProtocolError
+        ),
+        "{:?}",
+        end.reason
+    );
     assert!(end.ssh.is_none(), "absent means 0");
 }
 
 #[tokio::test]
 async fn non_ssh_clients_get_no_handshake_event() {
-    let mut h = start(SshConfig::default()).await;
+    let mut h = start(fast()).await;
     for probe in [
         b"GET / HTTP/1.1\r\nHost: x\r\n\r\n".as_slice(),
         b"\x16\x03\x01\x00\xa5",
@@ -244,17 +286,19 @@ async fn non_ssh_clients_get_no_handshake_event() {
     ] {
         let mut s = TcpStream::connect(h.addr).await.unwrap();
         s.write_all(probe).await.unwrap();
+        s.shutdown().await.unwrap();
         let events = h.session().await;
+        validate(&events);
         assert!(handshakes(&events).is_empty(), "{probe:?}");
-        assert_eq!(end(&events).reason, EndReason::ProtocolError);
         assert!(end(&events).ssh.is_none());
+        assert_ne!(end(&events).reason, EndReason::MaxAttempts);
     }
     h.stop().await;
 }
 
 #[tokio::test]
-async fn a_long_version_is_cut_and_flagged_and_a_bad_offer_keeps_stage_version() {
-    let mut h = start(SshConfig::default()).await;
+async fn a_long_version_is_cut_and_flagged() {
+    let mut h = start(fast()).await;
     let mut s = TcpStream::connect(h.addr).await.unwrap();
     read_server_hello(&mut s).await;
     let long = format!("SSH-2.0-{}\r\n", "v".repeat(600));
@@ -262,21 +306,17 @@ async fn a_long_version_is_cut_and_flagged_and_a_bad_offer_keeps_stage_version()
     // A packet that is not a KEXINIT.
     let mut packet = kexinit_packet(LISTS);
     packet[5] = 21;
-    s.write_all(&packet).await.unwrap();
+    let _ = s.write_all(&packet).await;
+    let _ = s.shutdown().await;
     let events = h.session().await;
     h.stop().await;
-    Validator::new().check_all(&events);
+    validate(&events);
     let hs = handshakes(&events);
     assert_eq!(hs.len(), 1);
     assert_eq!(hs[0].stage, SshStage::Version);
     assert_eq!(hs[0].client_version.len(), 255);
     assert!(hs[0].client_version_truncated);
-    let end = end(&events);
-    assert_eq!(end.reason, EndReason::ProtocolError);
-    assert_eq!(
-        end.ssh.map(|s| s.kexinit_bytes.get()),
-        Some(packet.len() as u32)
-    );
+    assert_eq!(attempts(&events).len(), 0);
 }
 
 #[tokio::test]
@@ -284,7 +324,7 @@ async fn sessions_are_bounded_in_time_and_bytes() {
     // Idle: the client sends half a version line and waits.
     let mut h = start(SshConfig {
         idle_timeout_secs: 1,
-        ..SshConfig::default()
+        ..fast()
     })
     .await;
     let mut s = TcpStream::connect(h.addr).await.unwrap();
@@ -298,7 +338,7 @@ async fn sessions_are_bounded_in_time_and_bytes() {
     // Bytes: a KEXINIT that announces more than the session may read.
     let mut h = start(SshConfig {
         max_session_bytes: 512,
-        ..SshConfig::default()
+        ..fast()
     })
     .await;
     let mut s = TcpStream::connect(h.addr).await.unwrap();
@@ -308,19 +348,21 @@ async fn sessions_are_bounded_in_time_and_bytes() {
     let _ = s.write_all(&packet).await;
     let events = h.session().await;
     h.stop().await;
+    validate(&events);
     let end = end(&events);
     assert_eq!(end.reason, EndReason::ByteLimit);
-    assert!(end.raw_input.total_bytes <= 512);
+    assert!(end.bytes_in <= 512);
+    assert_eq!(end.raw_input.total_bytes, end.bytes_in);
     assert_eq!(handshakes(&events)[0].stage, SshStage::Version);
 }
 
 #[tokio::test]
-async fn plain_mode_keeps_raw_bytes_like_the_other_decoys() {
+async fn plain_mode_keeps_no_raw_bytes_for_ssh() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (sink, mut events) = EventSink::channel(64);
     let decoy = Arc::new(SshDecoy::new(
-        SshConfig::default(),
+        fast(),
         TENANT.into(),
         sensor(),
         PasswordPolicy::Plain,
@@ -343,7 +385,225 @@ async fn plain_mode_keeps_raw_bytes_like_the_other_decoys() {
     }
     stop.send(true).unwrap();
     timeout(T, server).await.unwrap().unwrap();
-    assert_eq!(end(&got).raw_input.b64, "U1NILTIuMC1wDQo=");
+    let raw = &end(&got).raw_input;
+    assert!(raw.b64.is_empty() && raw.captured_bytes == 0 && raw.sha256.is_empty());
+    assert_eq!(raw.total_bytes, 11);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 2: credentials over a real SSH client (russh), all synthetic and local.
+// ---------------------------------------------------------------------------------------------------------------
+
+struct Client;
+
+impl russh::client::Handler for Client {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        _key: &russh::keys::PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+}
+
+async fn connect(addr: std::net::SocketAddr) -> russh::client::Handle<Client> {
+    let config = Arc::new(russh::client::Config::default());
+    timeout(T, russh::client::connect(config, addr, Client))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// "pässwörd" (10 UTF-8 bytes) under the TEST-ONLY key: the same HMAC as the Telnet decoy's test, so SSH passwords
+/// correlate with the other decoys' under one key_id.
+const PASSWORD: &str = "pässwörd";
+const PASSWORD_HMAC: &str = "c2d786a6125fad443fe25e59a477ece9ba1ba167b354453317f7ebf36c216f7a";
+
+#[tokio::test]
+async fn password_attempts_are_recorded_refused_and_limited() {
+    let mut h = start(fast()).await;
+    let mut c = connect(h.addr).await;
+    for i in 0..3 {
+        let r = c.authenticate_password("root", PASSWORD).await;
+        match r {
+            Ok(r) => assert!(!r.success(), "attempt {i} succeeded"),
+            // The third attempt ends the session.
+            Err(_) => assert_eq!(i, 2),
+        }
+    }
+    let events = h.session().await;
+    h.stop().await;
+    validate(&events);
+    let kinds: Vec<_> = events.iter().map(Event::kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            "session.start",
+            "ssh.handshake",
+            "auth.attempt",
+            "auth.attempt",
+            "auth.attempt",
+            "session.end"
+        ]
+    );
+    assert_eq!(handshakes(&events)[0].stage, SshStage::Kexinit);
+    for (i, a) in attempts(&events).into_iter().enumerate() {
+        assert_eq!(a.attempt, i as u32 + 1);
+        assert_eq!(a.method, "ssh_password");
+        assert_eq!(a.username.text, "root");
+        assert!(!a.success);
+        assert_eq!(a.password.mode, PasswordMode::HmacSha256);
+        assert_eq!(a.password.length, 10);
+        assert_eq!(a.password.key_id.as_deref(), Some(common::TEST_ONLY_KEY_ID));
+        assert_eq!(a.password.hmac_sha256.as_deref(), Some(PASSWORD_HMAC));
+        assert!(a.password.value.is_none());
+    }
+    let end = end(&events);
+    assert_eq!(end.reason, EndReason::MaxAttempts);
+    assert_eq!(end.auth_attempts, 3);
+    assert!(end.raw_input.b64.is_empty() && end.raw_input.hmac_sha256.is_none());
+    assert!(end.ssh.as_ref().unwrap().publickey_offers.is_none());
+    // No password ever appears in clear in the events.
+    assert!(!common::json_lines(&events).contains("pässwörd"));
+}
+
+#[tokio::test]
+async fn keyboard_interactive_rounds_capture_the_first_response_and_share_the_budget() {
+    let mut h = start(SshConfig {
+        max_attempts: 2,
+        ..fast()
+    })
+    .await;
+    let mut c = connect(h.addr).await;
+    let r = c
+        .authenticate_keyboard_interactive_start("admin", None::<String>)
+        .await
+        .unwrap();
+    match r {
+        KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+            assert_eq!(prompts.len(), 1, "exactly one prompt per round");
+            assert_eq!(prompts[0].prompt, "Password: ");
+            assert!(!prompts[0].echo);
+        }
+        other => panic!("{other:?}"),
+    }
+    // A second response is ignored (no field records it).
+    let r = c
+        .authenticate_keyboard_interactive_respond(vec![PASSWORD.into(), "ignored-extra".into()])
+        .await
+        .unwrap();
+    assert!(
+        matches!(r, KeyboardInteractiveAuthResponse::Failure { .. }),
+        "{r:?}"
+    );
+    // A password attempt uses the second (last) of the shared attempts.
+    let _ = c.authenticate_password("admin", "x").await;
+    let events = h.session().await;
+    h.stop().await;
+    validate(&events);
+    let a = attempts(&events);
+    assert_eq!(a.len(), 2);
+    assert_eq!(a[0].method, "ssh_keyboard_interactive");
+    assert_eq!(a[0].attempt, 1);
+    assert_eq!(a[0].username.text, "admin");
+    assert_eq!(a[0].password.length, 10);
+    assert_eq!(a[0].password.hmac_sha256.as_deref(), Some(PASSWORD_HMAC));
+    assert_eq!(a[1].method, "ssh_password");
+    assert_eq!(a[1].attempt, 2);
+    assert_eq!(a[1].password.length, 1);
+    assert!(!common::json_lines(&events).contains("ignored-extra"));
+    let end = end(&events);
+    assert_eq!(end.reason, EndReason::MaxAttempts);
+    assert_eq!(end.auth_attempts, 2);
+}
+
+#[tokio::test]
+async fn publickey_offers_are_counted_with_distinct_fingerprints_and_never_succeed() {
+    let mut h = start(fast()).await;
+    let mut c = connect(h.addr).await;
+    let keys: Vec<_> = (0..10)
+        .map(|_| chimera_sensor::ssh_host_key::ephemeral().unwrap())
+        .collect();
+    let fingerprint = |k: &russh::keys::PrivateKey| -> String {
+        let blob = k.public_key().to_bytes().unwrap();
+        Sha256::digest(&blob)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    // The first key twice, then nine more distinct keys: 11 offers, 10 distinct keys.
+    for k in std::iter::once(&keys[0]).chain(&keys) {
+        let key = russh::keys::PrivateKeyWithHashAlg::new(Arc::new(k.clone()), None);
+        let r = c.authenticate_publickey("deploy", key).await.unwrap();
+        assert!(!r.success());
+    }
+    c.disconnect(russh::Disconnect::ByApplication, "", "")
+        .await
+        .unwrap();
+    let events = h.session().await;
+    h.stop().await;
+    validate(&events);
+    assert!(
+        attempts(&events).is_empty(),
+        "a publickey offer is never an auth.attempt"
+    );
+    let end = end(&events);
+    assert_eq!(end.auth_attempts, 0);
+    let ssh = end.ssh.as_ref().unwrap();
+    assert_eq!(ssh.publickey_offers.map(|n| n.get()), Some(11));
+    let listed = ssh.publickey_sha256.as_ref().unwrap();
+    // The first 8 distinct keys seen, sorted; the other two only set the flag.
+    let mut want: Vec<String> = keys[..8].iter().map(fingerprint).collect();
+    want.sort();
+    assert_eq!(listed, &want);
+    assert!(ssh.publickey_sha256_truncated);
+}
+
+#[tokio::test]
+async fn the_persistent_host_key_is_presented() {
+    let dir = tempfile::tempdir().unwrap();
+    let (key, _) = chimera_sensor::ssh_host_key::load_or_create(dir.path()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (sink, _events) = EventSink::channel(64);
+    let decoy = Arc::new(
+        SshDecoy::new(fast(), TENANT.into(), sensor(), keyed(), 4096, sink)
+            .with_host_key(key.clone()),
+    );
+    let (stop, stop_rx) = watch::channel(false);
+    let server = tokio::spawn(decoy.serve(listener, stop_rx));
+
+    struct Expect(russh::keys::PublicKey, Arc<std::sync::Mutex<bool>>);
+    impl russh::client::Handler for Expect {
+        type Error = russh::Error;
+        async fn check_server_key(
+            &mut self,
+            key: &russh::keys::PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            *self.1.lock().unwrap() = matches!(
+                key,
+                russh::keys::PublicKeyOrCertificate::PublicKey { key, .. } if *key == self.0
+            );
+            Ok(true)
+        }
+    }
+    let seen = Arc::new(std::sync::Mutex::new(false));
+    let c = timeout(
+        T,
+        russh::client::connect(
+            Arc::new(russh::client::Config::default()),
+            addr,
+            Expect(key.public_key().clone(), Arc::clone(&seen)),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(*seen.lock().unwrap());
+    drop(c);
+    stop.send(true).unwrap();
+    timeout(T, server).await.unwrap().unwrap();
 }
 
 #[test]
@@ -389,6 +649,11 @@ fn server_version_rules() {
     assert!(parse(&long).is_err());
     assert!(parse("listen = \"0.0.0.0:22\"\n").is_err(), "needs expose");
     assert!(parse("max_session_bytes = 10\n").is_err());
+    assert!(parse("max_attempts = 0\n").is_err());
+    assert!(parse("max_attempts = 11\n").is_err());
+    assert!(parse("failure_delay_ms = 10001\n").is_err());
+    let c = parse("max_attempts = 10\nfailure_delay_ms = 0\n").unwrap();
+    assert_eq!(c.ssh.unwrap().max_attempts, 10);
     // Distinct listen addresses across decoys.
     assert!(
         chimera_sensor::config::Config::parse(&format!(

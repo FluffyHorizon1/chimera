@@ -1,29 +1,47 @@
-//! Low-interaction SSH decoy, phase 1 (#22; `ssh.handshake` agreed with the SIEM as rev 1).
+//! Low-interaction SSH decoy (#22). Phase 1 (`ssh.handshake`, agreed rev 1) and phase 2 (credentials, agreed with the
+//! SIEM): off by default (`[ssh]` table absent).
 //!
-//! It sends its identification string and its key exchange offer (`SSH_MSG_KEXINIT`), reads the client's
-//! identification string and key exchange offer, both sent in clear before any key exchange, records them as one
-//! `ssh.handshake` (the client version and its HASSH fingerprint), and closes. It uses no SSH cryptography library,
-//! completes no key exchange, receives no credentials, never echoes attacker input, executes nothing and opens no
-//! outbound connections. Every session is bounded in time and bytes. Off by default (`[ssh]` table absent).
+//! The decoy speaks SSH through `russh` with its own host key: key exchange, then the authentication protocol, where
+//! every request is recorded and refused. Nothing ever authenticates, so no channel, shell or command exists.
+//!
+//! - The client's identification string and key exchange offer (sent in clear) give one `ssh.handshake` (client
+//!   version and HASSH fingerprint), decoded from the stream on its way in.
+//! - Each "password" request, and each keyboard-interactive round (exactly one prompt; the first response only), is
+//!   one `auth.attempt` (`ssh_password`, `ssh_keyboard_interactive`), captured under the same password policy and
+//!   key as the other decoys. They share `ssh.max_attempts`; then the session ends with `max_attempts`.
+//! - "publickey" offers are counted, with up to 8 distinct key fingerprints, in `session.end` `data.ssh` (rev 2).
+//!   They are never an `auth.attempt` and never succeed.
+//! - `session.end` `raw_input` is always empty: the stream is encrypted and, decrypted, carries passwords.
+//!
+//! It never echoes attacker input, executes nothing and opens no outbound connections. Every session is bounded in
+//! time and bytes.
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll};
+use std::time::Duration;
 
 use chimera_event::{
-    EndReason, Endpoint, EventBody, MAX_SSH_CLIENT_VERSION_BYTES, MAX_SSH_HASSH_ALGORITHMS_BYTES,
-    MAX_SSH_HOST_KEY_ALGORITHMS_BYTES, SensorInfo, SessionEnd, SessionStart, SshHandshake,
-    SshStage, SshSummary, Transport, ssh_version_char_replaced,
+    AuthAttempt, EndReason, Endpoint, EventBody, MAX_SSH_CLIENT_VERSION_BYTES,
+    MAX_SSH_HASSH_ALGORITHMS_BYTES, MAX_SSH_HOST_KEY_ALGORITHMS_BYTES, MAX_SSH_PUBLICKEY_SHA256,
+    RawCapture, SSH_KEYBOARD_INTERACTIVE_METHOD, SSH_PASSWORD_METHOD, SensorInfo, SessionEnd,
+    SessionStart, SshHandshake, SshStage, SshSummary, Transport, ssh_version_char_replaced,
 };
 use md5::{Digest, Md5};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use russh::keys::PrivateKey;
+use russh::server::{Auth, Handler, PublicKeyOffer, Response};
+use russh::{MethodKind, MethodSet};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::admission::Admission;
-use crate::capture::{PasswordPolicy, RawRecorder};
+use crate::capture::{self, PasswordPolicy};
 use crate::config::SshConfig;
-use crate::server::{self, Common, Decoy, io_end_reason, stopped, write_bounded};
+use crate::server::{self, Common, Decoy, io_end_reason, stopped};
 use crate::sink::EventSink;
 
 /// Longest client identification line read, in bytes, before the decoy gives up on it (RFC 4253 allows 255 with
@@ -33,20 +51,6 @@ pub const MAX_VERSION_LINE_BYTES: usize = 8 * 1024;
 pub const MAX_KEXINIT_PACKET_BYTES: usize = 32 * 1024;
 /// `SSH_MSG_KEXINIT` (RFC 4253 section 7.1).
 const MSG_KEXINIT: u8 = 20;
-
-/// Algorithm lists the decoy offers (names of algorithms, not of any product).
-const SERVER_LISTS: [&str; 10] = [
-    "curve25519-sha256,ecdh-sha2-nistp256,diffie-hellman-group14-sha256",
-    "ssh-ed25519,rsa-sha2-512,rsa-sha2-256",
-    "aes128-ctr,aes192-ctr,aes256-ctr",
-    "aes128-ctr,aes192-ctr,aes256-ctr",
-    "hmac-sha2-256,hmac-sha2-512",
-    "hmac-sha2-256,hmac-sha2-512",
-    "none",
-    "none",
-    "",
-    "",
-];
 
 // ---------------------------------------------------------------------------------------------------------------
 // Protocol decoding (pure, bounded)
@@ -165,39 +169,6 @@ pub fn handshake(version: &(String, bool), kexinit: Option<&Kexinit>) -> SshHand
     h
 }
 
-/// The decoy's own `SSH_MSG_KEXINIT` as an unencrypted binary packet (RFC 4253 section 6), with a random cookie and
-/// random padding.
-pub fn server_kexinit_packet() -> Vec<u8> {
-    let mut payload = vec![MSG_KEXINIT];
-    let mut cookie = [0u8; 16];
-    fill_random(&mut cookie);
-    payload.extend_from_slice(&cookie);
-    for list in SERVER_LISTS {
-        payload.extend_from_slice(&(list.len() as u32).to_be_bytes());
-        payload.extend_from_slice(list.as_bytes());
-    }
-    payload.push(0); // first_kex_packet_follows
-    payload.extend_from_slice(&[0; 4]); // reserved
-    // packet_length (4) + padding_length (1) + payload + padding is a multiple of 8, with at least 4 bytes of padding.
-    let mut padding = 8 - (5 + payload.len()) % 8;
-    if padding < 4 {
-        padding += 8;
-    }
-    let mut packet = Vec::with_capacity(5 + payload.len() + padding);
-    packet.extend_from_slice(&((1 + payload.len() + padding) as u32).to_be_bytes());
-    packet.push(padding as u8);
-    packet.extend_from_slice(&payload);
-    let mut pad = vec![0u8; padding];
-    fill_random(&mut pad);
-    packet.extend_from_slice(&pad);
-    packet
-}
-
-fn fill_random(buf: &mut [u8]) {
-    // Not secret: a cookie and padding only. If the OS refuses, they stay zero (still a valid packet).
-    let _ = getrandom::fill(buf);
-}
-
 /// What the client has sent so far, decoded incrementally from its byte stream.
 #[derive(Debug, Default)]
 pub struct ClientDecoder {
@@ -278,23 +249,35 @@ impl ClientDecoder {
 // Server
 // ---------------------------------------------------------------------------------------------------------------
 
+/// Most authentication requests of any method in one session (russh's own limit), so that a client cannot spin on
+/// publickey offers. Credential attempts are limited separately by `ssh.max_attempts`.
+const MAX_AUTH_REQUESTS: usize = 64;
+/// Bytes of a user name or password kept (RFC 4252 allows more; the rest is counted in `length` and flagged).
+pub const MAX_CREDENTIAL_BYTES: usize = 256;
+/// The single keyboard-interactive prompt.
+const KI_PROMPT: &str = "Password: ";
+/// Largest single read from the client.
+const READ_CHUNK: usize = 16 * 1024;
+
 /// Everything an SSH session needs. Shared by all sessions of one listener.
 pub struct SshDecoy {
     pub config: SshConfig,
     pub policy: PasswordPolicy,
-    pub raw_input_max_bytes: usize,
-    /// The identification line sent first, with CR LF.
-    server_version_line: Vec<u8>,
+    russh: Arc<russh::server::Config>,
     common: Common,
 }
 
 impl SshDecoy {
+    /// A decoy with an in-memory host key (see [`SshDecoy::with_host_key`] for the persistent one).
+    ///
+    /// # Panics
+    /// If the operating system's random number generator fails.
     pub fn new(
         config: SshConfig,
         tenant: String,
         mut sensor: SensorInfo,
         policy: PasswordPolicy,
-        raw_input_max_bytes: usize,
+        _raw_input_max_bytes: usize,
         sink: EventSink,
     ) -> Self {
         chimera_event::SSH_DECOY.clone_into(&mut sensor.decoy);
@@ -306,14 +289,21 @@ impl SshDecoy {
             config.max_sessions,
             config.max_sessions_per_source,
         );
-        let server_version_line = format!("{}\r\n", config.server_version()).into_bytes();
+        #[allow(clippy::expect_used)]
+        let key = crate::ssh_host_key::ephemeral().expect("generating an SSH host key");
+        let russh = Arc::new(russh_config(&config, key));
         Self {
             config,
             policy,
-            raw_input_max_bytes,
-            server_version_line,
+            russh,
             common,
         }
+    }
+
+    /// Use `key` (the persistent host key, [`crate::ssh_host_key::load_or_create`]).
+    pub fn with_host_key(mut self, key: PrivateKey) -> Self {
+        self.russh = Arc::new(russh_config(&self.config, key));
+        self
     }
 
     /// Share the sensor-wide per-source admission controller (#16) with the other decoys.
@@ -325,6 +315,27 @@ impl SshDecoy {
     /// Accept connections until `shutdown` becomes `true`, then wait for open sessions to finish.
     pub async fn serve(self: Arc<Self>, listener: TcpListener, shutdown: watch::Receiver<bool>) {
         server::serve(self, listener, shutdown).await;
+    }
+}
+
+fn russh_config(config: &SshConfig, key: PrivateKey) -> russh::server::Config {
+    russh::server::Config {
+        server_id: russh::SshId::Standard(config.server_version().into()),
+        methods: MethodSet::from(
+            &[
+                MethodKind::Password,
+                MethodKind::KeyboardInteractive,
+                MethodKind::PublicKey,
+            ][..],
+        ),
+        auth_rejection_time: config.failure_delay(),
+        // The first "none" request only asks which methods exist.
+        auth_rejection_time_initial: Some(Duration::ZERO),
+        keys: vec![key],
+        max_auth_attempts: MAX_AUTH_REQUESTS,
+        inactivity_timeout: Some(config.idle_timeout()),
+        nodelay: true,
+        ..Default::default()
     }
 }
 
@@ -340,151 +351,471 @@ impl Decoy for SshDecoy {
         dst: Endpoint,
         shutdown: watch::Receiver<bool>,
     ) {
-        Session::new(&self, src, dst, shutdown.clone())
-            .run(stream, shutdown)
-            .await;
+        run_session(self, stream, src, dst, shutdown).await;
     }
 }
 
-struct Session<'a> {
-    decoy: &'a SshDecoy,
-    deadline: Instant,
-    shutdown: watch::Receiver<bool>,
-    id: Uuid,
+/// What a session has seen so far, shared by the stream tap, the authentication handler and the session task.
+struct State {
     seq: u32,
+    client: ClientDecoder,
+    /// The client stream is no longer decoded (handshake complete or not SSH).
+    decoded: bool,
+    handshake_emitted: bool,
+    bytes_in: u64,
+    bytes_out: u64,
+    attempts: u32,
+    auth_requests: usize,
+    publickey_offers: u32,
+    publickey_sha256: BTreeSet<String>,
+    publickey_sha256_truncated: bool,
+    /// Set when the decoy itself ends the session (byte limit, attempt limit).
+    end: Option<EndReason>,
+}
+
+struct Ctx {
+    decoy: Arc<SshDecoy>,
+    id: Uuid,
     src: Endpoint,
     dst: Endpoint,
-    bytes_out: u64,
+    state: Mutex<State>,
 }
 
-type Step = Result<(), EndReason>;
-
-impl<'a> Session<'a> {
-    fn new(
-        decoy: &'a SshDecoy,
-        src: Endpoint,
-        dst: Endpoint,
-        shutdown: watch::Receiver<bool>,
-    ) -> Self {
-        Self {
-            decoy,
-            deadline: Instant::now() + decoy.config.session_timeout(),
-            shutdown,
-            id: Uuid::now_v7(),
-            seq: 0,
-            src,
-            dst,
-            bytes_out: 0,
-        }
+impl Ctx {
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        // A panic while holding the lock leaves plain counters behind; carry on with them.
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn emit(&mut self, body: EventBody) {
+    fn emit(&self, state: &mut State, body: EventBody) {
         let event = self
             .decoy
             .common
-            .event(self.id, self.seq, self.src, self.dst, body);
-        self.seq += 1;
+            .event(self.id, state.seq, self.src, self.dst, body);
+        state.seq += 1;
         if let Some(event) = event {
             self.decoy.common.emit(event);
         }
     }
 
-    async fn send(&mut self, stream: &mut TcpStream, bytes: &[u8]) -> Step {
-        let idle = self.decoy.config.idle_timeout();
-        write_bounded(stream, bytes, idle, self.deadline, &mut self.shutdown).await?;
-        self.bytes_out += bytes.len() as u64;
-        Ok(())
+    /// The `ssh.handshake`, at most once per session and only after a line starting `SSH-`.
+    fn emit_handshake(&self, state: &mut State) {
+        if state.handshake_emitted {
+            return;
+        }
+        let Some(version) = state.client.version.clone() else {
+            return;
+        };
+        state.handshake_emitted = true;
+        let body = handshake(&version, state.client.kexinit.as_ref());
+        tracing::info!(
+            decoy = "ssh", src = %self.src.ip, session_id = %self.id, stage = ?body.stage, hassh = body.hassh.as_deref(),
+            "ssh: handshake"
+        );
+        self.emit(state, EventBody::SshHandshake(body));
     }
 
-    async fn run(mut self, mut stream: TcpStream, mut shutdown: watch::Receiver<bool>) {
-        let decoy: &'a SshDecoy = self.decoy;
-        let started = Instant::now();
-        tracing::info!(decoy = "ssh", src = %self.src.ip, src_port = self.src.port, session_id = %self.id, "ssh: session start");
-        self.emit(EventBody::SessionStart(SessionStart {
-            transport: Transport::Tcp,
-        }));
-        let mut client = ClientDecoder::new();
-        let mut raw = decoy.policy.raw_recorder(decoy.raw_input_max_bytes);
-        let reason = self
-            .converse(&mut stream, &mut shutdown, &mut client, &mut raw)
-            .await
-            .err()
-            .unwrap_or(EndReason::ClientClosed);
-        let _ = stream.shutdown().await;
-
-        // At most one ssh.handshake per session, and only after a line starting `SSH-`.
-        if let Some(version) = &client.version {
-            let body = handshake(version, client.kexinit.as_ref());
-            tracing::info!(
-                decoy = "ssh", src = %self.src.ip, session_id = %self.id, stage = ?body.stage, hassh = body.hassh.as_deref(),
-                "ssh: handshake"
-            );
-            self.emit(EventBody::SshHandshake(body));
+    /// One credential attempt (a password request or a keyboard-interactive round). Returns `false` when the
+    /// session has used its attempts and must end.
+    fn credential(&self, method: &str, user: &str, secret: &[u8]) -> bool {
+        let mut state = self.lock();
+        self.emit_handshake(&mut state);
+        state.attempts += 1;
+        let user = user.as_bytes();
+        let username = capture::text(
+            &user[..user.len().min(MAX_CREDENTIAL_BYTES)],
+            user.len() > MAX_CREDENTIAL_BYTES,
+        );
+        let kept = &secret[..secret.len().min(MAX_CREDENTIAL_BYTES)];
+        let password = self.decoy.policy.password(
+            kept,
+            secret.len() as u64,
+            secret.len() > MAX_CREDENTIAL_BYTES,
+        );
+        tracing::info!(
+            decoy = "ssh", src = %self.src.ip, session_id = %self.id, attempt = state.attempts, method,
+            username = ?username.text, "ssh: login attempt"
+        );
+        let attempt = state.attempts;
+        self.emit(
+            &mut state,
+            EventBody::AuthAttempt(AuthAttempt {
+                attempt,
+                method: method.into(),
+                username,
+                password,
+                success: false,
+            }),
+        );
+        if state.attempts >= self.decoy.config.max_attempts {
+            state.end = Some(EndReason::MaxAttempts);
+            return false;
         }
-        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let bytes_in = raw.total();
-        tracing::info!(decoy = "ssh", src = %self.src.ip, session_id = %self.id, ?reason, bytes_in, "ssh: session end");
-        let ssh = u32::try_from(client.kexinit_bytes)
-            .ok()
-            .and_then(std::num::NonZeroU32::new)
-            .map(|kexinit_bytes| SshSummary { kexinit_bytes });
-        let bytes_out = self.bytes_out;
-        self.emit(EventBody::SessionEnd(SessionEnd {
+        true
+    }
+}
+
+/// The client stream, observed on the way to russh: counts bytes both ways, enforces `max_session_bytes`, and
+/// decodes the clear-text identification line and key exchange offer for `ssh.handshake`. Nothing else of the
+/// (encrypted) stream is kept.
+struct Tap {
+    inner: TcpStream,
+    ctx: Arc<Ctx>,
+    /// Bytes read from the client and not yet passed to russh.
+    pending: Vec<u8>,
+}
+
+impl AsyncRead for Tap {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        if this.pending.is_empty() {
+            let limit = this.ctx.decoy.config.max_session_bytes;
+            let room = {
+                let mut state = this.ctx.lock();
+                if state.end.is_some() {
+                    return Poll::Ready(Err(std::io::Error::other("session ended by the decoy")));
+                }
+                let room = limit.saturating_sub(state.bytes_in);
+                if room == 0 {
+                    state.end = Some(EndReason::ByteLimit);
+                    return Poll::Ready(Err(std::io::Error::other("session byte limit")));
+                }
+                usize::try_from(room).unwrap_or(usize::MAX)
+            };
+            // Read what is there (never past the byte budget), decode it, and hand it to russh as it asks for it.
+            let mut tmp = vec![0u8; room.min(READ_CHUNK)];
+            let mut part = ReadBuf::new(&mut tmp);
+            match Pin::new(&mut this.inner).poll_read(cx, &mut part) {
+                Poll::Ready(Ok(())) => {}
+                other => return other,
+            }
+            let data = part.filled();
+            if data.is_empty() {
+                return Poll::Ready(Ok(()));
+            }
+            let mut state = this.ctx.lock();
+            state.bytes_in += data.len() as u64;
+            if !state.decoded {
+                match state.client.push(data) {
+                    Progress::More => {}
+                    Progress::Done => {
+                        state.decoded = true;
+                        this.ctx.emit_handshake(&mut state);
+                    }
+                    Progress::Invalid => state.decoded = true,
+                }
+            }
+            drop(state);
+            this.pending.extend_from_slice(data);
+        }
+        let n = this.pending.len().min(buf.remaining());
+        buf.put_slice(&this.pending[..n]);
+        this.pending.drain(..n);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for Tap {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = &mut *self;
+        let result = Pin::new(&mut this.inner).poll_write(cx, data);
+        if let Poll::Ready(Ok(n)) = &result {
+            this.ctx.lock().bytes_out += *n as u64;
+        }
+        result
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Why the decoy stops a session from inside russh.
+#[derive(Debug)]
+enum Stop {
+    Russh(russh::Error),
+    /// The decoy ended the session itself (see [`State::end`]).
+    Decoy,
+}
+
+impl From<russh::Error> for Stop {
+    fn from(e: russh::Error) -> Self {
+        Self::Russh(e)
+    }
+}
+
+/// The authentication side: every request is recorded and refused. No method ever succeeds.
+struct AuthHandler {
+    ctx: Arc<Ctx>,
+}
+
+impl AuthHandler {
+    fn reject() -> Auth {
+        Auth::Reject {
+            proceed_with_methods: None,
+            partial_success: false,
+        }
+    }
+
+    fn request(&self) {
+        let mut state = self.ctx.lock();
+        state.auth_requests += 1;
+        if state.auth_requests >= MAX_AUTH_REQUESTS {
+            state.end = Some(EndReason::MaxAttempts);
+        }
+    }
+}
+
+impl Handler for AuthHandler {
+    type Error = Stop;
+
+    async fn auth_none(&mut self, _user: &str) -> Result<Auth, Stop> {
+        self.request();
+        Ok(Self::reject())
+    }
+
+    async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Stop> {
+        self.request();
+        if self
+            .ctx
+            .credential(SSH_PASSWORD_METHOD, user, password.as_bytes())
+        {
+            Ok(Self::reject())
+        } else {
+            Err(Stop::Decoy)
+        }
+    }
+
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        user: &str,
+        _submethods: &str,
+        response: Option<Response<'a>>,
+    ) -> Result<Auth, Stop> {
+        let Some(mut response) = response else {
+            // A new round: exactly one prompt, not echoed.
+            self.request();
+            return Ok(Auth::Partial {
+                name: "".into(),
+                instructions: "".into(),
+                prompts: vec![(KI_PROMPT.into(), false)].into(),
+            });
+        };
+        // The answer to the round: the first response only; any others are ignored.
+        let first = response.next().unwrap_or_default();
+        if self
+            .ctx
+            .credential(SSH_KEYBOARD_INTERACTIVE_METHOD, user, &first)
+        {
+            Ok(Self::reject())
+        } else {
+            Err(Stop::Decoy)
+        }
+    }
+
+    async fn auth_publickey_offered(
+        &mut self,
+        _user: &str,
+        offer: PublicKeyOffer<'_>,
+    ) -> Result<Auth, Stop> {
+        self.request();
+        let digest = offer.public_key.fingerprint(russh::keys::HashAlg::Sha256);
+        let hex: String = digest
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let mut state = self.ctx.lock();
+        self.ctx.emit_handshake(&mut state);
+        state.publickey_offers = state.publickey_offers.saturating_add(1);
+        if !state.publickey_sha256.contains(&hex) {
+            if state.publickey_sha256.len() < MAX_SSH_PUBLICKEY_SHA256 {
+                state.publickey_sha256.insert(hex);
+            } else {
+                state.publickey_sha256_truncated = true;
+            }
+        }
+        Ok(Self::reject())
+    }
+
+    async fn auth_publickey(
+        &mut self,
+        _user: &str,
+        _key: russh::server::VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Stop> {
+        // Not reached: every offer is refused before a signature is checked.
+        Ok(Self::reject())
+    }
+}
+
+async fn run_session(
+    decoy: Arc<SshDecoy>,
+    stream: TcpStream,
+    src: Endpoint,
+    dst: Endpoint,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let started = Instant::now();
+    let deadline = started + decoy.config.session_timeout();
+    let ctx = Arc::new(Ctx {
+        decoy: Arc::clone(&decoy),
+        id: Uuid::now_v7(),
+        src,
+        dst,
+        state: Mutex::new(State {
+            seq: 0,
+            client: ClientDecoder::new(),
+            decoded: false,
+            handshake_emitted: false,
+            bytes_in: 0,
+            bytes_out: 0,
+            attempts: 0,
+            auth_requests: 0,
+            publickey_offers: 0,
+            publickey_sha256: BTreeSet::new(),
+            publickey_sha256_truncated: false,
+            end: None,
+        }),
+    });
+    tracing::info!(decoy = "ssh", src = %src.ip, src_port = src.port, session_id = %ctx.id, "ssh: session start");
+    {
+        let mut state = ctx.lock();
+        ctx.emit(
+            &mut state,
+            EventBody::SessionStart(SessionStart {
+                transport: Transport::Tcp,
+            }),
+        );
+    }
+    let tap = Tap {
+        inner: stream,
+        ctx: Arc::clone(&ctx),
+        pending: Vec::new(),
+    };
+    let handler = AuthHandler {
+        ctx: Arc::clone(&ctx),
+    };
+    let reason = converse(&decoy, tap, handler, deadline, &mut shutdown).await;
+    let reason = ctx.lock().end.unwrap_or(reason);
+
+    let mut state = ctx.lock();
+    ctx.emit_handshake(&mut state);
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let (bytes_in, bytes_out) = (state.bytes_in, state.bytes_out);
+    tracing::info!(decoy = "ssh", src = %src.ip, session_id = %ctx.id, ?reason, bytes_in, "ssh: session end");
+    let ssh = u32::try_from(state.client.kexinit_bytes)
+        .ok()
+        .and_then(std::num::NonZeroU32::new)
+        .map(|kexinit_bytes| SshSummary {
+            kexinit_bytes,
+            publickey_offers: std::num::NonZeroU32::new(state.publickey_offers),
+            publickey_sha256: (!state.publickey_sha256.is_empty())
+                .then(|| state.publickey_sha256.iter().cloned().collect()),
+            publickey_sha256_truncated: state.publickey_sha256_truncated,
+        });
+    let auth_attempts = state.attempts;
+    ctx.emit(
+        &mut state,
+        EventBody::SessionEnd(SessionEnd {
             reason,
             duration_ms,
             bytes_in,
             bytes_out,
-            auth_attempts: 0,
-            raw_input: raw.finish(),
+            auth_attempts,
+            // Always empty for SSH: the stream is encrypted and, decrypted, carries passwords (#22).
+            raw_input: RawCapture {
+                b64: String::new(),
+                captured_bytes: 0,
+                total_bytes: bytes_in,
+                sha256: String::new(),
+                hmac_sha256: None,
+                key_id: None,
+            },
             telnet: None,
             http: None,
             ssh,
             // Filled in by the spool writer (#86).
             events_dropped_oversized: None,
-        }));
-    }
+        }),
+    );
+}
 
-    /// The exchange. Returns `Err(reason)` when the session should end; after a complete key exchange offer the
-    /// decoy ends with `protocol_error` (phase 1 never continues the key exchange).
-    async fn converse(
-        &mut self,
-        stream: &mut TcpStream,
-        shutdown: &mut watch::Receiver<bool>,
-        client: &mut ClientDecoder,
-        raw: &mut RawRecorder,
-    ) -> Step {
-        let decoy: &'a SshDecoy = self.decoy;
-        let cfg = &decoy.config;
-        self.send(stream, &decoy.server_version_line).await?;
-        self.send(stream, &server_kexinit_packet()).await?;
-        let mut buf = [0u8; 4096];
-        loop {
-            let now = Instant::now();
-            if now >= self.deadline {
-                return Err(EndReason::SessionTimeout);
-            }
-            let wait = cfg.idle_timeout().min(self.deadline - now);
-            let n = tokio::select! {
-                () = stopped(shutdown) => return Err(EndReason::SensorShutdown),
-                read = tokio::time::timeout(wait, stream.read(&mut buf)) => match read {
-                    Err(_) if Instant::now() >= self.deadline => return Err(EndReason::SessionTimeout),
-                    Err(_) => return Err(EndReason::IdleTimeout),
-                    Ok(Err(e)) => return Err(io_end_reason(&e)),
-                    Ok(Ok(0)) => return Err(EndReason::ClientClosed),
-                    Ok(Ok(n)) => n,
-                },
-            };
-            let budget = cfg.max_session_bytes.saturating_sub(raw.total());
-            let take = n.min(usize::try_from(budget).unwrap_or(usize::MAX));
-            raw.record(&buf[..take]);
-            match client.push(&buf[..take]) {
-                Progress::Done | Progress::Invalid => return Err(EndReason::ProtocolError),
-                Progress::More => {}
-            }
-            if take < n || raw.total() >= cfg.max_session_bytes {
-                return Err(EndReason::ByteLimit);
-            }
-        }
+/// Run the SSH protocol until the client leaves, a limit is reached or the sensor stops.
+async fn converse(
+    decoy: &SshDecoy,
+    tap: Tap,
+    handler: AuthHandler,
+    deadline: Instant,
+    shutdown: &mut watch::Receiver<bool>,
+) -> EndReason {
+    let config = Arc::clone(&decoy.russh);
+    let start = russh::server::run_stream(config, tap, handler);
+    // Until the identification strings are exchanged, russh applies no timeout of its own.
+    let idle_end = (Instant::now() + decoy.config.idle_timeout()).min(deadline);
+    let session = tokio::select! {
+        () = stopped(shutdown) => return EndReason::SensorShutdown,
+        () = tokio::time::sleep_until(idle_end) => return if idle_end >= deadline {
+            EndReason::SessionTimeout
+        } else {
+            EndReason::IdleTimeout
+        },
+        r = start => match r {
+            Ok(session) => session,
+            Err(e) => return stop_reason(&e),
+        },
+    };
+    let handle = session.handle();
+    let mut session = std::pin::pin!(session);
+    let reason = tokio::select! {
+        () = stopped(shutdown) => EndReason::SensorShutdown,
+        () = tokio::time::sleep_until(deadline) => EndReason::SessionTimeout,
+        r = &mut session => return match r {
+            Ok(()) => EndReason::ClientClosed,
+            Err(e) => stop_reason(&e),
+        },
+    };
+    // Close the connection: russh owns it in its own task.
+    let _ = handle
+        .disconnect(
+            russh::Disconnect::ByApplication,
+            String::new(),
+            String::new(),
+        )
+        .await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), &mut session).await;
+    reason
+}
+
+fn stop_reason(e: &Stop) -> EndReason {
+    match e {
+        // The decoy's own reason is in the state.
+        Stop::Decoy => EndReason::MaxAttempts,
+        Stop::Russh(e) => match e {
+            russh::Error::InactivityTimeout
+            | russh::Error::Elapsed(_)
+            | russh::Error::ConnectionTimeout
+            | russh::Error::KeepaliveTimeout => EndReason::IdleTimeout,
+            russh::Error::Disconnect | russh::Error::HUP => EndReason::ClientClosed,
+            russh::Error::IO(io) => io_end_reason(io),
+            _ => EndReason::ProtocolError,
+        },
     }
 }
 
@@ -674,19 +1005,5 @@ mod tests {
             assert!(d.version.is_some() && d.kexinit.is_none());
             assert!(d.kexinit_bytes > 0);
         }
-    }
-
-    #[test]
-    fn server_kexinit_is_a_well_formed_packet() {
-        let p = server_kexinit_packet();
-        let len = u32::from_be_bytes([p[0], p[1], p[2], p[3]]) as usize;
-        assert_eq!(len + 4, p.len());
-        assert_eq!(p.len() % 8, 0);
-        let padding = usize::from(p[4]);
-        assert!(padding >= 4);
-        let k = parse_kexinit(&p[5..p.len() - padding]).unwrap();
-        assert!(k.hassh_algorithms.starts_with("curve25519-sha256"));
-        // Random cookie.
-        assert_ne!(server_kexinit_packet()[5..22], p[5..22]);
     }
 }

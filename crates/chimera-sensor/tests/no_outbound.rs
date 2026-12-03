@@ -58,6 +58,7 @@ fn clippy_forbids_every_outbound_call_in_the_sensor() {
 fn sensor_source_has_no_outbound_calls() {
     let needles = [
         "::connect(",
+        "russh::client",
         "connect_timeout",
         "UdpSocket",
         "TcpSocket",
@@ -112,6 +113,9 @@ fn sensor_dependencies_are_the_reviewed_set() {
         "hmac",
         "landlock",
         "md-5",
+        // SSH decoy transport (#22 phase 2). It has a client module, which the sensor never uses (checked below):
+        // the decoy only runs `russh::server::run_stream` over a connection it accepted.
+        "russh",
         "rustix",
         "serde",
         "serde_json",

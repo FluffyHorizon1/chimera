@@ -32,6 +32,7 @@ pub mod signing;
 pub mod sink;
 pub mod spool;
 pub mod ssh;
+pub mod ssh_host_key;
 pub mod suppression;
 pub mod telnet;
 #[cfg(test)]
