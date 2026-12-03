@@ -387,8 +387,8 @@ permissions. There is no other data store, and the sensor never writes captured 
   responses as for the other decoys (keyed hash by default), and for public-key offers only their count and up to 8
   SHA-256 fingerprints, never a key. No channel, command or file is ever accepted, and `raw_input` stays empty. The
   persistent host key (`ssh-host-key`, `0600`) is one more file in the state directory.
-- **Health and liveness:** `sensor.health` (counters of local loss) and, only if `[health] heartbeat_secs` is set, a
-  periodic `sensor.heartbeat` carrying just its interval. Neither carries captured data.
+- **Health and liveness:** `sensor.health` (counters of local loss) and, unless `[health] heartbeat_secs = 0`, a
+  periodic `sensor.heartbeat` (hourly by default) carrying just its interval. Neither carries captured data.
 - **Artifacts:** no uploaded files and no downloaded payloads. Decoys never fetch a URL they are sent.
 - **Retention:** spool files are deleted after `spool.retention_days` (30 by default). Unshipped events are kept at
   most `spool.unshipped_max_days` (60) when shipping is enabled, and the oldest files are deleted, shipped or not,

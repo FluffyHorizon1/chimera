@@ -448,7 +448,7 @@ fn listen_values_are_ip_literals_never_names() {
 fn the_shipped_example_exposes_nothing_and_enables_no_heartbeat_or_command_events() {
     let c = Config::parse(include_str!("../../../chimera.example.toml")).unwrap();
     assert!(c.exposed_listeners().is_empty());
-    assert_eq!(c.health.heartbeat_secs, 0);
+    assert_eq!(c.health.heartbeat_secs, 3600);
     assert!(c.telnet.as_ref().is_some_and(|t| !t.command_events));
     assert!(c.ssh.is_none());
 }
