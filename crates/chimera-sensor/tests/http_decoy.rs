@@ -700,7 +700,10 @@ async fn suppression_list_contains_the_hmac_of_an_http_form_login() {
     };
     let list = "admin\np@ss wörd+1\r\n";
     let (built, _) = chimera_sensor::suppression::build(&key, TENANT, list.as_bytes()).unwrap();
-    assert!(built.hmac_sha256.contains(&hmac), "{hmac} not in the list");
+    assert!(
+        built.hmac_sha256.contains(&hmac),
+        "the event's HMAC is not in the list"
+    );
     // The encoded form is not what the decoy hashes.
     let (encoded, _) =
         chimera_sensor::suppression::build(&key, TENANT, "p%40ss+w%C3%B6rd%2B1\n".as_bytes())
