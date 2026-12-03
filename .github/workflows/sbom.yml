@@ -1,0 +1,68 @@
+name: SBOM
+
+# CycloneDX SBOMs for the Linux release binaries on every push to main (#45). Build only: the binaries, SBOMs and
+# SHA256SUMS are kept as workflow artefacts. Nothing is released, tagged, signed or pushed to a registry. Signing is
+# planned in ADR 0006 (proposed): keyless, in release.yml's approved upload job only, never on a branch build, so this
+# workflow does not sign. Pull requests that change this workflow run it as a dry run. Not a required check.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - .github/workflows/sbom.yml
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  TARGET: x86_64-unknown-linux-gnu
+  # Pinned and installed with --locked (the same version as release.yml); bump deliberately.
+  CARGO_CYCLONEDX_VERSION: 0.5.10
+
+# Actions are pinned to full commit SHAs (the release tag is in the comment). No build cache: a clean build.
+jobs:
+  sbom:
+    name: sbom (linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build release binaries
+        env:
+          CHIMERA_BUILD_COMMIT: ${{ github.sha }}
+        run: cargo build --release --locked --target "$TARGET" -p chimera-sensor -p chimera-ship
+      - name: Install cargo-cyclonedx
+        run: cargo install cargo-cyclonedx --version "$CARGO_CYCLONEDX_VERSION" --locked
+      - name: Generate CycloneDX SBOMs (one per binary)
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          short=${SHA:0:12}
+          mkdir -p dist
+          cargo cyclonedx --format json --spec-version 1.5 --describe binaries --target "$TARGET" --target-in-filename
+          for bin in chimera-sensor chimera-ship; do
+            cp "target/$TARGET/release/$bin" "dist/$bin-$short-$TARGET"
+            mv "crates/$bin/${bin}_bin_${TARGET}.cdx.json" "dist/$bin-$short-$TARGET.cdx.json"
+          done
+          (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+      - name: Check the SBOMs
+        run: |
+          for f in dist/*.cdx.json; do
+            jq -e '.bomFormat == "CycloneDX" and (.components | length) > 0' "$f" > /dev/null
+            echo "$f: $(jq '.components | length' "$f") components"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-${{ env.TARGET }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14

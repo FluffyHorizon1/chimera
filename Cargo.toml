@@ -12,6 +12,19 @@ license-file = "LICENSE"
 publish = false
 repository = "https://github.com/FluffyHorizon1/chimera"
 
+# Release profile (#42; docs/RELEASING.md). Whole-program LTO and one codegen unit for a smaller, faster binary and a
+# deterministic build. `panic = "unwind"` is deliberate: a panic in one connection's task ends that task only (tokio
+# catches it), and the sensor keeps serving and spooling; `abort` would take every decoy down. Overflow checks stay on
+# (the same as the tested debug builds). Symbols are stripped; panic messages keep their source locations.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+overflow-checks = true
+debug = false
+strip = "symbols"
+incremental = false
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
