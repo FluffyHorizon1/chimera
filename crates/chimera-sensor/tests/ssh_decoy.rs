@@ -808,12 +808,12 @@ async fn a_client_offering_only_a_dh_group_gets_no_key_exchange() {
     h.stop().await;
 }
 
-#[tokio::test]
-async fn stalled_clients_hold_a_bounded_number_of_handshake_slots() {
-    use chimera_sensor::ssh::MAX_CONCURRENT_HANDSHAKES;
-    let h = start_with(
+/// A decoy that admits many sessions, for the slot tests.
+#[cfg(target_os = "linux")]
+async fn start_wide() -> Harness {
+    start_with(
         SshConfig {
-            max_sessions: 64,
+            max_sessions: 128,
             max_sessions_per_source: 64,
             idle_timeout_secs: 30,
             ..fast()
@@ -824,26 +824,113 @@ async fn stalled_clients_hold_a_bounded_number_of_handshake_slots() {
             ..LimitsConfig::default()
         },
     )
-    .await;
-    // Fill every slot with a client that connects and says nothing.
-    let mut stalled = Vec::new();
-    for _ in 0..MAX_CONCURRENT_HANDSHAKES {
-        let mut s = TcpStream::connect(h.addr).await.unwrap();
-        let _ = read_server_hello(&mut s).await;
-        stalled.push(s);
+    .await
+}
+
+/// A connection from the loopback address `src` (127.0.0.0/8 is all local on Linux), so that several sources can be
+/// played from one machine.
+#[cfg(target_os = "linux")]
+async fn connect_from(addr: std::net::SocketAddr, src: [u8; 4]) -> TcpStream {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(std::net::SocketAddr::from((src, 0))).unwrap();
+    timeout(T, socket.connect(addr)).await.unwrap().unwrap()
+}
+
+/// Connect from `src`, send an identification line and a complete key exchange offer, then the first bytes of the
+/// next packet, and stall: the point at which the decoy needs a handshake slot.
+#[cfg(target_os = "linux")]
+async fn stall_in_key_exchange(addr: std::net::SocketAddr, src: [u8; 4]) -> TcpStream {
+    let mut s = connect_from(addr, src).await;
+    let _ = read_server_hello(&mut s).await;
+    s.write_all(b"SSH-2.0-Synthetic_1.0\r\n").await.unwrap();
+    // An offer the decoy can agree to: the exchange goes ahead once a slot is held.
+    let lists = [
+        "curve25519-sha256",
+        "ssh-ed25519",
+        "aes256-ctr",
+        "aes256-ctr",
+        "hmac-sha2-256",
+        "hmac-sha2-256",
+        "none",
+        "none",
+        "",
+        "",
+    ];
+    s.write_all(&kexinit_packet(lists)).await.unwrap();
+    // The header of a packet that never completes.
+    s.write_all(&[0, 0, 1, 0]).await.unwrap();
+    s
+}
+
+/// A complete, ordinary login attempt from loopback; returns how long it took.
+#[cfg(target_os = "linux")]
+async fn legitimate_attempt(addr: std::net::SocketAddr) -> Duration {
+    let started = std::time::Instant::now();
+    let mut c = connect(addr).await;
+    let r = timeout(T, c.authenticate_password("root", PASSWORD))
+        .await
+        .unwrap();
+    assert!(!r.unwrap().success());
+    started.elapsed()
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn silent_connections_from_many_sources_hold_no_handshake_slot() {
+    let mut h = start_wide().await;
+    // Far more than the slots: each connects and says nothing, or only sends its identification line.
+    let mut silent = Vec::new();
+    for i in 1..=24u8 {
+        let mut s = connect_from(h.addr, [127, 0, 1, i]).await;
+        if i % 2 == 0 {
+            s.write_all(b"SSH-2.0-Synthetic_1.0\r\n").await.unwrap();
+        }
+        silent.push(s);
     }
-    // One more is not served until a slot is free: no identification line yet.
-    let mut extra = TcpStream::connect(h.addr).await.unwrap();
-    let mut buf = [0u8; 64];
-    let early = timeout(Duration::from_secs(1), extra.read(&mut buf)).await;
-    assert!(
-        early.is_err(),
-        "served while every slot was held: {early:?}"
-    );
-    // The slots are given back after a few seconds, even though the stalled clients stay connected.
-    let hello = read_server_hello(&mut extra).await;
-    assert!(hello.starts_with(b"SSH-2.0-"), "{hello:?}");
+    let took = legitimate_attempt(h.addr).await;
+    assert!(took < Duration::from_secs(3), "waited {took:?}");
+    drop(silent);
+    let events = h.session().await;
+    validate(&events);
+    h.stop().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn one_source_cannot_hold_more_than_its_share_of_slots() {
+    use chimera_sensor::ssh::MAX_CONCURRENT_HANDSHAKES;
+    let h = start_wide().await;
+    // More stalled key exchanges from one address than there are slots in all.
+    let mut stalled = Vec::new();
+    for _ in 0..(MAX_CONCURRENT_HANDSHAKES + 4) {
+        stalled.push(stall_in_key_exchange(h.addr, [127, 0, 2, 1]).await);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Another source is served at once, well inside the time a held slot lasts.
+    let took = legitimate_attempt(h.addr).await;
+    assert!(took < Duration::from_secs(3), "waited {took:?}");
     drop(stalled);
-    drop(extra);
+    h.stop().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stalls_from_several_sources_delay_others_for_a_bounded_time() {
+    use chimera_sensor::ssh::{MAX_CONCURRENT_HANDSHAKES, MAX_HANDSHAKES_PER_SOURCE};
+    let h = start_wide().await;
+    // Enough sources, each at its own limit, to hold every slot.
+    let sources = MAX_CONCURRENT_HANDSHAKES / MAX_HANDSHAKES_PER_SOURCE;
+    let mut stalled = Vec::new();
+    for n in 0..sources {
+        for _ in 0..MAX_HANDSHAKES_PER_SOURCE {
+            stalled.push(stall_in_key_exchange(h.addr, [127, 0, 3, n as u8 + 1]).await);
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // A further source waits for a slot, and is served once the stalled ones give theirs back (a few seconds).
+    let took = legitimate_attempt(h.addr).await;
+    assert!(took > Duration::from_secs(1), "served at once: {took:?}");
+    assert!(took < Duration::from_secs(9), "waited {took:?}");
+    drop(stalled);
     h.stop().await;
 }

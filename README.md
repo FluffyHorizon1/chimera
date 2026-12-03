@@ -38,6 +38,12 @@ limits (below) stop one noisy peer from dominating the event queue or the daily 
 - Internal security review checklist (run before each release candidate): [`docs/SECURITY_REVIEW_CHECKLIST.md`](docs/SECURITY_REVIEW_CHECKLIST.md)
 - Decoy profiles: [`docs/PROFILES.md`](docs/PROFILES.md)
 
+## Platforms
+
+Linux is the production platform: the Debian/Ubuntu package with the hardened systemd units, or the container image
+(see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)). Windows is best-effort for v0.x, for evaluation and lab use; what it
+does not cover yet is listed in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#windows).
+
 ## Build
 
 Requires stable Rust (via [rustup](https://rustup.rs)).
