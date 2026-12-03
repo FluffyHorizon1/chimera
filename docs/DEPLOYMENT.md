@@ -154,8 +154,9 @@ life to:
 - **the spool directory** (`spool.dir`): read, create, append to and delete files;
 - **the shipper's state directory** (`spool.ship_state_dir`), read only, so retention can read the cursor;
 - **no other file system access**, and **no outbound TCP connections** (Landlock ABI v4, Linux 6.7 or later). The
-  decoys only ever accept connections, so this changes nothing in normal operation. Binding the listeners is not
-  restricted.
+  decoys only ever accept connections, so this changes nothing in normal operation;
+- **TCP `bind` only on the configured ports** (the `listen` ports of the enabled decoys and of `[metrics]`; ABI v4).
+  The listeners are bound after the restriction, so a port that is not configured cannot be opened later.
 
 The shipper (`chimera-ship`, its own `[sandbox] landlock` in `chimera-ship.toml`) restricts itself, once the sensor
 identity and the TLS material are loaded, to:
@@ -169,10 +170,28 @@ identity and the TLS material are loaded, to:
   `/etc/ld.so.cache`, the directory `/etc/resolv.conf` links to if it is outside `/etc`, and the library directories
   `/lib`, `/lib64`, `/usr/lib`, `/usr/lib64` for the name-service modules), and TCP port 53 for DNS over TCP;
 - **outbound TCP only to `siem.port`** (ABI v4). Landlock rules are per port, not per address; the shipper's own code
-  connects to `siem.host` only, and the host firewall rules above restrict the address.
+  connects to `siem.host` only, and the host firewall rules above restrict the address;
+- **TCP `bind` only on the `[metrics]` port**, when it is enabled (none otherwise).
 
 This is defence in depth on top of the hardened unit above, which stays the supported confinement. A compromised
 process cannot widen the restriction. The log line `landlock: confined ...` names the ABI level in use.
+
+Both programs also ask for the newer layers, best effort in every mode (`required` does not insist on them, because
+older kernels do not have them): on ABI v5 (Linux 6.10) ioctls on device files are refused, and on ABI v6 (Linux 6.12)
+the process cannot connect to an abstract UNIX socket created outside the sandbox or send signals to processes outside
+it. The log line says which of the two are in force (`device_ioctl_restricted`, `sockets_and_signals_scoped`).
+
+What Landlock does not cover, so the units, the host firewall and the container runtime still matter:
+
+- **Addresses.** TCP rules are per port. A host name in `siem.host` also opens TCP port 53 on any address (the shipper
+  logs a warning); an IP address in `siem.host` does not.
+- **UDP and other protocols.** Landlock's network rules cover TCP only (a host-name lookup uses UDP, which is why the
+  host firewall is the egress control).
+- **Pathname UNIX sockets.** Connecting to a socket file is not a file system right before ABI v9 (a newer kernel than
+  the rules here are written for). The hardened units restrict address families; a container needs its own seccomp
+  profile for this.
+- **What was open before the restriction**, such as the listening sockets, the standard streams and files already
+  opened, and the system calls themselves (seccomp is the unit's `SystemCallFilter`, not Landlock).
 
 `[sandbox] landlock` chooses what happens:
 
@@ -339,6 +358,19 @@ permissions. There is no other data store, and the sensor never writes captured 
 - **Session input:** the length and the keyed hash; the bytes only under `plain`.
 - **HTTP requests:** method, path, selected headers (credential-bearing values withheld) and the body length and
   keyed hash. Never the body or cookies.
+- **Command lines and URLs (`command.attempt`, off by default):** a line typed at the Telnet username prompt that
+  looks like a shell command, up to 1024 bytes, with userinfo, query and fragment removed from any URL in it, plus up
+  to 8 extracted URLs of at most 256 bytes. The line is also recorded as the username of the `auth.attempt` that
+  follows. Never fetched, resolved or run. Fields are in [EVENT_SCHEMA.md](EVENT_SCHEMA.md#commandattempt).
+- **SSH (off by default; only when `[ssh]` is configured):** the client's identification string (at most 255 bytes,
+  control characters replaced), the key exchange offer (as a hash and its size), passwords and keyboard-interactive
+  responses as for the other decoys (keyed hash by default), and for public-key offers only their count and up to 8
+  SHA-256 fingerprints, never a key. No channel, command or file is ever accepted, and `raw_input` stays empty. The
+  persistent host key (`ssh-host-key`, `0600`) is one more file in the state directory.
+- **Health and liveness:** `sensor.health` (counters of local loss) and, only if `[health] heartbeat_secs` is set, a
+  periodic `sensor.heartbeat` carrying just its interval. Neither carries captured data.
 - **Artifacts:** no uploaded files and no downloaded payloads. Decoys never fetch a URL they are sent.
 - **Retention:** spool files are deleted after `spool.retention_days` (30 by default). Unshipped events are kept at
-  most 60 days when shipping is enabled.
+  most `spool.unshipped_max_days` (60) when shipping is enabled, and the oldest files are deleted, shipped or not,
+  while the spool is larger than `spool.max_total_bytes` (4 GiB); both ceilings are logged and counted when they
+  delete data.

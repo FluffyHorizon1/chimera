@@ -644,6 +644,8 @@ async fn run(config: Config, policy: PasswordPolicy, started: StartedUp) -> Resu
         "per-source limits"
     );
 
+    let stop_signal = stop_signal()?;
+    tokio::pin!(stop_signal);
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut servers = JoinSet::new();
     if let Some(telnet) = config.telnet.clone() {
@@ -695,9 +697,8 @@ async fn run(config: Config, policy: PasswordPolicy, started: StartedUp) -> Resu
     }
 
     tokio::select! {
-        r = tokio::signal::ctrl_c() => {
-            r.context("waiting for Ctrl-C")?;
-            tracing::info!("shutting down");
+        signal = &mut stop_signal => {
+            tracing::info!(signal, "shutting down");
         }
         r = &mut writer => {
             // The spool writer only stops early on an I/O error; without storage there is no point running decoys.
@@ -752,10 +753,35 @@ async fn run(config: Config, policy: PasswordPolicy, started: StartedUp) -> Resu
     Ok(())
 }
 
+/// Resolves when the process is asked to stop: Ctrl-C (SIGINT) or, on Unix, SIGTERM, which is what `systemctl stop`
+/// and `docker stop` send. The handlers are installed before this returns, so a signal sent right after start-up is
+/// not lost. Without a handler SIGTERM ends the process at once, and as a container's first process it is ignored.
+fn stop_signal() -> Result<impl std::future::Future<Output = &'static str>> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).context("installing the SIGTERM handler")?;
+        let mut int = signal(SignalKind::interrupt()).context("installing the SIGINT handler")?;
+        Ok(async move {
+            tokio::select! {
+                _ = term.recv() => "SIGTERM",
+                _ = int.recv() => "SIGINT",
+            }
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(async {
+            let _ = tokio::signal::ctrl_c().await;
+            "Ctrl-C"
+        })
+    }
+}
+
 /// In-process Landlock confinement (#111), applied on the main thread once the identity and keys are loaded and
 /// before the runtime starts any other thread, so that every thread of the process is confined: from here on the
-/// sensor can use only its spool directory (and read the shipper's cursor) and cannot connect out. Listening sockets
-/// are bound afterwards; Landlock does not restrict binding here.
+/// sensor can use only its spool directory (and read the shipper's cursor), cannot connect out and can bind only the
+/// configured listen ports. Listening sockets are bound afterwards.
 fn confine(config: &Config) -> Result<()> {
     use chimera_sensor::sandbox::{self, Outcome, Plan};
 
@@ -768,9 +794,23 @@ fn confine(config: &Config) -> Result<()> {
                 config.spool.dir.display()
             )
         })?;
+    // Listeners are bound after this point, and only on the configured ports.
+    let mut bind_ports: Vec<u16> = [
+        config.telnet.as_ref().map(|c| c.listen),
+        config.http.as_ref().map(|c| c.listen),
+        config.ssh.as_ref().map(|c| c.listen),
+        config.metrics.listen,
+    ]
+    .into_iter()
+    .flatten()
+    .map(|addr| addr.port())
+    .collect();
+    bind_ports.sort_unstable();
+    bind_ports.dedup();
     let mut plan = Plan {
         read_write: vec![config.spool.dir.clone()],
         read_only: Vec::new(),
+        bind_ports,
     };
     if let Some(dir) = &config.spool.ship_state_dir {
         if dir.is_dir() {
@@ -784,14 +824,17 @@ fn confine(config: &Config) -> Result<()> {
     }
     match sandbox::apply(config.sandbox.landlock, &plan)? {
         Outcome::Disabled => tracing::info!("sandbox.landlock = off: no in-process confinement"),
-        Outcome::Enforced { abi } => tracing::info!(
+        Outcome::Enforced { abi, ioctl, scoped } => tracing::info!(
             landlock_abi = abi,
-            "landlock: confined to the spool directory; outbound TCP connections are refused"
+            device_ioctl_restricted = ioctl,
+            sockets_and_signals_scoped = scoped,
+            "landlock: confined to the spool directory; outbound TCP connections are refused and listeners can bind \
+             only the configured ports"
         ),
         Outcome::Partial { abi } => tracing::warn!(
             landlock_abi = abi,
             "landlock: partly enforced (this kernel lacks some of the restrictions, for example the TCP connect \
-             rule before ABI v4); see docs/DEPLOYMENT.md"
+             rules before ABI v4); see docs/DEPLOYMENT.md"
         ),
         Outcome::Unavailable { reason } => tracing::warn!(
             reason,

@@ -7,6 +7,7 @@ All notable changes to this project are recorded here. Crate semver and how sche
 ### Added
 
 - `docs/dependency-reviews/`: short written reviews of the `russh`, `landlock` and `md-5` dependencies (what they can do, what is constrained, when to review again), and a rule that a new direct dependency needs one. Not an external audit.
+- Docs: `docs/THREAT_MODEL.md` covers the SSH decoy, the shipper's client-key check and shutdown handling, the heartbeat, the container image and the Debian/Ubuntu package, and the Landlock limits; `docs/DEPLOYMENT.md` lists the SSH, command-line and heartbeat data the sensor stores and the spool ceilings.
 - Container docs publish on the host's loopback only (`-p 127.0.0.1:2323:2323`) and say that publishing beyond loopback needs the #49 decision and that Docker bypasses host firewalls.
 - Docs refresh: ADR 0005 (still proposed) no longer calls `command.attempt` provisional or SSH planned, and records the standing constraint that an upload-accepting decoy records hash and length only; `docs/THREAT_MODEL.md` reflects shipper Landlock, the heartbeat and SSH phase 2 as delivered; `docs/OPERATIONS.md` and `docs/SIEM_MAPPING.md` say recorded URLs are never fetched, including by automated enrichment.
 - ADRs 0007 (password and raw-input capture mode), 0008 (sensor identity) and 0009 (loopback-only listeners, the expose opt-in and the exposure gate): records of decisions already made, with the `docs/adr/README.md` index updated.
@@ -27,9 +28,6 @@ All notable changes to this project are recorded here. Crate semver and how sche
 - In-process Landlock confinement of the shipper on Linux (#111 part 2, ADR 0003): its state directory read-write, the spool read-only, the TLS files (with a CRL) and the resolver's files (with a host name) read-only, and outbound TCP only to the SIEM port. `[sandbox] landlock` in `chimera-ship.toml`, `auto` by default. Both binaries apply Landlock on the main thread before the async runtime starts, so the restriction covers every thread. See `docs/DEPLOYMENT.md`.
 - `SECURITY.md`: vulnerability reports go through GitHub private reporting only; the latest 0.x pre-release and `main` are supported (#38).
 - `docs/THREAT_MODEL.md`: a STRIDE-style threat model for the sensor, spool, shipper and SIEM path, with the control for each threat linked to code, configuration or documentation (#36).
-- Load and soak test for session and event limits (`crates/chimera-sensor/tests/load_soak.rs`, `#[ignore]` so required CI stays fast) and `docs/TESTING.md` (#34).
-- A non-required `Coverage` workflow (#33): `cargo llvm-cov` over the workspace tests, with the summary in the job summary and the LCOV file as an artefact. The job fails below 90% workspace line coverage (agreed floor); it is not a required check.
-- In-process Landlock confinement of the shipper on Linux (#111 part 2, ADR 0003): its state directory read-write, the spool read-only, the TLS files (with a CRL) and the resolver's files (with a host name) read-only, and outbound TCP only to the SIEM port. `[sandbox] landlock` in `chimera-ship.toml`, `auto` by default. Both binaries apply Landlock on the main thread before the async runtime starts, so the restriction covers every thread. See `docs/DEPLOYMENT.md`.
 - End-to-end test of the `chimera-sensor` binary: start, connect, and check spool output against the JSON Schema (#31).
 - Property tests for capture, limits and spool retention (#32).
 - In-process Landlock confinement of the sensor on Linux (#111, ADR 0003): after start-up it can use only its spool directory (and read the shipper's state directory) and cannot make outbound TCP connections (ABI v4). `[sandbox] landlock = "auto" | "off" | "required"`, `auto` by default with a warning where the kernel lacks Landlock. Adds the `landlock` crate on Linux. See `docs/DEPLOYMENT.md`.
@@ -43,13 +41,16 @@ All notable changes to this project are recorded here. Crate semver and how sche
   passwords (#125). The SIEM uses it at HIGH 2 evaluation only, from v5.2. See `docs/SIEM_MAPPING.md` and
   `schemas/chimera.password-suppression.v1.schema.json`.
 - SSH decoy, phase 1 (#22), **off by default** (`[ssh]` table): records the client's identification string and
-  HASSH fingerprint as the new `ssh.handshake` kind (agreed with the SIEM as rev 1), then closes. No SSH
-  cryptography library, no key exchange, no credentials. `session.end` gains `ssh.kexinit_bytes` for SSH
-  sessions. Keep the decoy off until the SIEM supports `ssh.handshake`. See `docs/EVENT_SCHEMA.md`,
-  `docs/SIEM_MAPPING.md` and `docs/PROFILES.md`.
+  HASSH fingerprint as the new `ssh.handshake` kind (agreed with the SIEM as rev 1). `session.end` gains
+  `ssh.kexinit_bytes` for SSH sessions. Keep the decoy off until the SIEM supports `ssh.handshake`. Phase 2 (above)
+  completes the key exchange and records the sign-in attempts. See `docs/EVENT_SCHEMA.md`, `docs/SIEM_MAPPING.md`
+  and `docs/PROFILES.md`.
 
 ### Changed
 
+- Landlock (sensor and shipper): TCP `bind` is limited to the configured listen and metrics ports, and, where the kernel supports them (best effort, never required), device ioctls and abstract UNIX sockets and signals outside the sandbox are refused. The shipper warns when a host name in `siem.host` opens TCP port 53. `docs/DEPLOYMENT.md` lists what Landlock does not cover.
+- The container build context is an allow-list (`.dockerignore`), and the patterns that keep keys, configuration, spools, sensor state and `*.jsonl` out of it match at any depth. A test applies the rules to example paths.
+- `chimera-sensor` and `chimera-ship` handle SIGTERM like Ctrl-C (SIGINT): open sessions are ended and spooled, the cursor is committed and the final statistics are logged, so `systemctl stop` and `docker stop` shut them down cleanly. The container no longer waits for its stop timeout. End-to-end tests send SIGTERM to each binary.
 - The SSH decoy offers only `mlkem768x25519-sha256`, `curve25519-sha256` and the pre-standard name of `curve25519-sha256` for key exchange (with the extension and strict-key-exchange markers), and at most 8 sessions at a time are in the key exchange; the others wait their turn. A test asserts the offer. The decoy stays off by default.
 - `chimera-ship` refuses a TLS client key (`siem.client_key_file`) with any group or other permission bit on Unix, as the sensor does for its capture key, at start-up and in `check-config`. Windows has no mode bits: restrict the file's ACL.
 - `cargo-deny` and `cargo-audit` check only the shipped targets (#162).
@@ -63,6 +64,7 @@ All notable changes to this project are recorded here. Crate semver and how sche
   (#28).
 - Logs (#26): decoy log events now carry `decoy`, `src` and `session_id` (was `session`), and session start logs
   `src_port` (was `port`).
+- `command.attempt` URL extraction now follows the agreed contract more strictly (#158).
 
 ## 0.2.0 — 2026-12-02 (pre-release)
 
