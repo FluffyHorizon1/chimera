@@ -54,7 +54,7 @@ docker logs "$name" 2>&1 | grep -q 'decoy listening' || { docker logs "$name"; e
 
 user=$(docker inspect -f '{{.Config.User}}' "$name")
 readonly_rootfs=$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' "$name")
-uid=$(docker top "$name" -eo uid | awk 'NR == 2 { print $1 }')
+uid=$(docker top "$name" -eo pid,uid | awk 'NR == 2 { print $2 }')
 echo "image user: $user, running uid: $uid, read-only rootfs: $readonly_rootfs"
 [ "$user" = "65532:65532" ] && [ "$uid" = "65532" ] && [ "$readonly_rootfs" = "true" ] \
   || { echo "expected non-root (65532) with a read-only root filesystem" >&2; exit 1; }
