@@ -261,6 +261,10 @@ control. Do not publish a low port such as 23 directly either; it is the same ex
 
 ## Windows
 
+**Windows is best-effort for v0.x.** Linux, with the Debian/Ubuntu package and its hardened units, or the container, is
+the production platform; use Windows for evaluation and lab work. The programs build and their tests run on Windows in
+CI, but the controls below that exist on Linux do not all have a Windows counterpart yet.
+
 - Run each program as its own **virtual service account** (`NT SERVICE\chimera-sensor`, `NT SERVICE\chimera-ship`),
   for example with a service wrapper, never as LocalSystem or an Administrator. The sensor refuses an elevated
   start.
@@ -273,6 +277,19 @@ control. Do not publish a low port such as 23 directly either; it is the same ex
   `sensor-id` only (not `signing-key`), and Modify on its own state folder; the sensor account gets Read on the
   shipper's cursor. Disable inheritance and remove access for `Users`.
 - Keep the capture key and the TLS client key readable only by the account that uses them.
+
+### Windows: what is not covered yet
+
+| Area | Linux | Windows today |
+|---|---|---|
+| In-process confinement | Landlock (files, TCP ports, and more) | None. The service account, file permissions and the firewall rules below are the controls. Real confinement is deferred ([#207](https://github.com/FluffyHorizon1/chimera/issues/207)). |
+| Outbound traffic from the sensor | Refused in-process, and by the unit's restrictions | Only the Windows Firewall rule in [Egress control](#windows-firewall) when you apply it. |
+| Elevation check | Effective UID | Whether the process can open the first physical disk; some hosts read as unprivileged when elevated. Use a virtual service account. |
+| Capture key and TLS client key permissions | Checked at start; a key readable by others is refused | Not checked; restrict the file's ACL yourself. |
+| Stopping the service | `SIGTERM` and `SIGINT` end sessions, write the final statistics and commit the cursor | Ctrl-C only. A service wrapper must send Ctrl-C; there is no service-control integration. |
+| Service definition and installer | systemd units, Debian/Ubuntu package | None shipped; use a service wrapper. |
+| Container | Linux image | Not applicable (Linux containers only). |
+| Tests | Full suite, including confinement, shutdown and packaging tests | The cross-platform suite on `windows-2025`; Linux-only tests do not run. |
 
 ## Other platforms
 
