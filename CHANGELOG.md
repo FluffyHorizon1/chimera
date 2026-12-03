@@ -6,6 +6,7 @@ All notable changes to this project are recorded here. Crate semver and how sche
 
 ### Added
 
+- A non-required `Soak` workflow runs the ignored load and soak tests weekly and on request (`.github/workflows/soak.yml`, docs/TESTING.md).
 - Fuzz targets `ssh_kexinit`, `password_suppression` and `heartbeat_ssh_summary`, each with a synthetic seed corpus under `fuzz/seeds/`. As with every target, CI only builds them and replays the seeds; no random fuzzing runs in CI. See `docs/FUZZING.md`.
 - `docs/dependency-reviews/`: short written reviews of the `russh`, `landlock` and `md-5` dependencies (what they can do, what is constrained, when to review again), and a rule that a new direct dependency needs one. Not an external audit.
 - Docs: `docs/THREAT_MODEL.md` covers the SSH decoy, the shipper's client-key check and shutdown handling, the heartbeat, the container image and the Debian/Ubuntu package, and the Landlock limits; `docs/DEPLOYMENT.md` lists the SSH, command-line and heartbeat data the sensor stores and the spool ceilings.
