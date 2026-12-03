@@ -219,16 +219,22 @@ at `/var/lib/chimera-sensor` (`state/` and `spool/`); the configuration and capt
 ```sh
 docker run -d --name chimera-sensor --read-only --cap-drop ALL --security-opt no-new-privileges:true \
   -v /srv/chimera/etc:/etc/chimera:ro -v chimera-data:/var/lib/chimera-sensor \
-  -p 2323:2323 chimera
+  -p 127.0.0.1:2323:2323 chimera
 ```
 
 In `chimera.toml` set `state_dir = "/var/lib/chimera-sensor/state"`, `[spool] dir = "/var/lib/chimera-sensor/spool"`,
 and a decoy `listen = "0.0.0.0:<port>"` with `expose = true` (inside the container, a loopback listener can't be
-reached through a published port). Keep the container's ports at 1024 and above and map low ports on the host
-(`-p 23:2323`). Logs go to standard output (JSON Lines by default in the image). Landlock (`[sandbox] landlock =
-"auto"`) applies where the runtime's seccomp profile allows it, and otherwise logs a warning; `required` makes it
+reached through a published port). Keep the container's ports at 1024 and above. Logs go to standard output (JSON
+Lines by default in the image). Landlock (`[sandbox] landlock = "auto"`) applies where the runtime's seccomp profile allows it, and otherwise logs a warning; `required` makes it
 mandatory. To run `chimera-ship` from the same image, override the entrypoint:
 `--entrypoint /usr/local/bin/chimera-ship ... run --config /etc/chimera/chimera-ship.toml`.
+
+**Publish on loopback only.** Always give the host address in `-p` (`127.0.0.1:2323:2323`). `-p 2323:2323` publishes on
+every host interface, which is exposure to any network that can reach the host. Publishing beyond loopback needs the #49
+decision (see [OPERATIONS.md](OPERATIONS.md)). Docker adds its own forwarding rules, so a published port **bypasses
+host firewalls** such as ufw and the usual nftables input rules: a deny rule there does not stop it. Restrict published
+ports in the `DOCKER-USER` chain, or keep the publish address on loopback and forward from a host firewall you
+control. Do not publish a low port such as 23 directly either; it is the same exposure.
 
 ## Windows
 

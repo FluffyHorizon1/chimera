@@ -6,6 +6,7 @@ All notable changes to this project are recorded here. Crate semver and how sche
 
 ### Added
 
+- Container docs publish on the host's loopback only (`-p 127.0.0.1:2323:2323`) and say that publishing beyond loopback needs the #49 decision and that Docker bypasses host firewalls.
 - Docs refresh: ADR 0005 (still proposed) no longer calls `command.attempt` provisional or SSH planned, and records the standing constraint that an upload-accepting decoy records hash and length only; `docs/THREAT_MODEL.md` reflects shipper Landlock, the heartbeat and SSH phase 2 as delivered; `docs/OPERATIONS.md` and `docs/SIEM_MAPPING.md` say recorded URLs are never fetched, including by automated enrichment.
 - ADRs 0007 (password and raw-input capture mode), 0008 (sensor identity) and 0009 (loopback-only listeners, the expose opt-in and the exposure gate): records of decisions already made, with the `docs/adr/README.md` index updated.
 - ADR index and template (#41): `docs/adr/README.md` lists each architecture decision record with its status, and `docs/adr/TEMPLATE.md` is the starting point for a new one.
