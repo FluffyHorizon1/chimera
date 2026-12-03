@@ -51,6 +51,9 @@ cargo run -p chimera-sensor -- sensor-id --config chimera.toml     # prints the 
 cargo run -p chimera-sensor -- run --config chimera.toml
 ```
 
+Every setting, with its default and allowed values, is in [docs/CONFIG.md](docs/CONFIG.md); unknown keys are
+rejected at load.
+
 Each decoy runs when its table (`[telnet]`, `[http]`) is present in the configuration. Both listen on loopback by
 default (`127.0.0.1:2323` and `127.0.0.1:8080`), and events are written under `spool/`.
 

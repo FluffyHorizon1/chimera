@@ -226,8 +226,8 @@ impl HttpConfig {
             "http.max_sessions must be 1..=65536"
         );
         ensure!(
-            self.max_sessions_per_source >= 1,
-            "http.max_sessions_per_source must be at least 1"
+            (1..=self.max_sessions).contains(&self.max_sessions_per_source),
+            "http.max_sessions_per_source must be 1..=http.max_sessions"
         );
         ensure!(
             (1..=3600).contains(&self.idle_timeout_secs),
@@ -427,6 +427,13 @@ pub struct SpoolConfig {
     /// capture key always stay owner-only. Unix only.
     pub share_with_group: bool,
 }
+
+/// Upper bound for `spool.retention_days` and `spool.unshipped_max_days` (ten years).
+pub const MAX_RETENTION_DAYS: u32 = 3650;
+/// Upper bound for `spool.max_daily_bytes` (1 TiB).
+pub const MAX_SPOOL_BYTES: u64 = 1 << 40;
+/// Upper bound for `spool.max_total_bytes` (16 TiB).
+pub const MAX_SPOOL_TOTAL_BYTES: u64 = 16 << 40;
 
 /// Default `unshipped_max_days`: twice the default retention.
 pub const DEFAULT_UNSHIPPED_MAX_DAYS: u32 = 60;
@@ -674,8 +681,8 @@ impl SshConfig {
             "ssh.max_sessions must be 1..=65536"
         );
         ensure!(
-            self.max_sessions_per_source >= 1,
-            "ssh.max_sessions_per_source must be at least 1"
+            (1..=self.max_sessions).contains(&self.max_sessions_per_source),
+            "ssh.max_sessions_per_source must be 1..=ssh.max_sessions"
         );
         ensure!(
             (1..=3600).contains(&self.idle_timeout_secs),
@@ -815,8 +822,8 @@ impl TelnetConfig {
             "telnet.max_sessions must be 1..=65536"
         );
         ensure!(
-            self.max_sessions_per_source >= 1,
-            "telnet.max_sessions_per_source must be at least 1"
+            (1..=self.max_sessions).contains(&self.max_sessions_per_source),
+            "telnet.max_sessions_per_source must be 1..=telnet.max_sessions"
         );
         ensure!(
             (1..=3600).contains(&self.idle_timeout_secs),
@@ -939,18 +946,28 @@ impl Config {
         );
         self.capture.validate()?;
         ensure!(
-            self.spool.max_daily_bytes >= 4096,
-            "spool.max_daily_bytes must be at least 4096"
+            (4096..=MAX_SPOOL_BYTES).contains(&self.spool.max_daily_bytes),
+            "spool.max_daily_bytes must be 4096..={MAX_SPOOL_BYTES}"
+        );
+        ensure!(
+            self.spool.retention_days <= MAX_RETENTION_DAYS,
+            "spool.retention_days must be 0..={MAX_RETENTION_DAYS}"
+        );
+        ensure!(
+            !self.spool.dir.as_os_str().is_empty(),
+            "spool.dir must not be empty"
         );
         self.limits.validate(&self.spool)?;
         if self.spool.ship_state_dir.is_some() {
             ensure!(
-                self.spool.unshipped_max_days >= self.spool.retention_days,
-                "spool.unshipped_max_days must be at least spool.retention_days"
+                (self.spool.retention_days..=MAX_RETENTION_DAYS)
+                    .contains(&self.spool.unshipped_max_days),
+                "spool.unshipped_max_days must be at least spool.retention_days and at most {MAX_RETENTION_DAYS}"
             );
             ensure!(
-                self.spool.max_total_bytes >= self.spool.max_daily_bytes,
-                "spool.max_total_bytes must be at least spool.max_daily_bytes"
+                (self.spool.max_daily_bytes..=MAX_SPOOL_TOTAL_BYTES)
+                    .contains(&self.spool.max_total_bytes),
+                "spool.max_total_bytes must be at least spool.max_daily_bytes and at most {MAX_SPOOL_TOTAL_BYTES}"
             );
         }
         if let Some(t) = &self.telnet {
@@ -989,6 +1006,63 @@ impl Config {
             );
         }
         Ok(())
+    }
+
+    /// A short summary for `check-config`, safe to paste into a ticket: no paths, banners, host names, titles, key
+    /// material or key ids; only the settings that decide what the sensor does. Call on a validated config.
+    pub fn summary(&self) -> Vec<String> {
+        let mut out = vec![
+            format!(
+                "sensor: tenant {}, environment {}, queue {}",
+                self.sensor.tenant,
+                format!("{:?}", self.sensor.environment).to_lowercase(),
+                self.sensor.queue_capacity
+            ),
+            format!(
+                "spool: retention {} days, daily cap {} bytes, {}",
+                self.spool.retention_days,
+                self.spool.max_daily_bytes,
+                if self.spool.ship_state_dir.is_some() {
+                    format!(
+                        "shipping-aware (unshipped kept up to {} days, total cap {} bytes)",
+                        self.spool.unshipped_max_days, self.spool.max_total_bytes
+                    )
+                } else {
+                    "retention by age only".to_owned()
+                }
+            ),
+        ];
+        let decoy = |name: &str, listen: SocketAddr, expose: bool, profile: &str| {
+            format!(
+                "{name}: listen {listen}{}, profile {profile}",
+                if expose { " (expose = true)" } else { "" }
+            )
+        };
+        if let Some(t) = &self.telnet {
+            out.push(decoy("telnet", t.listen, t.expose, &t.profile));
+        }
+        if let Some(h) = &self.http {
+            out.push(decoy("http", h.listen, h.expose, &h.profile));
+        }
+        if let Some(s) = &self.ssh {
+            out.push(decoy("ssh", s.listen, s.expose, &s.profile));
+        }
+        out.push(match self.metrics.listen {
+            Some(m) => format!(
+                "metrics: endpoint {m}{}",
+                if self.metrics.expose {
+                    " (expose = true)"
+                } else {
+                    ""
+                }
+            ),
+            None => "metrics: no endpoint".to_owned(),
+        });
+        out.push(match self.health.event_interval_secs {
+            0 => "health: sensor.health off".to_owned(),
+            n => format!("health: sensor.health every {n} s"),
+        });
+        out
     }
 
     /// Decoy listeners opted in to a non-loopback address (`expose = true`). Call on a validated config.
@@ -1174,6 +1248,89 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn every_table_rejects_unknown_keys() {
+        let base = "[sensor]\nname = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n";
+        let decoy = "[telnet]\n";
+        for table in [
+            "spool", "limits", "metrics", "health", "telnet", "http", "ssh",
+        ] {
+            let decoy = if table == "telnet" { "" } else { decoy };
+            let text = format!("{base}{decoy}[{table}]\nno_such_setting = 1\n");
+            let err = format!("{:#}", parse(&text).unwrap_err());
+            assert!(err.contains("no_such_setting"), "[{table}]: {err}");
+        }
+        let err = format!(
+            "{:#}",
+            parse(&format!("{base}typo = 1\n{decoy}")).unwrap_err()
+        );
+        assert!(err.contains("typo"), "[sensor]: {err}");
+        let text = format!("{base}{decoy}[capture]\nno_such_setting = 1\n");
+        assert!(Config::parse(&text).is_err(), "[capture]");
+        assert!(
+            Config::parse(&format!("{base}{decoy}[nonsense]\n")).is_err(),
+            "unknown table"
+        );
+    }
+
+    #[test]
+    fn spool_ranges_are_checked() {
+        let base = "[sensor]\nname = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n[telnet]\n";
+        let ok = |spool: &str| parse(&format!("{base}[spool]\n{spool}")).is_ok();
+        assert!(ok("retention_days = 0\n"));
+        assert!(ok("retention_days = 3650\nunshipped_max_days = 3650\n"));
+        assert!(!ok("retention_days = 3651\n"));
+        assert!(!ok("max_daily_bytes = 4095\n"));
+        assert!(ok(
+            "max_daily_bytes = 1099511627776\nmax_total_bytes = 1099511627776\n"
+        ));
+        assert!(!ok("max_daily_bytes = 1099511627777\n"));
+        assert!(!ok("dir = \"\"\n"));
+        let shipping = "ship_state_dir = \"ship-state\"\n";
+        assert!(!ok(&format!("{shipping}unshipped_max_days = 3651\n")));
+        assert!(!ok(&format!(
+            "{shipping}max_total_bytes = 17592186044417\n"
+        )));
+        assert!(ok(&format!("{shipping}max_total_bytes = 17592186044416\n")));
+    }
+
+    #[test]
+    fn per_source_session_caps_stay_within_the_decoy_cap() {
+        let base = "[sensor]\nname = \"a\"\ndeployment_id = \"b\"\ntenant = \"t\"\n";
+        for decoy in ["telnet", "http", "ssh"] {
+            let ok = |v: &str| parse(&format!("{base}[{decoy}]\nmax_sessions = 8\n{v}")).is_ok();
+            assert!(ok("max_sessions_per_source = 8\n"), "{decoy}");
+            assert!(!ok("max_sessions_per_source = 9\n"), "{decoy}");
+            assert!(!ok("max_sessions_per_source = 0\n"), "{decoy}");
+        }
+    }
+
+    #[test]
+    fn summary_is_safe_to_share() {
+        let c = parse(
+            "[sensor]\nname = \"zq-name\"\ndeployment_id = \"zq-deploy\"\ntenant = \"scs\"\n\
+             state_dir = \"/home/alice/state\"\n[spool]\ndir = \"/home/alice/spool\"\n\
+             ship_state_dir = \"/home/alice/ship\"\n[telnet]\nhostname = \"zq-host\"\n\
+             banner = \"zq banner\"\n[http]\nlisten = \"127.0.0.1:8081\"\ntitle = \"zq title\"\n\
+             server_header = \"zq-server\"\n[ssh]\nlisten = \"127.0.0.1:2223\"\n\
+             server_version = \"SSH-2.0-zqd\"\n[metrics]\nlisten = \"127.0.0.1:9100\"\n",
+        )
+        .unwrap();
+        let text = c.summary().join("\n");
+        for leak in ["zq", "alice", "capture.key", "test-k1"] {
+            assert!(!text.contains(leak), "{leak} in the summary");
+        }
+        for want in [
+            "tenant scs",
+            "retention 30 days",
+            "telnet: listen",
+            "http: listen",
+            "ssh: listen",
+        ] {
+            assert!(text.contains(want), "{want} missing from the summary");
+        }
     }
 
     #[test]
