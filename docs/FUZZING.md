@@ -16,6 +16,9 @@ needs a nightly toolchain and `libfuzzer-sys`. The workspace builds, checks and 
 | `config` | `chimera.toml` and `chimera-ship.toml` parsing and validation | No panic (validation runs as part of parsing) |
 | `command` | Command classification and URL extraction for login-prompt lines (#103) | At most 8 URLs, each 1-256 bytes with no user information, query or fragment; the recorded line fits 1024 bytes of JSON |
 | `ssh` | SSH decoy input: the client identification line and key exchange offer (`ClientDecoder`), in arbitrary chunks, and the `ssh.handshake` built from them (#22) | Chunked decoding equals one-shot decoding; every resulting `ssh.handshake` passes the agreed rev 1 checks; `client_version` fits 255 bytes |
+| `ssh_kexinit` | `client_version` and `parse_kexinit` directly, from structured input, and the incremental `ClientDecoder` fed in chunks (#22) | A recorded version line fits 255 bytes with no control characters; a parsed key exchange offer holds only ASCII graphic names; chunked decoding equals one-shot decoding |
+| `password_suppression` | The password-suppression list reader (`suppression::build_at`): byte-order mark, LF and CRLF lines, blank and over-long lines, in arbitrary bytes (#24) | The result matches an independent model of the documented line rules; entries are sorted and distinct; the counters add up |
+| `heartbeat_ssh_summary` | Parsing and validating `sensor.heartbeat` and the `ssh` members of `session.end` through `Event::from_json`, plus the SIEM mapping (#27, #22) | Accepted events stay within the agreed bounds, re-serialise stably and map to a sensor-wide `CorrEvent` where required |
 
 Seed inputs are in `fuzz/seeds/<target>/`. They are synthetic only: the published examples, golden records and
 signature test vectors, the example configurations, and hand-written protocol samples. Inputs that once crashed a

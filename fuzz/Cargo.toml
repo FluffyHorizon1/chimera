@@ -16,6 +16,7 @@ members = ["."]
 [dependencies]
 libfuzzer-sys = "0.4"
 serde_json = "1"
+zeroize = "1"
 chimera-event = { path = "../crates/chimera-event" }
 chimera-sensor = { path = "../crates/chimera-sensor" }
 chimera-ship = { path = "../crates/chimera-ship" }
@@ -89,6 +90,27 @@ bench = false
 [[bin]]
 name = "ssh"
 path = "fuzz_targets/ssh.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssh_kexinit"
+path = "fuzz_targets/ssh_kexinit.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "password_suppression"
+path = "fuzz_targets/password_suppression.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "heartbeat_ssh_summary"
+path = "fuzz_targets/heartbeat_ssh_summary.rs"
 test = false
 doc = false
 bench = false
