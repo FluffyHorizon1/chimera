@@ -79,6 +79,8 @@ mode `omit` is sent as `none` (the SIEM rejects `omit`).
 
 ## Compatibility
 
+The versioning policy for crate semver, schema bumps and `FIELD_REV` switches is [VERSIONING.md](VERSIONING.md) (#47). The rules below are the wire contract.
+
 - Adding an optional field, a new `kind`, or a new value of an enumerated string (such as `reason`) keeps
   `chimera.event/1`.
 - Removing or renaming a field, changing a type, or changing a field's meaning bumps the version to
