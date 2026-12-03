@@ -644,6 +644,8 @@ async fn run(config: Config, policy: PasswordPolicy, started: StartedUp) -> Resu
         "per-source limits"
     );
 
+    let stop_signal = stop_signal()?;
+    tokio::pin!(stop_signal);
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut servers = JoinSet::new();
     if let Some(telnet) = config.telnet.clone() {
@@ -695,9 +697,8 @@ async fn run(config: Config, policy: PasswordPolicy, started: StartedUp) -> Resu
     }
 
     tokio::select! {
-        r = tokio::signal::ctrl_c() => {
-            r.context("waiting for Ctrl-C")?;
-            tracing::info!("shutting down");
+        signal = &mut stop_signal => {
+            tracing::info!(signal, "shutting down");
         }
         r = &mut writer => {
             // The spool writer only stops early on an I/O error; without storage there is no point running decoys.
@@ -750,6 +751,31 @@ async fn run(config: Config, policy: PasswordPolicy, started: StartedUp) -> Resu
         "per-source limits: totals"
     );
     Ok(())
+}
+
+/// Resolves when the process is asked to stop: Ctrl-C (SIGINT) or, on Unix, SIGTERM, which is what `systemctl stop`
+/// and `docker stop` send. The handlers are installed before this returns, so a signal sent right after start-up is
+/// not lost. Without a handler SIGTERM ends the process at once, and as a container's first process it is ignored.
+fn stop_signal() -> Result<impl std::future::Future<Output = &'static str>> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).context("installing the SIGTERM handler")?;
+        let mut int = signal(SignalKind::interrupt()).context("installing the SIGINT handler")?;
+        Ok(async move {
+            tokio::select! {
+                _ = term.recv() => "SIGTERM",
+                _ = int.recv() => "SIGINT",
+            }
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(async {
+            let _ = tokio::signal::ctrl_c().await;
+            "Ctrl-C"
+        })
+    }
 }
 
 /// In-process Landlock confinement (#111), applied on the main thread once the identity and keys are loaded and

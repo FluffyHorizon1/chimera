@@ -12,8 +12,9 @@ use chimera_event::{
     AuthAttempt, EndReason, Environment, Event, EventBody, PasswordMode, SensorInfo, SshHandshake,
     SshStage,
 };
+use chimera_sensor::admission::Admission;
 use chimera_sensor::capture::PasswordPolicy;
-use chimera_sensor::config::SshConfig;
+use chimera_sensor::config::{LimitsConfig, SshConfig};
 use chimera_sensor::sink::EventSink;
 use chimera_sensor::ssh::SshDecoy;
 use russh::client::KeyboardInteractiveAuthResponse;
@@ -50,17 +51,17 @@ fn sensor() -> SensorInfo {
 }
 
 async fn start(config: SshConfig) -> Harness {
+    start_with(config, LimitsConfig::default()).await
+}
+
+async fn start_with(config: SshConfig, limits: LimitsConfig) -> Harness {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (sink, events) = EventSink::channel(1024);
-    let decoy = Arc::new(SshDecoy::new(
-        config,
-        TENANT.into(),
-        sensor(),
-        keyed(),
-        4096,
-        sink,
-    ));
+    let decoy = Arc::new(
+        SshDecoy::new(config, TENANT.into(), sensor(), keyed(), 4096, sink)
+            .with_admission(Arc::new(Admission::new(&limits))),
+    );
     let (stop, stop_rx) = watch::channel(false);
     let server = tokio::spawn(decoy.serve(listener, stop_rx));
     Harness {
@@ -468,6 +469,72 @@ async fn password_attempts_are_recorded_refused_and_limited() {
     assert!(!common::json_lines(&events).contains("pässwörd"));
 }
 
+/// Nothing ever authenticates, so no session channel, command, shell or port forward exists. A client that opens
+/// one anyway (before or after failed attempts) is refused, and a forward to a loopback listener that this test
+/// owns never connects there.
+#[tokio::test]
+async fn no_channel_command_or_forward_is_ever_available() {
+    let canary = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    canary.set_nonblocking(true).unwrap();
+    let canary_port = canary.local_addr().unwrap().port();
+    let marker = std::env::temp_dir().join(format!("chimera-ssh-marker-{canary_port}"));
+    let _ = std::fs::remove_file(&marker);
+
+    let h = start(SshConfig {
+        max_attempts: 10,
+        ..fast()
+    })
+    .await;
+    let c = connect(h.addr).await;
+    // Before any authentication attempt.
+    assert!(
+        timeout(T, c.channel_open_session()).await.unwrap().is_err(),
+        "a session channel opened before authentication"
+    );
+    // The connection may have been dropped by now; the rest is best effort on a fresh connection.
+    let mut c = connect(h.addr).await;
+    let r = c
+        .authenticate_password(format!("$(touch {})", marker.display()), "x")
+        .await;
+    assert!(!r.unwrap().success());
+    for attempt in 0..2 {
+        let opened = timeout(
+            T,
+            c.channel_open_direct_tcpip("127.0.0.1", u32::from(canary_port), "127.0.0.1", 12345),
+        )
+        .await
+        .unwrap();
+        assert!(opened.is_err(), "attempt {attempt}: a forward opened");
+        let opened = timeout(T, c.channel_open_session()).await.unwrap();
+        assert!(
+            opened.is_err(),
+            "attempt {attempt}: a session channel opened"
+        );
+        // Whether the connection survives the refusal is up to the SSH library; a new one must not either.
+        c = connect(h.addr).await;
+        let r = c.authenticate_password("root", "http://127.0.0.1/x").await;
+        assert!(!r.unwrap().success());
+    }
+    drop(c);
+    // Keyboard-interactive and publickey leave the decoy without a channel as well.
+    let mut c = connect(h.addr).await;
+    let r = c.authenticate_none("root").await.unwrap();
+    assert!(!r.success());
+    assert!(timeout(T, c.channel_open_session()).await.unwrap().is_err());
+    drop(c);
+    let events = h.stop().await;
+    for e in &events {
+        if let EventBody::AuthAttempt(a) = &e.body {
+            assert!(!a.success);
+        }
+    }
+    assert!(
+        matches!(canary.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "the decoy connected to a host named by the client"
+    );
+    assert!(!marker.exists(), "client input was executed");
+}
+
 #[tokio::test]
 async fn keyboard_interactive_rounds_capture_the_first_response_and_share_the_budget() {
     let mut h = start(SshConfig {
@@ -661,4 +728,122 @@ fn server_version_rules() {
         ))
         .is_err()
     );
+}
+
+/// The names in the first name-list (key exchange algorithms) of the decoy's own `SSH_MSG_KEXINIT`.
+async fn server_kex_offer(s: &mut TcpStream) -> Vec<String> {
+    s.write_all(b"SSH-2.0-Synthetic_1.0\r\n").await.unwrap();
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = timeout(T, s.read(&mut buf)).await.unwrap().unwrap();
+        assert!(n > 0, "decoy closed early");
+        seen.extend_from_slice(&buf[..n]);
+        let Some(nl) = seen.iter().position(|b| *b == b'\n') else {
+            continue;
+        };
+        let packet = &seen[nl + 1..];
+        if packet.len() < 4 {
+            continue;
+        }
+        let len = u32::from_be_bytes(packet[..4].try_into().unwrap()) as usize;
+        if packet.len() < 4 + len {
+            continue;
+        }
+        let padding = packet[4] as usize;
+        let payload = &packet[5..4 + len - padding];
+        assert_eq!(payload[0], 20, "not a KEXINIT");
+        let list_len = u32::from_be_bytes(payload[17..21].try_into().unwrap()) as usize;
+        let list = std::str::from_utf8(&payload[21..21 + list_len]).unwrap();
+        return list.split(',').map(str::to_owned).collect();
+    }
+}
+
+#[tokio::test]
+async fn offers_only_the_cheap_key_exchanges() {
+    let h = start(fast()).await;
+    let mut s = TcpStream::connect(h.addr).await.unwrap();
+    let offer = server_kex_offer(&mut s).await;
+    // The two at-names are built in parts: the scan for real e-mail addresses reads any `name@domain` text.
+    let expected: Vec<String> = vec![
+        "mlkem768x25519-sha256".into(),
+        "curve25519-sha256".into(),
+        format!("curve25519-sha256@{}", "libssh.org"),
+        "ext-info-s".into(),
+        format!("kex-strict-s-v00@{}", "openssh.com"),
+    ];
+    assert_eq!(offer, expected);
+    // No Diffie-Hellman group of any size, no group exchange, and no elliptic-curve NIST variant.
+    for name in &offer {
+        assert!(
+            !name.contains("diffie-hellman") && !name.starts_with("ecdh-"),
+            "{name}"
+        );
+    }
+    drop(s);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_client_offering_only_a_dh_group_gets_no_key_exchange() {
+    let mut h = start(fast()).await;
+    let mut s = TcpStream::connect(h.addr).await.unwrap();
+    let _ = read_server_hello(&mut s).await;
+    let lists = [
+        "diffie-hellman-group18-sha512",
+        "ssh-ed25519",
+        "aes128-ctr",
+        "aes128-ctr",
+        "hmac-sha2-256",
+        "hmac-sha2-256",
+        "none",
+        "none",
+        "",
+        "",
+    ];
+    s.write_all(b"SSH-2.0-Synthetic_1.0\r\n").await.unwrap();
+    s.write_all(&kexinit_packet(lists)).await.unwrap();
+    let events = h.session().await;
+    assert_eq!(end(&events).reason, EndReason::ProtocolError);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn stalled_clients_hold_a_bounded_number_of_handshake_slots() {
+    use chimera_sensor::ssh::MAX_CONCURRENT_HANDSHAKES;
+    let h = start_with(
+        SshConfig {
+            max_sessions: 64,
+            max_sessions_per_source: 64,
+            idle_timeout_secs: 30,
+            ..fast()
+        },
+        LimitsConfig {
+            max_sessions_per_source: 64,
+            connect_burst_per_source: 64,
+            ..LimitsConfig::default()
+        },
+    )
+    .await;
+    // Fill every slot with a client that connects and says nothing.
+    let mut stalled = Vec::new();
+    for _ in 0..MAX_CONCURRENT_HANDSHAKES {
+        let mut s = TcpStream::connect(h.addr).await.unwrap();
+        let _ = read_server_hello(&mut s).await;
+        stalled.push(s);
+    }
+    // One more is not served until a slot is free: no identification line yet.
+    let mut extra = TcpStream::connect(h.addr).await.unwrap();
+    let mut buf = [0u8; 64];
+    let early = timeout(Duration::from_secs(1), extra.read(&mut buf)).await;
+    assert!(
+        early.is_err(),
+        "served while every slot was held: {early:?}"
+    );
+    // The slots are given back after a few seconds, even though the stalled clients stay connected.
+    let hello = read_server_hello(&mut extra).await;
+    assert!(hello.starts_with(b"SSH-2.0-"), "{hello:?}");
+    drop(stalled);
+    drop(extra);
+    h.stop().await;
 }

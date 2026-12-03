@@ -39,7 +39,8 @@ The units in [`packaging/systemd`](../packaging/systemd) are the reference:
 `packaging/deb/build-deb.sh` builds `chimera_<version>_amd64.deb` from release binaries; the non-required
 `Packages` workflow builds it on every push to `main`, installs it in a clean Ubuntu 24.04 container
 (`packaging/deb/test-install.sh`) and keeps it as a workflow artefact. It is not published to any package
-repository. The package installs:
+repository. The separate non-required `Systemd units` workflow installs it on a GitHub-hosted Ubuntu runner (real
+systemd) and starts both hardened units (`packaging/deb/test-systemd.sh`). The package installs:
 
 | Path | Contents |
 | --- | --- |
