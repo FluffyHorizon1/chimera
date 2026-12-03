@@ -21,7 +21,6 @@ use std::net::SocketAddr;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
-use tracing_subscriber::EnvFilter;
 
 async fn bind(name: &str, addr: SocketAddr) -> Result<TcpListener> {
     let listener = TcpListener::bind(addr)
@@ -47,6 +46,9 @@ enum Command {
         /// Start even as root or Administrator (not recommended; see docs/DEPLOYMENT.md).
         #[arg(long)]
         allow_root: bool,
+        /// Log output format: `text` (default) or `json` (JSON Lines; see docs/LOGGING.md).
+        #[arg(long, value_enum, default_value_t = LogFormatArg::Text)]
+        log_format: LogFormatArg,
     },
     /// Validate a configuration file (and load its capture key) and print the effective settings.
     CheckConfig {
@@ -404,15 +406,15 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
-        Command::Run { config, allow_root } => {
+        Command::Run {
+            config,
+            allow_root,
+            log_format,
+        } => {
             // Before anything else, so that no state is created with root ownership (#17).
             let privileged =
                 chimera_sensor::privilege::check(chimera_sensor::privilege::current(), allow_root)?;
-            tracing_subscriber::fmt()
-                .with_env_filter(
-                    EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-                )
-                .init();
+            chimera_sensor::logging::init(log_format.into());
             if privileged {
                 tracing::warn!(
                     "running decoys as root/Administrator because --allow-root was given; this is not recommended"
@@ -685,4 +687,20 @@ async fn run(config: Config, policy: PasswordPolicy) -> Result<()> {
         "per-source limits: totals"
     );
     Ok(())
+}
+
+/// `--log-format` values.
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum LogFormatArg {
+    Text,
+    Json,
+}
+
+impl From<LogFormatArg> for chimera_sensor::logging::LogFormat {
+    fn from(arg: LogFormatArg) -> Self {
+        match arg {
+            LogFormatArg::Text => Self::Text,
+            LogFormatArg::Json => Self::Json,
+        }
+    }
 }

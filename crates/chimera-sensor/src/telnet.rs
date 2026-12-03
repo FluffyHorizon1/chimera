@@ -359,7 +359,7 @@ impl<'a> Session<'a> {
         let cfg = &decoy.config;
         let started = Instant::now();
         let deadline = self.deadline;
-        tracing::info!(src = %self.src.ip, port = self.src.port, session = %self.id, "telnet: session start");
+        tracing::info!(decoy = "telnet", src = %self.src.ip, src_port = self.src.port, session_id = %self.id, "telnet: session start");
         self.emit(EventBody::SessionStart(SessionStart {
             transport: Transport::Tcp,
         }));
@@ -386,7 +386,7 @@ impl<'a> Session<'a> {
         let _ = stream.shutdown().await;
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         tracing::info!(
-            src = %self.src.ip, session = %self.id, ?reason, attempts = self.attempts,
+            decoy = "telnet", src = %self.src.ip, session_id = %self.id, ?reason, attempts = self.attempts,
             bytes_in = raw.total(), "telnet: session end"
         );
         let bytes_in = raw.total();
@@ -508,7 +508,7 @@ impl<'a> Session<'a> {
         if let Some(body) = command::telnet_login(&line.bytes, line.truncated, number) {
             self.commands += 1;
             tracing::info!(
-                src = %self.src.ip, session = %self.id, command = self.commands,
+                decoy = "telnet", src = %self.src.ip, session_id = %self.id, command = self.commands,
                 urls = body.urls.as_ref().map_or(0, Vec::len), "telnet: command attempt"
             );
             self.emit(EventBody::CommandAttempt(body));
@@ -519,7 +519,7 @@ impl<'a> Session<'a> {
         self.attempts += 1;
         let username = capture::text(&user.bytes, user.truncated);
         tracing::info!(
-            src = %self.src.ip, session = %self.id, attempt = self.attempts,
+            decoy = "telnet", src = %self.src.ip, session_id = %self.id, attempt = self.attempts,
             username = ?username.text, "telnet: login attempt"
         );
         let password = self

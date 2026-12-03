@@ -6,7 +6,6 @@ use chimera_ship::config::Config;
 use chimera_ship::shipper::ShipStats;
 use clap::{Parser, Subcommand};
 use tokio::sync::watch;
-use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
 #[command(
@@ -25,6 +24,9 @@ enum Command {
     Run {
         #[arg(short, long, default_value = "chimera-ship.toml")]
         config: PathBuf,
+        /// Log output format: `text` (default) or `json` (JSON Lines; see docs/LOGGING.md).
+        #[arg(long, value_enum, default_value_t = LogFormatArg::Text)]
+        log_format: LogFormatArg,
     },
     /// Validate a configuration file and print the sensor_id and the SIEM device_id derived from it (and load the
     /// TLS material if shipping is enabled). Never creates the sensor identity.
@@ -66,12 +68,8 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
-        Command::Run { config } => {
-            tracing_subscriber::fmt()
-                .with_env_filter(
-                    EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-                )
-                .init();
+        Command::Run { config, log_format } => {
+            chimera_ship::logging::init(log_format.into());
             let config = Config::load(&config)?;
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -87,6 +85,22 @@ fn main() -> Result<()> {
                     });
                     chimera_ship::run(&config, Arc::new(ShipStats::default()), rx).await
                 })
+        }
+    }
+}
+
+/// `--log-format` values.
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum LogFormatArg {
+    Text,
+    Json,
+}
+
+impl From<LogFormatArg> for chimera_ship::logging::LogFormat {
+    fn from(arg: LogFormatArg) -> Self {
+        match arg {
+            LogFormatArg::Text => Self::Text,
+            LogFormatArg::Json => Self::Json,
         }
     }
 }

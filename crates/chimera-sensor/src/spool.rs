@@ -453,7 +453,7 @@ impl OversizedLog {
         // Never the content: only its kind, session and size.
         tracing::warn!(
             kind,
-            session = %session,
+            session_id = %session,
             bytes,
             max_bytes = MAX_EVENT_BYTES,
             dropped = self.pending,

@@ -91,6 +91,12 @@ impl LogBuffer {
         tracing::subscriber::set_global_default(subscriber).unwrap();
     }
 
+    /// A `MakeWriter` for this buffer, for tests that build their own subscriber.
+    pub fn make_writer(&self) -> impl Fn() -> LogBuffer + Send + Sync + 'static {
+        let writer = self.clone();
+        move || writer.clone()
+    }
+
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
     }

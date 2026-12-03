@@ -7,6 +7,7 @@ All notable changes to this project are recorded here.
 ### Added
 
 - `docs/CONFIG.md`: every sensor and shipper setting with its default and allowed values (#28).
+- `--log-format json` for `chimera-sensor run` and `chimera-ship run`: JSON Lines logs (#26). See `docs/LOGGING.md`.
 - Shipper backlog gauges `chimera_ship_backlog_bytes` and `chimera_ship_backlog_files`: spool data after the
   committed cursor, on the metrics endpoint and in the periodic metrics logs (#130). See `docs/METRICS.md`.
 - `chimera-sensor hmac-passwords`: a common-password suppression list for the SIEM
@@ -27,6 +28,8 @@ All notable changes to this project are recorded here.
   empty. A configuration outside these bounds now fails at load.
 - `check-config` (sensor and shipper) prints a short summary that is safe to share instead of the full configuration
   (#28).
+- Logs (#26): decoy log events now carry `decoy`, `src` and `session_id` (was `session`), and session start logs
+  `src_port` (was `port`).
 
 ## 0.2.0 — 2026-12-02 (pre-release)
 
