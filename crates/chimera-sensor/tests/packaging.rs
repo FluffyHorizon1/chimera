@@ -167,3 +167,113 @@ fn units_score_low_on_systemd_analyze_security() {
         assert!(score <= MAX_EXPOSURE, "{unit}: {line}");
     }
 }
+
+// ---------- container build context (.dockerignore) ----------
+
+/// Docker's pattern syntax for the parts used in `.dockerignore`: `*` and `?` stay within one path segment and
+/// `**/` matches any number of directories (including none).
+fn glob(pattern: &[u8], path: &[u8]) -> bool {
+    match pattern {
+        [] => path.is_empty(),
+        [b'*', b'*', b'/', rest @ ..] => {
+            // Zero directories, or skip one segment and try again.
+            glob(rest, path)
+                || path
+                    .iter()
+                    .position(|c| *c == b'/')
+                    .is_some_and(|i| glob(pattern, &path[i + 1..]))
+        }
+        [b'*', rest @ ..] => {
+            let end = path.iter().position(|c| *c == b'/').unwrap_or(path.len());
+            (0..=end).any(|n| glob(rest, &path[n..]))
+        }
+        [b'?', rest @ ..] => path.first().is_some_and(|c| *c != b'/') && glob(rest, &path[1..]),
+        [c, rest @ ..] => path.first() == Some(c) && glob(rest, &path[1..]),
+    }
+}
+
+/// Whether the build context includes `path`: the last pattern matching it or one of its parent directories decides.
+fn in_build_context(rules: &[(bool, String)], path: &str) -> bool {
+    let mut end = 0;
+    for segment in path.split('/') {
+        end += segment.len();
+        let prefix = &path[..end];
+        end += 1;
+        let mut excluded = false;
+        for (include, pattern) in rules {
+            if glob(pattern.as_bytes(), prefix.as_bytes()) {
+                excluded = !include;
+            }
+        }
+        if excluded {
+            return false;
+        }
+    }
+    true
+}
+
+#[test]
+fn the_build_context_is_an_allow_list_that_never_sends_keys_or_data() {
+    let text =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.dockerignore"))
+            .unwrap();
+    let rules: Vec<(bool, String)> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| match l.strip_prefix('!') {
+            Some(p) => (true, p.to_owned()),
+            None => (false, l.to_owned()),
+        })
+        .collect();
+    assert_eq!(rules[0], (false, "*".to_owned()), "not an allow-list");
+
+    // What the build needs.
+    for path in [
+        "Cargo.toml",
+        "Cargo.lock",
+        "rust-toolchain.toml",
+        ".cargo/config.toml",
+        "crates/chimera-sensor/src/main.rs",
+        "crates/chimera-sensor/src/spool.rs",
+        "crates/chimera-ship/src/state.rs",
+        "crates/chimera-event/Cargo.toml",
+        "tools/build-version.rs",
+        "schemas/chimera.event.v1.schema.json",
+        "chimera.example.toml",
+        "crates/chimera-event/tests/golden/auth_attempt.jsonl",
+    ] {
+        assert!(
+            in_build_context(&rules, path),
+            "{path} is not sent but the build needs it"
+        );
+    }
+    // What must never reach the builder, at the root or nested.
+    for path in [
+        ".git/config",
+        ".github/workflows/ci.yml",
+        "target/release/chimera-sensor",
+        "crates/chimera-sensor/target/debug/x",
+        "chimera.toml",
+        "chimera-ship.toml",
+        "capture.key",
+        "crates/chimera-sensor/capture.key",
+        "crates/chimera-ship/tests/client.key",
+        "tools/scratch/ca.pem",
+        "tools/.env",
+        "crates/chimera-sensor/chimera.toml",
+        "spool/events-2026-12-03.jsonl",
+        "crates/chimera-sensor/spool/events-2026-12-03.jsonl",
+        "tools/scratch/state/signing-key",
+        "tools/ship-state/cursor",
+        "tools/scratch/events-2026-12-03.jsonl",
+        "fuzz/corpus/x",
+        "docs/OPERATIONS.md",
+        "chimera-capture.key",
+    ] {
+        assert!(
+            !in_build_context(&rules, path),
+            "{path} would reach the builder"
+        );
+    }
+}

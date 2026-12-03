@@ -49,6 +49,7 @@ All notable changes to this project are recorded here. Crate semver and how sche
 
 ### Changed
 
+- The container build context is an allow-list (`.dockerignore`), and the patterns that keep keys, configuration, spools, sensor state and `*.jsonl` out of it match at any depth. A test applies the rules to example paths.
 - `cargo-deny` and `cargo-audit` check only the shipped targets (#162).
 - Docs record the agreed SIEM ingest order (schema check before signature verification), the future-only timestamp clamp, how a saturated u32 counter is displayed, and the wording "fields outside supported revs" (#163).
 - The `source_limits` flood test has its own timeout so it stays stable under load (#142, PR #164).
