@@ -313,7 +313,7 @@ pub fn modes(share_with_group: bool) -> (u32, u32) {
 /// Create the spool directory and give it, and every spool file already in it, the configured permissions (#21):
 /// on Unix the directory and file modes of [`modes`]; on Windows, without `share_with_group`, an owner-only access
 /// control list that every file inherits (with it, the operator's ACL is kept; docs/DEPLOYMENT.md).
-fn create_dir(dir: &Path, share_with_group: bool) -> io::Result<()> {
+pub fn create_dir(dir: &Path, share_with_group: bool) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {

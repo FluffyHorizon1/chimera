@@ -165,3 +165,10 @@ log_interval_secs = 0
 # shutdown. Nothing is written while nothing is lost. 0 turns it off.
 [health]
 event_interval_secs = 300
+
+# In-process Landlock confinement (Linux, #111; docs/DEPLOYMENT.md). After start-up the sensor restricts itself to its
+# spool directory (and read access to spool.ship_state_dir) and refuses outbound TCP connections. "auto" (the
+# default) applies it where the kernel supports it and logs a warning where it does not; "off" never applies it;
+# "required" refuses to start unless it is completely enforced.
+[sandbox]
+landlock = "auto"
