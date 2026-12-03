@@ -2,7 +2,8 @@
 
 Every setting of `chimera-sensor` (`chimera.toml`) and `chimera-ship` (`chimera-ship.toml`), with its default and
 allowed values. The commented examples are [`chimera.example.toml`](../chimera.example.toml) and
-[`chimera-ship.example.toml`](../chimera-ship.example.toml).
+[`chimera-ship.example.toml`](../chimera-ship.example.toml). The operator guide is [OPERATIONS.md](OPERATIONS.md);
+this document is the reference, not a second copy of those settings.
 
 ## Rules
 

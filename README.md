@@ -26,6 +26,7 @@ Events are written to a local JSON Lines spool, with a daily size cap and automa
 limits (below) stop one noisy peer from dominating the event queue or the daily spool budget.
 
 - Architecture and phase plan: [`docs/DESIGN.md`](docs/DESIGN.md)
+- Operator guide (lab deploy, configuration pointer, runbook): [`docs/OPERATIONS.md`](docs/OPERATIONS.md)
 - Event format: [`docs/EVENT_SCHEMA.md`](docs/EVENT_SCHEMA.md)
 - Shipping to the SIEM: [`docs/SHIPPING.md`](docs/SHIPPING.md); crate layout: [`docs/adr/0001-crate-layout.md`](docs/adr/0001-crate-layout.md)
 - Runtime metrics and the `sensor.health` event: [`docs/METRICS.md`](docs/METRICS.md)
@@ -160,8 +161,10 @@ expose = true                # explicit opt-in for this listener only
 network. Each exposed listener is named in a `DECOY EXPOSED` warning at startup (and by `check-config`).
 
 Exposing a decoy invites hostile traffic, and a decoy reachable from the internet is a decision for the project owner,
-not a configuration default. Before you set `expose = true`, follow the deployment guidance in
-[`docs/DESIGN.md`](docs/DESIGN.md) §7:
+not a configuration default. The **first pilot** and **any internet exposure** need a recorded decision under the
+[#49 gate](https://github.com/FluffyHorizon1/chimera/issues/49) and must not be done otherwise. The operator steps
+are in [`docs/OPERATIONS.md`](docs/OPERATIONS.md#loopback-only-defaults). Before you set `expose = true` on a private
+network, follow the deployment guidance in [`docs/DESIGN.md`](docs/DESIGN.md) §7:
 
 - run it as an unprivileged user (never root/Administrator: `chimera-sensor run` refuses unless given
   `--allow-root`) on an isolated host, using the hardened service units in [`packaging/systemd`](packaging/systemd)

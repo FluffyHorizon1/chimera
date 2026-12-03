@@ -1,8 +1,11 @@
 # Deploying Chimera with least privilege (#17)
 
 This guide runs the sensor and the shipper as two separate unprivileged service accounts, each in a hardened
-sandbox. It changes nothing about exposure: decoys still listen on loopback unless a listener sets `expose = true`,
-and exposing a decoy is the project owner's decision (README, "Exposing a decoy"). Egress rules are covered separately
+sandbox. Day-to-day operation, a lab walkthrough and the operator runbook are in [OPERATIONS.md](OPERATIONS.md).
+It changes nothing about exposure: decoys still listen on loopback unless a listener sets `expose = true`.
+A decoy reachable from the internet, and the first pilot, need a recorded decision under the
+[#49 gate](https://github.com/FluffyHorizon1/chimera/issues/49) and must not be done otherwise (README,
+"Exposing a decoy"; [OPERATIONS.md](OPERATIONS.md#loopback-only-defaults)). Egress rules are covered separately
 (#18).
 
 ## The sensor refuses to run as root or Administrator

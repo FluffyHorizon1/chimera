@@ -119,8 +119,7 @@ modification time is used instead.
 ### Runbook: remove an expired or abandoned pending key from the SIEM (#124)
 
 A pending key that is never activated has signed nothing, but it may already be enrolled at the SIEM from step 2.
-Remove it there so the SIEM's key registry only lists keys that can appear on events. This step belongs to the
-operator runbook (#35).
+Remove it there so the SIEM's key registry only lists keys that can appear on events. This step belongs to the operator runbook in [OPERATIONS.md](OPERATIONS.md#stale-or-abandoned-pending-signing-key) (#35).
 
 1. **Find the `key_id`.**
    - `rotate` replaced an expired pending key: it prints `replaced stale pending signing key <key_id> (older than 7
