@@ -6,6 +6,7 @@ All notable changes to this project are recorded here.
 
 ### Added
 
+- Non-required `Draft artefacts` workflow (#46): Linux and Windows release binaries with SHA256SUMS on every push to `main`, kept as workflow artefacts only (never a release). See `docs/RELEASING.md`.
 - `SECURITY.md`: vulnerability reports go through GitHub private reporting only; the latest 0.x pre-release and `main` are supported (#38).
 - `docs/THREAT_MODEL.md`: a STRIDE-style threat model for the sensor, spool, shipper and SIEM path, with the control for each threat linked to code, configuration or documentation (#36).
 - Load and soak test for session and event limits (`crates/chimera-sensor/tests/load_soak.rs`, `#[ignore]` so required CI stays fast) and `docs/TESTING.md` (#34).
