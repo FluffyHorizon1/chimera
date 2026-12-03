@@ -47,6 +47,15 @@ To check a download, run `sha256sum -c SHA256SUMS --ignore-missing` in the downl
 Signing and build provenance for release assets are planned in [ADR 0006](adr/0006-release-signing-provenance.md)
 (proposed). Until they are implemented, `SHA256SUMS` is the only check.
 
+## SBOM on every push to `main`
+
+`.github/workflows/sbom.yml` (#45, not a required check) builds the Linux release binaries on every push to `main`
+(and by hand) and generates one CycloneDX 1.5 JSON SBOM per binary with the same pinned `cargo-cyclonedx` as the
+release workflow. The binaries, SBOMs and `SHA256SUMS` are kept as workflow artefacts (`sbom-<target>`, 14 days),
+so a dependency change shows up in an SBOM before any release. It signs nothing: signing stays with the release
+workflow as planned in ADR 0006, keyless and only in the owner-approved upload job.
+
+
 ## Permissions
 
 The workflow's token is `contents: read` everywhere except the final upload job, which gets `contents: write` to
