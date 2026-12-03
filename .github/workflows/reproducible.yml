@@ -1,0 +1,61 @@
+name: Reproducible build
+
+# Release-profile build of chimera-sensor and chimera-ship, twice, from two checkouts in different directories, and a
+# byte-for-byte comparison of the binaries (#42, docs/RELEASING.md "Reproducible builds"). Nothing is uploaded or
+# published. Not a required check.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - tools/build-version.rs
+      - tools/reproducible-build.sh
+      - .github/workflows/reproducible.yml
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Actions are pinned to full commit SHAs (the release tag is in the comment). No build cache: both builds are clean.
+jobs:
+  reproducible:
+    name: reproducible build (linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: first
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: second-checkout
+          persist-credentials: false
+      - name: First build
+        run: bash first/tools/reproducible-build.sh first | tee first.sha256
+      - name: Second build (different directory)
+        run: bash second-checkout/tools/reproducible-build.sh second-checkout | tee second.sha256
+      - name: Compare
+        run: |
+          {
+            echo "### Reproducible build"
+            echo '```'
+            first/target/release/chimera-sensor --version
+            first/target/release/chimera-ship --version
+            cat first.sha256
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if ! diff first.sha256 second.sha256; then
+            echo "::error::the two release builds differ (see docs/RELEASING.md, Reproducible builds)"
+            exit 1
+          fi
