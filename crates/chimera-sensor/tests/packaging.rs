@@ -95,18 +95,13 @@ fn units_keep_their_least_privilege_settings() {
                 .any(|f| f.starts_with('~') && f.contains("@privileged")),
             "{unit}"
         );
-        // The in-process Landlock layer needs these three calls, which @system-service does not include; the deny
-        // list must not take them away again.
-        let landlock = [
-            "landlock_create_ruleset",
-            "landlock_add_rule",
-            "landlock_restrict_self",
-        ];
+        // The in-process Landlock layer needs the landlock_* calls, which @system-service does not include
+        // (they are in @sandbox); the deny list must not take them away again.
         assert!(
             s["SystemCallFilter"]
                 .iter()
-                .any(|f| !f.starts_with('~') && landlock.iter().all(|c| f.contains(c))),
-            "{unit}: the Landlock system calls are not allowed"
+                .any(|f| !f.starts_with('~') && f.split_whitespace().any(|g| g == "@sandbox")),
+            "{unit}: @sandbox is not allowed, so the Landlock system calls fail"
         );
         assert!(
             s["SystemCallFilter"]
