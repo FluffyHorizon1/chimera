@@ -50,7 +50,7 @@ needs a separate decision (Q6).
             hostile traffic
                   │
      ┌────────────▼────────────┐   chimera-sensor (one process per host)
-     │ decoy listeners          │   telnet (built), ssh-auth, http-admin, ... (planned)
+     │ decoy listeners          │   telnet, http, ssh (built; ssh off by default)
      │  bounded state machines  │
      └────────────┬────────────┘
                   │ Event (chimera.event/1), bounded channel, drop on full
