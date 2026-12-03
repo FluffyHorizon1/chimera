@@ -6,6 +6,7 @@ All notable changes to this project are recorded here.
 
 ### Added
 
+- Operator documentation (#35): `docs/OPERATIONS.md` is the deployment guide, a configuration reference that points at `docs/CONFIG.md`, and a runbook for the stale-key procedure, retention, shipper backlog metrics, heartbeat and silence alerts, and Landlock `auto` vs `required`. Loopback-only defaults stay prominent; internet exposure and the first pilot need the #49 gate.
 - `sensor.heartbeat` (#27, agreed with the SIEM; off by default): a periodic liveness event (`[health] heartbeat_secs`, 0 or 300..=86400, jittered ±10%) sent through the normal spool, signing and shipper path so the SIEM can tell a quiet sensor from a silent one. `sensor.health` is unchanged. See `docs/EVENT_SCHEMA.md` and `docs/SIEM_MAPPING.md`.
 - Debian/Ubuntu package (#44): `packaging/deb/build-deb.sh` (binaries, hardened units, service accounts, examples; never enables a service) and a non-required `Packages` workflow that builds it and installs it in a clean Ubuntu 24.04 container. Workflow artefact only, never published. See `docs/DEPLOYMENT.md`.
 - Container image (#43): `packaging/container/Dockerfile` (distroless, non-root, digest-pinned bases, for a read-only root filesystem) and a non-required `Container` workflow that builds it and runs a smoke test with a read-only root filesystem and no capabilities. Never pushed to a registry. See `docs/DEPLOYMENT.md`.
