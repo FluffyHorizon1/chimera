@@ -148,7 +148,7 @@ shipping-aware retention (`spool.ship_state_dir`), files the shipper has not sen
 | Setting | Default | Allowed values | Meaning |
 | --- | --- | --- | --- |
 | `health.event_interval_secs` | 300 | 0 (off) or 60..=86400 | Write a `sensor.health` event at most this often, in seconds, when events were lost since the previous one (and once more at shutdown): 60..=86400, default `DEFAULT_HEALTH_INTERVAL_SECS` (300). 0 turns it off. |
-| `health.heartbeat_secs` | 0 | 0 (off) or 300..=86400 | Write a `sensor.heartbeat` event this often, in seconds (#27, agreed). 0 (the default) turns it off; an older SIEM rejects the kind as `unknown_kind`. When on: 300..=86400. The period is jittered by up to ±10%. |
+| `health.heartbeat_secs` | 3600 | 0 (off) or 300..=86400 | Write a `sensor.heartbeat` event this often, in seconds (#27, agreed). 0 turns it off; use 0 with a SIEM that does not support the kind, which rejects it as `unknown_kind`. When on: 300..=86400. The period is jittered by up to ±10%. |
 
 ### `[sandbox]`
 

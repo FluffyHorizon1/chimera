@@ -50,8 +50,8 @@ Nothing here publishes, registers or exposes a decoy on a network.
    ```
 
    Leave `environment = "lab"` unless this is a real deployment. Leave every `listen` address on loopback. Leave
-   `[health] heartbeat_secs = 0` until the SIEM side has merged support for `sensor.heartbeat` (an older SIEM
-   rejects the kind as `unknown_kind`).
+   `[health] heartbeat_secs` at its default (3600, an hourly `sensor.heartbeat`); set it to 0 only for a SIEM that
+   does not support the kind yet, which rejects it as `unknown_kind`.
 4. **Confirm it is up, on loopback.** From the same host, a Telnet client to `127.0.0.1:2323` or an HTTP client to
    `127.0.0.1:8080` should reach a decoy that never authenticates. Events are written under `spool/` as JSON Lines.
    If you set `[metrics] listen = "127.0.0.1:9464"`, `GET /healthz` on that address answers `200` with the body `ok`
@@ -175,9 +175,9 @@ Also alert on any increase of `chimera_ship_records_skipped_total` with `reason`
 `sensor.heartbeat` (#27, agreed) is a periodic liveness event on the normal spool, signing and shipper path, so the
 SIEM can tell a quiet sensor from a silent one. `sensor.health` is unchanged (a loss report).
 
-- **Default `[health] heartbeat_secs = 0` (off).** Turn it on only once the SIEM side has merged support; the Chimera
-  PM will say when that happens. The allowed range is then 300..=86400 seconds. The sensor jitters the period by up
-  to ±10%. An older SIEM rejects the kind as `unknown_kind`.
+- **Default `[health] heartbeat_secs = 3600` (on, hourly).** The SIEM side has merged support. `0` turns it off, which
+  is the setting for a SIEM that does not support the kind yet (it rejects it as `unknown_kind`); otherwise the
+  allowed range is 300..=86400 seconds. The sensor jitters the period by up to ±10%.
 - On the SIEM, a verified heartbeat updates the health view only: it never enters correlation and is never a
   `CorrEvent`. At most one heartbeat per sensor per 60 s is stored; extras count as `health_suppressed`.
 - Alert `deception.sensor.silent` is **low**, never higher, and is excluded from all correlation and `critical`
