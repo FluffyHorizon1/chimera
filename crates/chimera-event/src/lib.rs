@@ -1809,6 +1809,102 @@ mod tests {
         .unwrap()
     }
 
+    fn ssh_summary(offers: Option<u32>, keys: Option<Vec<String>>, truncated: bool) -> SshSummary {
+        SshSummary {
+            kexinit_bytes: std::num::NonZeroU32::new(1000).unwrap(),
+            publickey_offers: offers.and_then(std::num::NonZeroU32::new),
+            publickey_sha256: keys,
+            publickey_sha256_truncated: truncated,
+        }
+    }
+
+    fn fingerprints(n: u8) -> Vec<String> {
+        (0..n).map(|i| format!("{i:02x}").repeat(32)).collect()
+    }
+
+    #[test]
+    fn ssh_summary_rev2_rules() {
+        assert!(ssh_summary(None, None, false).check().is_ok());
+        assert!(ssh_summary(Some(3), None, false).check().is_ok());
+        assert!(
+            ssh_summary(Some(3), Some(fingerprints(2)), false)
+                .check()
+                .is_ok()
+        );
+        assert!(
+            ssh_summary(Some(20), Some(fingerprints(8)), true)
+                .check()
+                .is_ok()
+        );
+        // Keys without offers, more keys than offers, too many, none, unsorted, duplicate, bad hex.
+        assert!(
+            ssh_summary(None, Some(fingerprints(1)), false)
+                .check()
+                .is_err()
+        );
+        assert!(
+            ssh_summary(Some(1), Some(fingerprints(2)), false)
+                .check()
+                .is_err()
+        );
+        assert!(
+            ssh_summary(Some(20), Some(fingerprints(9)), false)
+                .check()
+                .is_err()
+        );
+        assert!(
+            ssh_summary(Some(1), Some(Vec::new()), false)
+                .check()
+                .is_err()
+        );
+        let mut unsorted = fingerprints(2);
+        unsorted.reverse();
+        assert!(ssh_summary(Some(2), Some(unsorted), false).check().is_err());
+        let dup = vec!["ab".repeat(32), "ab".repeat(32)];
+        assert!(ssh_summary(Some(2), Some(dup), false).check().is_err());
+        assert!(
+            ssh_summary(Some(1), Some(vec!["AB".repeat(32)]), false)
+                .check()
+                .is_err()
+        );
+        assert!(
+            ssh_summary(Some(1), Some(vec!["ab".repeat(31)]), false)
+                .check()
+                .is_err()
+        );
+        // Truncated only beside exactly 8 keys.
+        assert!(ssh_summary(Some(20), None, true).check().is_err());
+        assert!(
+            ssh_summary(Some(20), Some(fingerprints(7)), true)
+                .check()
+                .is_err()
+        );
+        // Absent members stay absent on the wire; truncated is never written as false.
+        let v = serde_json::to_value(ssh_summary(None, None, false)).unwrap();
+        assert_eq!(v, serde_json::json!({"kexinit_bytes": 1000}));
+    }
+
+    #[test]
+    fn ssh_auth_methods_are_only_for_the_ssh_decoy() {
+        let with = |decoy: &str, method: &str, success: bool| {
+            let mut e = auth_event();
+            e.sensor.decoy = decoy.into();
+            let EventBody::AuthAttempt(a) = &mut e.body else {
+                unreachable!()
+            };
+            a.method = method.into();
+            a.success = success;
+            e.check_envelope()
+        };
+        assert!(with("ssh", SSH_PASSWORD_METHOD, false).is_ok());
+        assert!(with("ssh", SSH_KEYBOARD_INTERACTIVE_METHOD, false).is_ok());
+        assert!(with("ssh", "telnet_login", false).is_err());
+        assert!(with("telnet", SSH_PASSWORD_METHOD, false).is_err());
+        assert!(with("http", SSH_KEYBOARD_INTERACTIVE_METHOD, false).is_err());
+        assert!(with("ssh", SSH_PASSWORD_METHOD, true).is_err());
+        assert!(with("telnet", "telnet_login", false).is_ok());
+    }
+
     #[test]
     fn envelope_and_body_serialise_flat() {
         let event = auth_event();
