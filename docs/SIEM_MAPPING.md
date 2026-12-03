@@ -409,7 +409,7 @@ the counters (`suppressed`, `events_dropped`, `events_dropped_oversized`, `durat
 `raw_input.key_id`, `telnet.options`, `http.request` `method`, `target`, `version`, `status` and header **names**,
 `body.declared_length`, `command.attempt` `context`, `command`, `truncated` and `urls_truncated`,
 `ssh.handshake` `stage`, `hassh`, `hassh_algorithms`, `server_host_key_algorithms` and the truncation flags,
-`session.end` `ssh.kexinit_bytes`, and `sig.key_id` with the SIEM's signature state. `command.attempt` `line` may be stored and searched
+`session.end` `ssh.kexinit_bytes`, `ssh.publickey_offers` and `ssh.publickey_sha256` (rev 2), and `sig.key_id` with the SIEM's signature state. `command.attempt` `line` may be stored and searched
 by analysts (always escaped) but is not placed in `detail` or in log lines. `urls` may be stored
 after stripping and shown only as defanged text, never as links, and are not placed in `detail`.
 
