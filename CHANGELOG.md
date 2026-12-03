@@ -6,6 +6,7 @@ All notable changes to this project are recorded here. Crate semver and how sche
 
 ### Added
 
+- `packaging/windows`: a reference Windows service definition (WinSW XML for both programs and an install script that sets virtual service accounts and folder permissions). Docs and scripts only; nothing is built or published from it.
 - Docs: Windows is stated as best-effort for v0.x and Linux (package with hardened units, container) as the production platform, with a list of what Windows does not cover yet (`docs/DEPLOYMENT.md`, README).
 - A non-required `Soak` workflow runs the ignored load and soak tests weekly and on request (`.github/workflows/soak.yml`, docs/TESTING.md).
 - Fuzz targets `ssh_kexinit`, `password_suppression` and `heartbeat_ssh_summary`, each with a synthetic seed corpus under `fuzz/seeds/`. As with every target, CI only builds them and replays the seeds; no random fuzzing runs in CI. See `docs/FUZZING.md`.
