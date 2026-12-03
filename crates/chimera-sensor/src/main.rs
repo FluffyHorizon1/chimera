@@ -31,7 +31,12 @@ async fn bind(name: &str, addr: SocketAddr) -> Result<TcpListener> {
 }
 
 #[derive(Parser)]
-#[command(name = "chimera-sensor", version, about = "Chimera decoy sensor")]
+#[command(
+    name = "chimera-sensor",
+    version,
+    long_version = env!("CHIMERA_LONG_VERSION"),
+    about = "Chimera decoy sensor"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
