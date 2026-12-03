@@ -15,8 +15,11 @@ one from [TEMPLATE.md](TEMPLATE.md). Status is one of:
 | [0004](0004-shipper-revocation.md) | Certificate revocation checking in the shipper | accepted (#63) |
 | [0005](0005-decoy-artifacts.md) | Decoy artifacts | proposed (#58); needs SIEM agreement and the #39 data-protection review before anything further is captured |
 | [0006](0006-release-signing-provenance.md) | Release signing and provenance | proposed (#45); acceptance is the owner's call, because it governs how releases are signed. The ADR's text is about `release.yml`. |
+| [0007](0007-password-capture-mode.md) | Password and raw-input capture mode | accepted (#24) |
+| [0008](0008-sensor-identity.md) | Sensor identity | accepted (#13, #75) |
+| [0009](0009-loopback-default-and-exposure.md) | Loopback-only listeners, the expose opt-in and the exposure gate | accepted (#15; the gate is #49) |
 
 0001 also records the shipping **transport** choice: a separate `chimera-ship` process, agent-protocol v2 framing
 and mTLS to one configured endpoint, with a `transport::Connector` seam for a later collector. 0004 is the
-revocation part of that path. 0002 covers enrolment and the signing-key binding to `sensor_id` (#13), but not how
-the identifier itself is minted.
+revocation part of that path. 0007, 0008 and 0009 record decisions that were made earlier by the project owner and
+implemented; they were written down afterwards so that every major choice has a record.
