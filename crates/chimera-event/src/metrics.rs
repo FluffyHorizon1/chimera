@@ -149,13 +149,16 @@ pub fn compact(families: &[Family]) -> String {
 pub const MAX_REQUEST_BYTES: usize = 8 * 1024;
 /// Read and write timeout per scrape connection.
 pub const IO_TIMEOUT: Duration = Duration::from_secs(5);
-/// The only path served.
+/// The metrics path.
 pub const PATH: &str = "/metrics";
+/// The liveness path (#27): `200 ok` while the process is running. It carries no state and calls no renderer.
+pub const HEALTH_PATH: &str = "/healthz";
 
 /// What a request asked for.
 #[derive(Debug, PartialEq, Eq)]
 enum Route {
     Metrics { head_only: bool },
+    Health { head_only: bool },
     NotFound,
     MethodNotAllowed,
     BadRequest,
@@ -175,10 +178,12 @@ fn route(head: &[u8]) -> Route {
         return Route::BadRequest;
     }
     let path = target.split('?').next().unwrap_or_default();
-    match (method, path == PATH) {
-        ("GET", true) => Route::Metrics { head_only: false },
-        ("HEAD", true) => Route::Metrics { head_only: true },
-        (_, true) => Route::MethodNotAllowed,
+    match (method, path) {
+        ("GET", PATH) => Route::Metrics { head_only: false },
+        ("HEAD", PATH) => Route::Metrics { head_only: true },
+        ("GET", HEALTH_PATH) => Route::Health { head_only: false },
+        ("HEAD", HEALTH_PATH) => Route::Health { head_only: true },
+        (_, PATH | HEALTH_PATH) => Route::MethodNotAllowed,
         _ => Route::NotFound,
     }
 }
@@ -227,6 +232,9 @@ pub fn handle(mut stream: TcpStream, render: &dyn Fn() -> String) {
             &render(),
             head_only,
         ),
+        Route::Health { head_only } => {
+            respond(&mut stream, "200 OK", "text/plain", "ok\n", head_only)
+        }
         Route::NotFound => respond(
             &mut stream,
             "404 Not Found",
@@ -251,7 +259,7 @@ pub fn handle(mut stream: TcpStream, render: &dyn Fn() -> String) {
     }
 }
 
-/// Serve `GET /metrics` on `listener` from a background thread, one connection at a time (each bounded by
+/// Serve `GET /metrics` and `GET /healthz` on `listener` from a background thread, one connection at a time (each bounded by
 /// [`IO_TIMEOUT`] and [`MAX_REQUEST_BYTES`]), until the process exits. `render` is called once per scrape.
 pub fn serve<F>(listener: TcpListener, render: F) -> std::io::Result<std::thread::JoinHandle<()>>
 where
@@ -321,6 +329,19 @@ mod tests {
             Route::MethodNotAllowed
         );
         assert_eq!(route(b"GET / HTTP/1.1\r\n\r\n"), Route::NotFound);
+        assert_eq!(
+            route(b"GET /healthz HTTP/1.1\r\n\r\n"),
+            Route::Health { head_only: false }
+        );
+        assert_eq!(
+            route(b"HEAD /healthz?x HTTP/1.0\r\n\r\n"),
+            Route::Health { head_only: true }
+        );
+        assert_eq!(
+            route(b"POST /healthz HTTP/1.1\r\n\r\n"),
+            Route::MethodNotAllowed
+        );
+        assert_eq!(route(b"GET /healthz/x HTTP/1.1\r\n\r\n"), Route::NotFound);
         assert_eq!(route(b"GET /metrics\r\n\r\n"), Route::BadRequest);
         assert_eq!(route(b"\x16\x03\x01garbage"), Route::BadRequest);
         assert_eq!(route(b""), Route::BadRequest);
@@ -346,6 +367,15 @@ mod tests {
             "expected the Prometheus content type"
         );
         assert!(r.ends_with("x_depth 7\n"), "expected the metrics body");
+        let r = get(addr, b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(
+            r.starts_with("HTTP/1.1 200 OK\r\n"),
+            "expected 200 OK for /healthz"
+        );
+        assert!(
+            r.ends_with("\r\n\r\nok\n"),
+            "expected the liveness body only"
+        );
         let r = get(addr, b"GET /other HTTP/1.1\r\n\r\n");
         assert!(
             r.starts_with("HTTP/1.1 404"),

@@ -6,6 +6,7 @@ All notable changes to this project are recorded here.
 
 ### Added
 
+- `GET /healthz` liveness check on the metrics endpoint of the sensor and the shipper (#27). See `docs/METRICS.md`.
 - `docs/CONFIG.md`: every sensor and shipper setting with its default and allowed values (#28).
 - `--log-format json` for `chimera-sensor run` and `chimera-ship run`: JSON Lines logs (#26). See `docs/LOGGING.md`.
 - Shipper backlog gauges `chimera_ship_backlog_bytes` and `chimera_ship_backlog_files`: spool data after the
