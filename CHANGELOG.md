@@ -6,6 +6,7 @@ All notable changes to this project are recorded here.
 
 ### Added
 
+- `docs/CONFIG.md`: every sensor and shipper setting with its default and allowed values (#28).
 - Shipper backlog gauges `chimera_ship_backlog_bytes` and `chimera_ship_backlog_files`: spool data after the
   committed cursor, on the metrics endpoint and in the periodic metrics logs (#130). See `docs/METRICS.md`.
 - `chimera-sensor hmac-passwords`: a common-password suppression list for the SIEM
@@ -17,6 +18,15 @@ All notable changes to this project are recorded here.
   cryptography library, no key exchange, no credentials. `session.end` gains `ssh.kexinit_bytes` for SSH
   sessions. Keep the decoy off until the SIEM supports `ssh.handshake`. See `docs/EVENT_SCHEMA.md`,
   `docs/SIEM_MAPPING.md` and `docs/PROFILES.md`.
+
+### Changed
+
+- Configuration (#28): upper bounds for `spool.retention_days`, `spool.unshipped_max_days` (3650),
+  `spool.max_daily_bytes` (1 TiB), `spool.max_total_bytes` (16 TiB), the shipper's `poll_interval_ms`, timeouts and
+  `backoff_max_ms`; a decoy's `max_sessions_per_source` may not exceed its `max_sessions`; `spool.dir` may not be
+  empty. A configuration outside these bounds now fails at load.
+- `check-config` (sensor and shipper) prints a short summary that is safe to share instead of the full configuration
+  (#28).
 
 ## 0.2.0 — 2026-12-02 (pre-release)
 
