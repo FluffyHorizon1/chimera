@@ -6,6 +6,7 @@ All notable changes to this project are recorded here. Crate semver and how sche
 
 ### Added
 
+- Container docs publish on the host's loopback only (`-p 127.0.0.1:2323:2323`) and say that publishing beyond loopback needs the #49 decision and that Docker bypasses host firewalls.
 - Docs refresh: ADR 0005 (still proposed) no longer calls `command.attempt` provisional or SSH planned, and records the standing constraint that an upload-accepting decoy records hash and length only; `docs/THREAT_MODEL.md` reflects shipper Landlock, the heartbeat and SSH phase 2 as delivered; `docs/OPERATIONS.md` and `docs/SIEM_MAPPING.md` say recorded URLs are never fetched, including by automated enrichment.
 - ADRs 0007 (password and raw-input capture mode), 0008 (sensor identity) and 0009 (loopback-only listeners, the expose opt-in and the exposure gate): records of decisions already made, with the `docs/adr/README.md` index updated.
 - ADR index and template (#41): `docs/adr/README.md` lists each architecture decision record with its status, and `docs/adr/TEMPLATE.md` is the starting point for a new one.
@@ -49,6 +50,7 @@ All notable changes to this project are recorded here. Crate semver and how sche
 ### Changed
 
 - The SSH decoy offers only `mlkem768x25519-sha256`, `curve25519-sha256` and the pre-standard name of `curve25519-sha256` for key exchange (with the extension and strict-key-exchange markers), and at most 8 sessions at a time are in the key exchange; the others wait their turn. A test asserts the offer. The decoy stays off by default.
+- `chimera-ship` refuses a TLS client key (`siem.client_key_file`) with any group or other permission bit on Unix, as the sensor does for its capture key, at start-up and in `check-config`. Windows has no mode bits: restrict the file's ACL.
 - `cargo-deny` and `cargo-audit` check only the shipped targets (#162).
 - Docs record the agreed SIEM ingest order (schema check before signature verification), the future-only timestamp clamp, how a saturated u32 counter is displayed, and the wording "fields outside supported revs" (#163).
 - The `source_limits` flood test has its own timeout so it stays stable under load (#142, PR #164).

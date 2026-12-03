@@ -63,7 +63,9 @@ Nothing here publishes, registers or exposes a decoy on a network.
 
 For systemd accounts and file modes, storage permissions, ports below 1024, the container image and Windows, use
 [DEPLOYMENT.md](DEPLOYMENT.md). Prefer forwarding a low port in the host firewall (for example 23 to 2323) rather
-than granting `CAP_NET_BIND_SERVICE`.
+than granting `CAP_NET_BIND_SERVICE`. With the container image, publish only on the host's loopback
+(`-p 127.0.0.1:2323:2323`); publishing beyond loopback needs the #49 decision, and Docker bypasses host firewalls such
+as ufw (see [DEPLOYMENT.md](DEPLOYMENT.md#container-43)).
 
 ## Configuration reference
 
