@@ -193,6 +193,7 @@ fn admit<D: Decoy>(
             drop(stream);
             if let Some(report) = common.admission.record_rejection(src.ip, now) {
                 tracing::debug!(
+                    decoy = %common.sensor.decoy,
                     src = %src.ip,
                     ?reason,
                     suppressed = report.suppressed,

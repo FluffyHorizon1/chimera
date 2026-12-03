@@ -539,7 +539,7 @@ impl<'a> Session<'a> {
         let decoy: &'a HttpDecoy = self.decoy;
         let started = Instant::now();
         let deadline = self.deadline;
-        tracing::info!(src = %self.src.ip, port = self.src.port, session = %self.id, "http: session start");
+        tracing::info!(decoy = "http", src = %self.src.ip, src_port = self.src.port, session_id = %self.id, "http: session start");
         self.emit(EventBody::SessionStart(SessionStart {
             transport: Transport::Tcp,
         }));
@@ -554,7 +554,7 @@ impl<'a> Session<'a> {
             .unwrap_or(EndReason::ClientClosed);
         let _ = stream.shutdown().await;
         tracing::info!(
-            src = %self.src.ip, session = %self.id, ?reason, requests = self.requests,
+            decoy = "http", src = %self.src.ip, session_id = %self.id, ?reason, requests = self.requests,
             attempts = self.attempts, bytes_in = raw.total(), "http: session end"
         );
         let end = SessionEnd {
@@ -853,7 +853,7 @@ impl<'a> Session<'a> {
             redacted: true,
         });
         tracing::info!(
-            src = %self.src.ip, session = %self.id, request = self.requests,
+            decoy = "http", src = %self.src.ip, session_id = %self.id, request = self.requests,
             method = ?String::from_utf8_lossy(&head.method), path = ?String::from_utf8_lossy(head.path()),
             status, "http: request"
         );
@@ -885,7 +885,7 @@ impl<'a> Session<'a> {
         let (pass, pass_cut) = cut(&cred.password);
         let username = capture::text(&user, user_cut);
         tracing::info!(
-            src = %self.src.ip, session = %self.id, attempt = self.attempts, method = cred.method,
+            decoy = "http", src = %self.src.ip, session_id = %self.id, attempt = self.attempts, method = cred.method,
             username = ?username.text, "http: login attempt"
         );
         let password = self

@@ -399,7 +399,7 @@ impl<'a> Session<'a> {
     async fn run(mut self, mut stream: TcpStream, mut shutdown: watch::Receiver<bool>) {
         let decoy: &'a SshDecoy = self.decoy;
         let started = Instant::now();
-        tracing::info!(src = %self.src.ip, port = self.src.port, session = %self.id, "ssh: session start");
+        tracing::info!(decoy = "ssh", src = %self.src.ip, src_port = self.src.port, session_id = %self.id, "ssh: session start");
         self.emit(EventBody::SessionStart(SessionStart {
             transport: Transport::Tcp,
         }));
@@ -416,14 +416,14 @@ impl<'a> Session<'a> {
         if let Some(version) = &client.version {
             let body = handshake(version, client.kexinit.as_ref());
             tracing::info!(
-                src = %self.src.ip, session = %self.id, stage = ?body.stage, hassh = body.hassh.as_deref(),
+                decoy = "ssh", src = %self.src.ip, session_id = %self.id, stage = ?body.stage, hassh = body.hassh.as_deref(),
                 "ssh: handshake"
             );
             self.emit(EventBody::SshHandshake(body));
         }
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let bytes_in = raw.total();
-        tracing::info!(src = %self.src.ip, session = %self.id, ?reason, bytes_in, "ssh: session end");
+        tracing::info!(decoy = "ssh", src = %self.src.ip, session_id = %self.id, ?reason, bytes_in, "ssh: session end");
         let ssh = u32::try_from(client.kexinit_bytes)
             .ok()
             .and_then(std::num::NonZeroU32::new)

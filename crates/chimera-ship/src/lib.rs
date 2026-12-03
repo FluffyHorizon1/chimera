@@ -22,6 +22,7 @@ pub mod batch;
 pub mod config;
 pub mod frame;
 pub mod identity;
+pub mod logging;
 pub mod metrics;
 pub mod shipper;
 pub mod spool;
