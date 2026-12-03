@@ -8,6 +8,8 @@
 //! batch). All certificates and keys are generated at test time and exist only in a temporary directory.
 #![allow(dead_code, clippy::unwrap_used)]
 
+mod fixtures;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -330,7 +332,7 @@ async fn serve(
         .map_err(std::io::Error::other)?;
     let verify_key = SessionKey::new(derived);
     let pong_key = if st.behaviour.lock().unwrap().zero_key {
-        SessionKey::new([0u8; 32])
+        SessionKey::new(fixtures::ZERO_SESSION_KEY)
     } else {
         SessionKey::new(derived)
     };

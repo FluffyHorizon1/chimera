@@ -19,7 +19,7 @@ use anyhow::{Result, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use chimera_event::{CapturedText, PasswordCapture, PasswordMode, RawCapture};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -85,20 +85,30 @@ pub fn text_within(bytes: &[u8], truncated: bool, max_json: usize) -> CapturedTe
     text(&bytes[..lo], true)
 }
 
+fn lower_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    lower_hex(&Sha256::digest(bytes))
 }
 
 /// Lowercase hex HMAC-SHA256 of `data` under `key` (RFC 2104 with SHA-256).
 pub fn hmac_sha256_hex(key: &[u8], data: &[u8]) -> String {
     let mut mac = new_mac(key);
     mac.update(data);
-    format!("{:x}", mac.finalize().into_bytes())
+    lower_hex(&mac.finalize().into_bytes())
 }
 
 fn new_mac(key: &[u8]) -> HmacSha256 {
     // HMAC accepts keys of any length; `new_from_slice` only fails for fixed-size MACs.
-    match <HmacSha256 as Mac>::new_from_slice(key) {
+    match HmacSha256::new_from_slice(key) {
         Ok(mac) => mac,
         Err(_) => unreachable!("HMAC-SHA256 accepts any key length"),
     }
@@ -294,10 +304,10 @@ impl RawRecorder {
 
     pub fn finish(self) -> RawCapture {
         let (sha256, hmac_sha256, key_id) = match self.hash {
-            RawHash::Sha256(h) => (format!("{:x}", h.finalize()), None, None),
+            RawHash::Sha256(h) => (lower_hex(&h.finalize()), None, None),
             RawHash::Hmac(mac, key_id) => (
                 String::new(),
-                Some(format!("{:x}", mac.finalize().into_bytes())),
+                Some(lower_hex(&mac.finalize().into_bytes())),
                 Some(key_id),
             ),
             RawHash::None => (String::new(), None, None),
@@ -367,13 +377,14 @@ mod tests {
     #[test]
     fn hmac_matches_rfc_4231() {
         // RFC 4231 test cases 1 and 2 (HMAC-SHA-256).
+        use crate::test_fixtures as fx;
         assert_eq!(
-            hmac_sha256_hex(&[0x0b; 20], b"Hi There"),
-            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+            hmac_sha256_hex(&fx::RFC4231_1_KEY, fx::RFC4231_1_DATA),
+            fx::RFC4231_1_MAC
         );
         assert_eq!(
-            hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+            hmac_sha256_hex(fx::RFC4231_2_KEY, fx::RFC4231_2_DATA),
+            fx::RFC4231_2_MAC
         );
     }
 

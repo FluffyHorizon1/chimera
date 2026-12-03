@@ -29,6 +29,9 @@ pub mod state;
 pub mod tls;
 pub mod transport;
 
+#[cfg(test)]
+mod test_fixtures;
+
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
