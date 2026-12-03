@@ -24,6 +24,68 @@ pub fn restrict_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
+/// Refuse a private file (a signing, capture or TLS client key) whose access control list grants access to any
+/// account other than the current one, `SYSTEM` and `Administrators`, inherited entries included: the Windows
+/// counterpart of the Unix check for group and other permission bits. A no-op off Windows, where callers check the
+/// POSIX mode instead.
+pub fn check_private_file(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        windows::check_private_file(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// Give a file a protected access control list (explicit entries reset, no inheritance from its folder) that grants full control only to the
+/// current account, `SYSTEM` and `Administrators`, and check the result: the Windows counterpart of creating a file
+/// with mode `0600`. A no-op off Windows.
+pub fn restrict_file(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        windows::restrict_file(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// The trustees of the allow entries in an SDDL string's DACL that are not `owner_sid`, `SYSTEM` or `Administrators`.
+pub fn sddl_foreign_trustees(sddl: &str, owner_sid: &str) -> Vec<String> {
+    sddl_allow_trustees(sddl)
+        .1
+        .into_iter()
+        .filter(|t| {
+            !(is_owner(t, owner_sid)
+                || ["SY", "S-1-5-18", "BA", "S-1-5-32-544"].contains(&t.as_str()))
+        })
+        .collect()
+}
+
+/// A readable name for an SDDL trustee in an error message.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn trustee_name(trustee: &str) -> String {
+    let name = match trustee {
+        "WD" | "S-1-1-0" => "Everyone",
+        "BU" | "S-1-5-32-545" => "Users",
+        "AU" | "S-1-5-11" => "Authenticated Users",
+        "IU" | "S-1-5-4" => "Interactive",
+        "NU" | "S-1-5-2" => "Network",
+        "BG" | "S-1-5-32-546" => "Guests",
+        "PU" | "S-1-5-32-547" => "Power Users",
+        "LS" | "S-1-5-19" => "Local Service",
+        "NS" | "S-1-5-20" => "Network Service",
+        "CO" | "S-1-3-0" => "Creator Owner",
+        _ => return trustee.to_owned(),
+    };
+    format!("{name} ({trustee})")
+}
+
 /// The trustees (SIDs or SDDL aliases) of the allow entries in an SDDL string's DACL, and whether the DACL is
 /// protected (`D:P...`). Exposed for tests on every platform.
 pub fn sddl_allow_trustees(sddl: &str) -> (bool, Vec<String>) {
@@ -183,6 +245,57 @@ pub mod windows {
         Ok(())
     }
 
+    /// See [`super::restrict_file`].
+    pub fn restrict_file(path: &Path) -> io::Result<()> {
+        let sid = current_user_sid()
+            .map_err(|e| super::step_error("looking up the current account (whoami /user)", e))?;
+        let me = format!("*{sid}:F");
+        // Drop explicit entries first (`/reset` leaves only what the folder passes down), then the inherited ones.
+        run(
+            "icacls.exe",
+            &[path.as_os_str(), "/reset".as_ref(), "/Q".as_ref()],
+        )
+        .map_err(|e| super::step_error(&format!("icacls /reset on {}", path.display()), e))?;
+        run(
+            "icacls.exe",
+            &[
+                path.as_os_str(),
+                "/inheritance:r".as_ref(),
+                "/grant:r".as_ref(),
+                me.as_ref(),
+                "*S-1-5-18:F".as_ref(),
+                "*S-1-5-32-544:F".as_ref(),
+                "/Q".as_ref(),
+            ],
+        )
+        .map_err(|e| {
+            super::step_error(
+                &format!("icacls /inheritance:r /grant:r on {}", path.display()),
+                e,
+            )
+        })?;
+        check_private_file(path)
+    }
+
+    /// See [`super::check_private_file`].
+    pub fn check_private_file(path: &Path) -> io::Result<()> {
+        let sid = current_user_sid()
+            .map_err(|e| super::step_error("looking up the current account (whoami /user)", e))?;
+        let sddl = sddl(path)
+            .map_err(|e| super::step_error(&format!("reading the ACL of {}", path.display()), e))?;
+        let foreign = super::sddl_foreign_trustees(&sddl, &sid);
+        if foreign.is_empty() {
+            return Ok(());
+        }
+        let names: Vec<String> = foreign.iter().map(|t| super::trustee_name(t)).collect();
+        Err(io::Error::other(format!(
+            "its access control list also grants access to {}; limit it to the account that runs the program, for \
+             example: icacls \"{}\" /inheritance:r /grant:r \"*{sid}:R\"",
+            names.join(", "),
+            path.display()
+        )))
+    }
+
     /// The SDDL of `path`'s security descriptor, via `icacls /save` (a UTF-16LE file: name line, SDDL line).
     pub fn sddl(path: &Path) -> io::Result<String> {
         let parent = path.parent().unwrap_or(Path::new("."));
@@ -260,6 +373,24 @@ mod tests {
             &format!("D:P(D;;FA;;;WD)(A;;FA;;;{me})"),
             me
         ));
+    }
+
+    #[test]
+    fn foreign_trustees_are_everyone_but_the_owner_system_and_administrators() {
+        let me = "S-1-5-21-1-2-3-1001";
+        let ok = format!("D:PAI(A;;FA;;;{me})(A;;FA;;;SY)(A;;FA;;;BA)");
+        assert!(sddl_foreign_trustees(&ok, me).is_empty());
+        let inherited =
+            format!("D:AI(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;FA;;;{me})(A;ID;0x1200a9;;;BU)");
+        assert_eq!(sddl_foreign_trustees(&inherited, me), ["BU"]);
+        let wide =
+            format!("D:P(A;;FA;;;{me})(A;;FR;;;WD)(A;;FR;;;AU)(D;;FA;;;S-1-5-21-9-9-9-1002)");
+        assert_eq!(sddl_foreign_trustees(&wide, me), ["WD", "AU"]);
+        // Another account's SID is foreign, and a deny entry names nobody.
+        let other = format!("D:P(A;;FA;;;{me})(A;;FR;;;S-1-5-21-9-9-9-1002)");
+        assert_eq!(sddl_foreign_trustees(&other, me), ["S-1-5-21-9-9-9-1002"]);
+        assert_eq!(trustee_name("BU"), "Users (BU)");
+        assert_eq!(trustee_name("S-1-5-21-9-9-9-1002"), "S-1-5-21-9-9-9-1002");
     }
 
     /// Concurrent calls never share an `icacls /save` dump name (#133).

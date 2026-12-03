@@ -6,6 +6,7 @@ All notable changes to this project are recorded here. Crate semver and how sche
 
 ### Added
 
+- Windows: the capture key and the shipper's TLS client key are checked at start, as the Unix mode check does: a key whose access control list grants anyone besides the running account, `SYSTEM` and `Administrators` is refused, and `gen-key` restricts the file it creates. Uses the system's `icacls` and `whoami`; no `unsafe` code and no new dependencies.
 - Windows: `chimera-sensor` and `chimera-ship` now also stop cleanly on Ctrl-Break, console close and system shutdown (they handled Ctrl-C only), so open sessions are ended and spooled and the final statistics are written when a service wrapper stops them. Tests send real console events on `windows-2025`.
 - `packaging/windows`: a reference Windows service definition (WinSW XML for both programs and an install script that sets virtual service accounts and folder permissions). Docs and scripts only; nothing is built or published from it.
 - Docs: Windows is stated as best-effort for v0.x and Linux (package with hardened units, container) as the production platform, with a list of what Windows does not cover yet (`docs/DEPLOYMENT.md`, README).

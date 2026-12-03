@@ -58,6 +58,8 @@ pub fn write_key(path: &std::path::Path, key: impl AsRef<[u8]>) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
+    #[cfg(windows)]
+    chimera_event::fs_perm::restrict_file(path).unwrap();
 }
 
 /// A throwaway CA with one server and one client certificate, written as PEM files. TEST-ONLY material.

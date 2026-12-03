@@ -89,3 +89,55 @@ fn windows_state_directory_gets_an_owner_only_acl() {
         );
     }
 }
+
+/// #80 on Windows: a capture key file whose access control list grants anyone besides the running account, `SYSTEM`
+/// and `Administrators` is refused, as a key readable by group or others is on Unix; `gen-key` restricts what it
+/// creates.
+#[cfg(windows)]
+#[test]
+fn windows_capture_key_acl_is_checked() {
+    use chimera_event::fs_perm::{self, windows};
+    use chimera_sensor::key;
+    const KEY_ID: &str = "test-only-acl";
+    let sid = windows::current_user_sid().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("capture.key");
+
+    // A generated key is restricted and accepted.
+    key::generate_key_file(&path).unwrap();
+    let sddl = windows::sddl(&path).unwrap();
+    assert!(fs_perm::sddl_grants_only_owner(&sddl, &sid), "{sddl}");
+    key::load_key_file(&path, KEY_ID).unwrap();
+
+    // Granting Users read access (and Everyone, separately) is refused, naming who and the fix.
+    for (trustee, name) in [("*S-1-5-32-545:R", "Users"), ("*S-1-1-0:R", "Everyone")] {
+        let status = std::process::Command::new("icacls")
+            .arg(&path)
+            .args(["/grant", trustee, "/Q"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let msg = format!("{:#}", key::load_key_file(&path, KEY_ID).unwrap_err());
+        assert!(msg.contains("other accounts"), "{msg}");
+        assert!(msg.contains(name), "{msg}");
+        assert!(msg.contains("icacls"), "{msg}");
+        fs_perm::restrict_file(&path).unwrap();
+        key::load_key_file(&path, KEY_ID).unwrap();
+    }
+
+    // A key that only inherits a wider list from its folder is refused too.
+    let wide = dir.path().join("wide");
+    std::fs::create_dir(&wide).unwrap();
+    let status = std::process::Command::new("icacls")
+        .arg(&wide)
+        .args(["/grant", "*S-1-1-0:(OI)(CI)R", "/Q"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let inherited = wide.join("capture.key");
+    std::fs::write(&inherited, std::fs::read(&path).unwrap()).unwrap();
+    let msg = format!("{:#}", key::load_key_file(&inherited, KEY_ID).unwrap_err());
+    assert!(msg.contains("Everyone"), "{msg}");
+    fs_perm::restrict_file(&inherited).unwrap();
+    key::load_key_file(&inherited, KEY_ID).unwrap();
+}
