@@ -797,7 +797,10 @@ async fn suppression_list_contains_the_hmac_of_a_telnet_login() {
     let (built, summary) =
         chimera_sensor::suppression::build(&key, TENANT, list.as_bytes()).unwrap();
     assert!(summary.bom_stripped);
-    assert!(built.hmac_sha256.contains(&hmac), "{hmac} not in the list");
+    assert!(
+        built.hmac_sha256.contains(&hmac),
+        "the event's HMAC is not in the list"
+    );
     assert_eq!(built.key_id, common::TEST_ONLY_KEY_ID);
     // Without the exact bytes (case, spaces) there is no match.
     let (other, _) =
