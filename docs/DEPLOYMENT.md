@@ -31,6 +31,26 @@ The units in [`packaging/systemd`](../packaging/systemd) are the reference:
 | `chimera-ship.service` | `/etc/systemd/system/chimera-ship.service` |
 | `low-ports.conf.example` | Only if a decoy must bind a port below 1024: `/etc/systemd/system/chimera-sensor.service.d/low-ports.conf` |
 
+### Debian and Ubuntu package (#44)
+
+`packaging/deb/build-deb.sh` builds `chimera_<version>_amd64.deb` from release binaries; the non-required
+`Packages` workflow builds it on every push to `main`, installs it in a clean Ubuntu 24.04 container
+(`packaging/deb/test-install.sh`) and keeps it as a workflow artefact. It is not published to any package
+repository. The package installs:
+
+| Path | Contents |
+| --- | --- |
+| `/usr/bin/chimera-sensor`, `/usr/bin/chimera-ship` | The binaries (`root:root 0755`) |
+| `/usr/lib/systemd/system/chimera-{sensor,ship}.service` | The units above, with `ExecStart=` pointing at `/usr/bin` |
+| `/usr/lib/sysusers.d/chimera.conf` | The two service accounts, created on install (`systemd-sysusers`) |
+| `/usr/share/doc/chimera/examples/` | `chimera.example.toml`, `chimera-ship.example.toml` and the two drop-in examples |
+
+It creates `/etc/chimera` (`root:root 0755`) but no configuration, and **never enables or starts a service**: write
+the files in the table below first, then `systemctl enable --now chimera-sensor` (and `chimera-ship`). systemd
+creates the state and spool directories under `/var/lib` when a service starts. Removing the package stops and
+disables the services and leaves `/etc/chimera` and `/var/lib/chimera-*` (configuration, keys and captured data) for
+the operator to delete.
+
 ### Accounts and files
 
 | Path | Owner and mode | Who reads it |
