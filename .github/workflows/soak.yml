@@ -1,0 +1,52 @@
+name: Soak
+
+# Runs the ignored load and soak tests (#34, docs/TESTING.md) in release mode: the Telnet and SSH decoys under many
+# concurrent loopback clients, checking that the session and event limits hold. It runs on a weekly schedule and on
+# request; it does not run on pull requests. Not a required check; it is separate from ci.yml. All traffic is
+# synthetic and stays on loopback.
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      secs:
+        description: "How long each load run lasts, in seconds (CHIMERA_SOAK_SECS)"
+        required: false
+        default: "300"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Third-party actions are pinned to full commit SHAs (the release tag is in the comment); update them deliberately.
+jobs:
+  soak:
+    name: load and soak (ignored tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Restores the cache but never saves it: only runs on main in ci.yml do that.
+          save-if: "false"
+      - name: Load and soak (Telnet and SSH decoys)
+        env:
+          # The input is passed through the environment, never into the script text, and must be a number.
+          SOAK_SECS_INPUT: ${{ github.event.inputs.secs }}
+        run: |
+          secs="${SOAK_SECS_INPUT:-300}"
+          case "$secs" in
+            '' | *[!0-9]*) echo "secs must be a whole number of seconds" >&2; exit 1 ;;
+          esac
+          if [ "$secs" -lt 5 ] || [ "$secs" -gt 1800 ]; then echo "secs must be between 5 and 1800" >&2; exit 1; fi
+          export CHIMERA_SOAK_SECS="$secs"
+          cargo test --release --locked -p chimera-sensor --test load_soak -- --ignored --nocapture --test-threads=1

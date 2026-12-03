@@ -214,6 +214,9 @@ Notes:
   `lsm=...,landlock` on the kernel command line.
 - A container runtime or seccomp profile that blocks the `landlock_*` system calls makes `auto` log a warning and
   `required` refuse to start.
+  The packaged systemd units allow the `@sandbox` system-call group (`landlock_*`, `seccomp`) in
+  their `SystemCallFilter` (it is not part of `@system-service`), so the unit's seccomp filter and Landlock apply
+  together. A unit you wrote yourself, or a copy made before this was added, needs the same line.
 
 ### Ports below 1024
 
