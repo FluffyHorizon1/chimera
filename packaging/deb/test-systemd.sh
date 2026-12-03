@@ -144,8 +144,10 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
   -keyout "$work/ca.key" -out "$work/ca.pem" 2> /dev/null
 openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=test-only-shipper" \
   -keyout "$work/ship.key" -out "$work/ship.csr" 2> /dev/null
+# A version 3 certificate (the shipper refuses version 1), for client authentication.
+printf 'basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n' > "$work/ship.ext"
 openssl x509 -req -in "$work/ship.csr" -CA "$work/ca.pem" -CAkey "$work/ca.key" -CAcreateserial -days 2 \
-  -out "$work/ship.pem" 2> /dev/null
+  -extfile "$work/ship.ext" -out "$work/ship.pem" 2> /dev/null
 sudo install -o chimera-ship -g chimera-ship -m 0644 "$work/ca.pem" /etc/chimera/ship/ca.pem
 sudo install -o chimera-ship -g chimera-ship -m 0644 "$work/ship.pem" /etc/chimera/ship/ship.pem
 sudo install -o chimera-ship -g chimera-ship -m 0600 "$work/ship.key" /etc/chimera/ship/ship.key
