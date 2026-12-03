@@ -467,12 +467,13 @@ is still recorded as the username of the `auth.attempt` that follows.
 | `command` | integer | Command number within the session. A JSON integer from 1 to 2^32−1. An explicit 0, a negative, a float, a string or an out-of-range value fails strict parse and is not coerced. |
 | `line` | string | UTF-8 text of at most 1024 bytes, measured after JSON unescaping, cut on a character boundary (invalid UTF-8 is replaced with U+FFFD). Control characters are JSON-escaped. The sensor strips userinfo, query and fragment from any URL inside `line`. |
 | `truncated` | `true`, optional | The line was cut: it exceeded 1024 bytes, or the decoy's line limit (`telnet.max_line_bytes`). `true` or omitted, never `false`. |
-| `urls` | array of strings, optional | Absolute URLs taken from the command, 1 to 8 entries, omitted when empty. Each entry is at most 256 bytes, has no userinfo, query or fragment, and is an absolute URL whose scheme is lowercase and one of `http`, `https`, `ftp` or `tftp`. |
+| `urls` | array of strings, optional | Absolute URLs taken from the command, 1 to 8 entries, omitted when empty, never `null` (the reader and the schema reject `null`). Each entry is at most 256 bytes, has no userinfo, query or fragment, and is an absolute URL whose scheme is lowercase and one of `http`, `https`, `ftp` or `tftp`. |
 | `urls_truncated` | `true`, optional | More URLs were present than the 8-entry cap. `true` or omitted, never `false`. |
 
 Anything over a limit fails SIEM v5.2 strict parse; the SIEM does not truncate or coerce it. The Chimera reader
 (`Event::from_json`, through `CommandAttempt::check`) and the JSON Schema reject it too; the schema's `maxLength`
-counts characters, so the 1024-byte bound on `line` is enforced by the reader and the SIEM. A rev higher
+counts characters, not bytes, so the 1024-byte bound on `line` is enforced by the reader (and the SIEM), not by
+the schema alone. A rev higher
 than the SIEM knows is rejected as `unknown_rev` and is never partially parsed. URLs are stored as text
 only: the sensor never fetches or resolves them.
 

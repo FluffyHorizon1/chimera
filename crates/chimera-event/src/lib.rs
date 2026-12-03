@@ -1284,7 +1284,11 @@ pub struct CommandAttempt {
     /// The URLs named in the line, in order, as data only: never resolved or fetched. 1 to 8 entries, omitted when
     /// there are none. Each is absolute, with a scheme in [`COMMAND_URL_SCHEMES`], no user information, query or
     /// fragment, and at most 256 bytes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_urls"
+    )]
     #[schemars(
         length(min = 1, max = 8),
         inner(
@@ -1422,6 +1426,11 @@ fn is_false(b: &bool) -> bool {
 
 fn is_zero(n: &u64) -> bool {
     *n == 0
+}
+
+/// `urls` when present: an array, never `null` (absent means none; the schema has no `null` alternative).
+fn present_urls<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::<String>::deserialize(d).map(Some)
 }
 
 fn ts_ser<S: Serializer>(ts: &timestamp::Timestamp, s: S) -> Result<S::Ok, S::Error> {

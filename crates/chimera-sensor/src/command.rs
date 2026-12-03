@@ -79,22 +79,70 @@ pub fn is_command(line: &str) -> bool {
     OPERATORS.iter().any(|op| line.contains(op)) && words.any(is_word)
 }
 
+/// Characters that end a URL in a shell line.
+fn ends_url(c: char) -> bool {
+    c.is_whitespace() || "'\";|&`()<>".contains(c)
+}
+
+/// Characters of a host or port (`[v6]`, `%` zone or escape, `_` as bots write it).
+fn host_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "-._~%:[]".contains(c)
+}
+
+/// The next listed scheme at or after `at` that starts a word: the preceding character is not a letter, digit,
+/// `+`, `-` or `.` (the characters of a longer scheme), so `sftp://` or `xhttp://` never match. Its position and
+/// length.
+fn next_scheme(line: &str, lower: &str, at: usize) -> Option<(usize, usize)> {
+    SCHEMES
+        .iter()
+        .filter_map(|s| {
+            let mut from = at;
+            while let Some(i) = lower[from..].find(s) {
+                let start = from + i;
+                let boundary = line[..start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !(c.is_alphanumeric() || "+-.".contains(c)));
+                if boundary {
+                    return Some((start, s.len()));
+                }
+                from = start + 1;
+            }
+            None
+        })
+        .min_by_key(|(i, _)| *i)
+}
+
+/// Where the URL whose authority starts at `after` ends. User information may contain any character but `/`, `?`
+/// and `#` (shell delimiters and spaces included, as bots send them), so the last `@` before the first of those is
+/// the end of the user information when a host follows it; otherwise the URL ends at the first delimiter.
+fn url_end(line: &str, after: usize) -> usize {
+    let rest = &line[after..];
+    let limit = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let delimited = |from: usize| line[from..].find(ends_url).map_or(line.len(), |i| from + i);
+    if let Some(at) = rest[..limit].rfind('@') {
+        let host_start = after + at + 1;
+        let host_len = line[host_start..]
+            .find(|c: char| !host_char(c))
+            .unwrap_or(line.len() - host_start);
+        let next = line[host_start + host_len..].chars().next();
+        if next.is_none_or(|c| ends_url(c) || "/?#".contains(c)) {
+            return delimited(host_start + host_len);
+        }
+    }
+    delimited(after)
+}
+
 /// Every URL in `line`: its byte range and its scheme length.
 fn scan(line: &str) -> Vec<(usize, usize, usize)> {
     let mut out = Vec::new();
     let lower = line.to_ascii_lowercase();
     let mut at = 0;
     while at < line.len() {
-        let next = SCHEMES
-            .iter()
-            .filter_map(|s| lower[at..].find(s).map(|i| (at + i, s.len())))
-            .min_by_key(|(i, _)| *i);
-        let Some((start, scheme_len)) = next else {
+        let Some((start, scheme_len)) = next_scheme(line, &lower, at) else {
             break;
         };
-        let end = line[start..]
-            .find(|c: char| c.is_whitespace() || "'\";|&`()<>".contains(c))
-            .map_or(line.len(), |i| start + i);
+        let end = url_end(line, start + scheme_len);
         at = end.max(start + scheme_len);
         out.push((start, end, scheme_len));
     }
