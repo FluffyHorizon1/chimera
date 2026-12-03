@@ -278,6 +278,26 @@ fn is_example_or_packaging(rel: &str) -> bool {
     rel.starts_with("packaging/") || rel.contains(".example")
 }
 
+/// Drop published OCI/Docker content-digest pins (`sha256:` plus 64 hex digits). They are public
+/// image addresses used to pin base images in packaging, not secrets.
+fn without_oci_digests(line: &str) -> String {
+    let mut out = String::new();
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"sha256:") && i + 7 + 64 <= bytes.len() {
+            let hex = &bytes[i + 7..i + 7 + 64];
+            if hex.iter().all(u8::is_ascii_hexdigit) {
+                i += 7 + 64;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
 #[test]
 fn examples_and_packaging_carry_no_key_like_values() {
     let mut violations = Vec::new();
@@ -286,12 +306,13 @@ fn examples_and_packaging_carry_no_key_like_values() {
         .filter(|f| is_example_or_packaging(&f.rel))
     {
         for (n, line) in f.text.lines().enumerate() {
+            let line = without_oci_digests(line);
             if let Some(why) =
-                chimera_sensor::persona::credential_like(line).filter(|w| w.contains("key-like"))
+                chimera_sensor::persona::credential_like(&line).filter(|w| w.contains("key-like"))
             {
                 violations.push(format!("{}:{}: {why}", f.rel, n + 1));
             }
-            if !hex_runs(line, 32).is_empty() {
+            if !hex_runs(&line, 32).is_empty() {
                 violations.push(format!("{}:{}: hex key material", f.rel, n + 1));
             }
         }

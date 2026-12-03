@@ -9,8 +9,25 @@ A maintainer pushes the tag and publishes the release; the workflow only builds 
 `.github/workflows/artefacts.yml` (#46, not a required check) builds the same Linux and Windows release binaries on
 every push to `main`, by hand (`workflow_dispatch`), and on pull requests that change the workflow (its dry run). It
 keeps them as **workflow artefacts only** (`draft-<target>`, 14 days), named `<binary>-<commit12>-<target>[.exe]`,
-with `SHA256SUMS-<target>`. It never creates, edits or publishes a release, pushes no tag, publishes to no registry,
-and uses only a read token. Download them from the run's summary page to test a build before any release.
+with `SHA256SUMS-<target>`. On a push to `main` or a run by hand (not on a pull request), a follow-up job
+keyless-signs every file with Sigstore (cosign v3.1.6, pinned and checksum-verified): the job's GitHub Actions OIDC
+identity gets a short-lived certificate, so there is no signing key or secret. The signed set is the `draft-signed`
+artefact. `release.yml` stays unsigned until [ADR 0006](adr/0006-release-signing-provenance.md) is accepted.
+
+The workflow never creates, edits or publishes a release, pushes no tag, publishes to no registry, and uses only a
+read token plus `id-token: write` on the signing job. Download the artefacts from the run's summary page to test a
+build before any release. To check a signature:
+
+```sh
+IDENTITY=https://github.com/FluffyHorizon1/chimera/.github/workflows/artefacts.yml@refs/heads/main
+cosign verify-blob SHA256SUMS-x86_64-unknown-linux-gnu \
+  --bundle SHA256SUMS-x86_64-unknown-linux-gnu.sigstore.json \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity "$IDENTITY"
+```
+
+Replace the filename for each binary. The identity's ref is `refs/heads/main` for a push to `main`, or the ref the
+workflow was dispatched from.
 
 ## Triggers
 

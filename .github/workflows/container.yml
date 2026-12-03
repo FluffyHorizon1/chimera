@@ -1,0 +1,43 @@
+name: Container
+
+# Builds the container image (packaging/container/Dockerfile) and runs its smoke test: non-root, read-only root
+# filesystem, no capabilities (#43). The image stays on the runner: no registry login, no push, no upload.
+# Publishing an image is an owner decision. Not a required check.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - .dockerignore
+      - packaging/container/**
+      - Cargo.toml
+      - Cargo.lock
+      - crates/chimera-sensor/**
+      - .github/workflows/container.yml
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: container image (build and test)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the image (local only, never pushed)
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          docker build -f packaging/container/Dockerfile --build-arg "CHIMERA_BUILD_COMMIT=$SHA" -t chimera:ci .
+          docker image ls chimera:ci
+          docker run --rm chimera:ci --version
+      - name: Smoke test (non-root, read-only root filesystem)
+        run: bash packaging/container/test.sh chimera:ci
