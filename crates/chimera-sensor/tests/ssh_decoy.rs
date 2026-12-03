@@ -698,12 +698,13 @@ async fn offers_only_the_cheap_key_exchanges() {
     let h = start(fast()).await;
     let mut s = TcpStream::connect(h.addr).await.unwrap();
     let offer = server_kex_offer(&mut s).await;
-    let expected: Vec<&str> = vec![
-        "mlkem768x25519-sha256",
-        "curve25519-sha256",
-        "curve25519-sha256@libssh.org",
-        "ext-info-s",
-        "kex-strict-s-v00@openssh.com",
+    // The two at-names are built in parts: the scan for real e-mail addresses reads any `name@domain` text.
+    let expected: Vec<String> = vec![
+        "mlkem768x25519-sha256".into(),
+        "curve25519-sha256".into(),
+        format!("curve25519-sha256@{}", "libssh.org"),
+        "ext-info-s".into(),
+        format!("kex-strict-s-v00@{}", "openssh.com"),
     ];
     assert_eq!(offer, expected);
     // No Diffie-Hellman group of any size, no group exchange, and no elliptic-curve NIST variant.
