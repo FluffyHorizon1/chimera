@@ -37,7 +37,8 @@ pub struct Config {
     /// Local runtime metrics (#25). Off by default.
     #[serde(default)]
     pub metrics: MetricsConfig,
-    /// The sensor-wide `sensor.health` event (#123, agreed with the SIEM). On by default, every 300 s.
+    /// The sensor-wide `sensor.health` event (#123, agreed with the SIEM). On by default, every 300 s. Also
+    /// `[health] heartbeat_secs` for `sensor.heartbeat` (#27), off by default.
     #[serde(default)]
     pub health: HealthConfig,
     /// In-process Landlock confinement (#111). `auto` by default.
@@ -94,13 +95,18 @@ impl MetricsConfig {
 }
 
 /// `[health]`: the sensor-wide `sensor.health` event (#123, agreed with the SIEM), which reports
-/// events the sensor lost that no `session.end` can report.
+/// events the sensor lost that no `session.end` can report, and the optional `sensor.heartbeat` liveness event
+/// (#27, agreed; off by default).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct HealthConfig {
     /// Write a `sensor.health` event at most this often, in seconds, when events were lost since the previous one
     /// (and once more at shutdown): 60..=86400, default [`DEFAULT_HEALTH_INTERVAL_SECS`] (300). 0 turns it off.
     pub event_interval_secs: u64,
+    /// Write a `sensor.heartbeat` event this often, in seconds (#27, agreed). 0 (the default,
+    /// [`DEFAULT_HEARTBEAT_SECS`]) turns it off. When on: 300..=86400. An older SIEM rejects the kind as
+    /// `unknown_kind`, so it stays off until SIEM support has merged.
+    pub heartbeat_secs: u64,
 }
 
 /// Default `health.event_interval_secs`: on, every five minutes (owner decision, #123).
@@ -110,9 +116,13 @@ impl Default for HealthConfig {
     fn default() -> Self {
         Self {
             event_interval_secs: DEFAULT_HEALTH_INTERVAL_SECS,
+            heartbeat_secs: DEFAULT_HEARTBEAT_SECS,
         }
     }
 }
+
+/// Default `health.heartbeat_secs`: off (#27, agreed). Becomes 3600 once the SIEM side has merged.
+pub const DEFAULT_HEARTBEAT_SECS: u64 = 0;
 
 impl HealthConfig {
     pub fn validate(&self) -> Result<()> {
@@ -120,12 +130,24 @@ impl HealthConfig {
             self.event_interval_secs == 0 || (60..=86_400).contains(&self.event_interval_secs),
             "health.event_interval_secs must be 0 (off) or 60..=86400"
         );
+        ensure!(
+            self.heartbeat_secs == 0
+                || (u64::from(chimera_event::MIN_HEARTBEAT_SECS)
+                    ..=u64::from(chimera_event::MAX_HEARTBEAT_SECS))
+                    .contains(&self.heartbeat_secs),
+            "health.heartbeat_secs must be 0 (off) or 300..=86400"
+        );
         Ok(())
     }
 
     /// `Some` when the event is on.
     pub fn event_interval(&self) -> Option<Duration> {
         (self.event_interval_secs > 0).then(|| Duration::from_secs(self.event_interval_secs))
+    }
+
+    /// `Some` when `sensor.heartbeat` is on.
+    pub fn heartbeat_interval(&self) -> Option<Duration> {
+        (self.heartbeat_secs > 0).then(|| Duration::from_secs(self.heartbeat_secs))
     }
 }
 
@@ -1096,6 +1118,10 @@ impl Config {
         out.push(match self.health.event_interval_secs {
             0 => "health: sensor.health off".to_owned(),
             n => format!("health: sensor.health every {n} s"),
+        });
+        out.push(match self.health.heartbeat_secs {
+            0 => "health: sensor.heartbeat off".to_owned(),
+            n => format!("health: sensor.heartbeat every {n} s (±10%)"),
         });
         out
     }

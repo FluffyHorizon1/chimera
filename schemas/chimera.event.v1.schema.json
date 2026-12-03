@@ -603,6 +603,23 @@
       },
       "type": "object"
     },
+    "SensorHeartbeat": {
+      "additionalProperties": false,
+      "description": "A periodic liveness event, not a security one (#27, agreed with the SIEM, field rev 1, [`SENSOR_HEARTBEAT_FIELD_REV`]).\nThe SIEM maps it to `low` in its health view, never correlates it, and never uses it as a `CorrEvent`. An older\nSIEM rejects the kind as `unknown_kind`, which is why sensors leave it off by default (`[health] heartbeat_secs = 0`).\n\nEnvelope (enforced by [`Event::sensor_heartbeat`], [`Event::check_envelope`] and [`Event::from_json`]): the same\nsensor-wide envelope as [`SensorHealth`]: `src` and `dst` are exactly `0.0.0.0:0`, and `sensor.decoy` and\n`sensor.profile` are exactly `sensor`. `session_id` identifies one sensor run and `seq` counts that run's\nheartbeats from 0.\n\n`data` is a closed object with exactly one member, `interval_secs`.",
+      "properties": {
+        "interval_secs": {
+          "description": "The configured period, in seconds, a JSON integer from 300 to 86400 ([`MIN_HEARTBEAT_SECS`]..=\n[`MAX_HEARTBEAT_SECS`]). The SIEM uses this as the last advertised interval when computing silence.",
+          "format": "uint32",
+          "maximum": 86400,
+          "minimum": 300,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "interval_secs"
+      ],
+      "type": "object"
+    },
     "SensorInfo": {
       "description": "Provenance: which sensor, deployment, decoy and software version produced the event.\n\nPart of `chimera.event/1` as agreed with the SIEM side in #8.",
       "properties": {
@@ -1062,7 +1079,10 @@
       "if": {
         "properties": {
           "kind": {
-            "const": "sensor.health"
+            "enum": [
+              "sensor.health",
+              "sensor.heartbeat"
+            ]
           }
         },
         "required": [
@@ -1200,6 +1220,23 @@
         },
         "kind": {
           "const": "sensor.health",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A periodic liveness event so the SIEM can tell a quiet sensor from a silent one (#27, agreed, field rev 1,\n[`SENSOR_HEARTBEAT_FIELD_REV`]). Off by default. Never produced by a decoy: see [`Event::sensor_heartbeat`].",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/SensorHeartbeat"
+        },
+        "kind": {
+          "const": "sensor.heartbeat",
           "type": "string"
         }
       },

@@ -19,9 +19,9 @@ use chimera_event::timestamp::parse_rfc3339;
 use chimera_event::{
     AuthAttempt, CapturedText, CommandAttempt, CommandContext, EndReason, Endpoint, Environment,
     Event, EventBody, HttpBody, HttpHeader, HttpRequest, HttpSummary, KINDS, ParseError,
-    PasswordCapture, PasswordMode, RawCapture, RejectReason, SensorHealth, SensorInfo, SessionEnd,
-    SessionRejected, SessionStart, Signature, SignatureAlg, SshHandshake, SshStage, SshSummary,
-    TelnetCommand, TelnetFingerprint, TelnetOption, Transport, json_schema,
+    PasswordCapture, PasswordMode, RawCapture, RejectReason, SensorHealth, SensorHeartbeat,
+    SensorInfo, SessionEnd, SessionRejected, SessionStart, Signature, SignatureAlg, SshHandshake,
+    SshStage, SshSummary, TelnetCommand, TelnetFingerprint, TelnetOption, Transport, json_schema,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -321,6 +321,14 @@ fn cases() -> Vec<(&'static str, Event)> {
         ..session_end(EndReason::ClientClosed, false)
     }));
 
+    // #27 (agreed, field rev 1; additive kind): sensor-wide heartbeat, default and minimum period.
+    bodies.push(EventBody::SensorHeartbeat(SensorHeartbeat {
+        interval_secs: 3600,
+    }));
+    bodies.push(EventBody::SensorHeartbeat(SensorHeartbeat {
+        interval_secs: 300,
+    }));
+
     let ts = parse_rfc3339("2026-11-28T18:45:26.014Z").unwrap();
     let session = Uuid::parse_str("01a22379-f95c-710a-8918-45bbf10579c0").unwrap();
     let mut out = bodies
@@ -349,6 +357,14 @@ fn cases() -> Vec<(&'static str, Event)> {
                 EventBody::SensorHealth(health) => {
                     Event::sensor_health("scs".into(), sensor, session, i as u32, health).unwrap()
                 }
+                EventBody::SensorHeartbeat(beat) => Event::sensor_heartbeat(
+                    "scs".into(),
+                    sensor,
+                    session,
+                    i as u32,
+                    beat.interval_secs,
+                )
+                .unwrap(),
                 body => Event::new(
                     "scs".into(),
                     sensor,

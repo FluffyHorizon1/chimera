@@ -14,8 +14,9 @@ use std::num::NonZeroU32;
 use chimera_event::{
     AuthAttempt, CapturedText, EndReason, Endpoint, EnvelopeError, Environment, Event, EventBody,
     HttpBody, HttpHeader, HttpRequest, HttpSummary, JSON_SCHEMA_ID, KINDS, MAX_EVENT_BYTES,
-    MSG_DECEPTION, ParseError, PasswordCapture, PasswordMode, RawCapture, RejectReason,
-    SENSOR_HEALTH_FIELD_REV, SENSOR_WIDE, SensorHealth, SensorInfo, SessionEnd, SessionRejected,
+    MAX_HEARTBEAT_SECS, MIN_HEARTBEAT_SECS, MSG_DECEPTION, ParseError, PasswordCapture,
+    PasswordMode, RawCapture, RejectReason, SENSOR_HEALTH_FIELD_REV, SENSOR_HEARTBEAT_FIELD_REV,
+    SENSOR_WIDE, SensorHealth, SensorHeartbeat, SensorInfo, SessionEnd, SessionRejected,
     SessionStart, TelnetCommand, TelnetFingerprint, TelnetOption, Transport, json_schema,
 };
 use serde_json::{Value, json};
@@ -895,10 +896,28 @@ fn decoy_events_never_use_the_sensor_wide_envelope() {
     };
     // A decoy cannot build a sensor.health, even with the sensor-wide envelope values.
     assert!(new(sensor(), EventBody::SensorHealth(health.clone())).is_err());
+    assert!(
+        new(
+            sensor(),
+            EventBody::SensorHeartbeat(SensorHeartbeat {
+                interval_secs: 3600
+            })
+        )
+        .is_err()
+    );
     let mut wide = sensor();
     wide.decoy = SENSOR_WIDE.into();
     wide.profile = SENSOR_WIDE.into();
-    assert!(new(wide, EventBody::SensorHealth(health)).is_err());
+    assert!(new(wide.clone(), EventBody::SensorHealth(health)).is_err());
+    assert!(
+        new(
+            wide,
+            EventBody::SensorHeartbeat(SensorHeartbeat {
+                interval_secs: 3600
+            })
+        )
+        .is_err()
+    );
     for (decoy, profile) in [(SENSOR_WIDE, "generic-router"), ("telnet", SENSOR_WIDE)] {
         let mut s = sensor();
         s.decoy = decoy.into();
@@ -910,7 +929,10 @@ fn decoy_events_never_use_the_sensor_wide_envelope() {
     }
     assert!(new(sensor(), start()).is_ok());
     // On the wire, for every decoy kind.
-    for kind in KINDS.iter().filter(|k| **k != "sensor.health") {
+    for kind in KINDS
+        .iter()
+        .filter(|k| !matches!(**k, "sensor.health" | "sensor.heartbeat"))
+    {
         for field in ["/sensor/decoy", "/sensor/profile"] {
             let mut v = example(kind);
             *v.pointer_mut(field).unwrap() = json!(SENSOR_WIDE);
@@ -930,6 +952,44 @@ fn decoy_events_never_use_the_sensor_wide_envelope() {
     v["sensor"]["profile"] = json!("generic-router");
     v["src"] = json!({"ip": "203.0.113.7", "port": 51234});
     v["dst"] = json!({"ip": "198.51.100.2", "port": 2323});
+    assert!(matches!(rejected(&validator, &v), ParseError::Envelope(_)));
+}
+
+/// #27, agreed as field rev 1: closed data, interval bounds and the sensor-wide envelope.
+#[test]
+fn sensor_heartbeat_bounds_and_envelope_are_enforced() {
+    assert_eq!(SENSOR_HEARTBEAT_FIELD_REV, 1);
+    let validator = Validator::new();
+    accepted(&validator, &example("sensor.heartbeat"));
+    let ev = Event::sensor_heartbeat("scs".into(), sensor(), Uuid::now_v7(), 0, 3600).unwrap();
+    assert_eq!(ev.check_envelope(), Ok(()));
+    validator
+        .check(&serde_json::to_value(&ev).unwrap())
+        .unwrap();
+    for secs in [0, 1, 299, 86_401] {
+        assert_eq!(
+            Event::sensor_heartbeat("scs".into(), sensor(), Uuid::now_v7(), 0, secs).unwrap_err(),
+            EnvelopeError::InvalidHeartbeat
+        );
+        let mut v = example("sensor.heartbeat");
+        v["data"]["interval_secs"] = json!(secs);
+        assert!(!rejected(&validator, &v).to_string().is_empty(), "{secs}");
+    }
+    for secs in [MIN_HEARTBEAT_SECS, 3600, MAX_HEARTBEAT_SECS] {
+        Event::sensor_heartbeat("scs".into(), sensor(), Uuid::now_v7(), 0, secs).unwrap();
+        let mut v = example("sensor.heartbeat");
+        v["data"]["interval_secs"] = json!(secs);
+        accepted(&validator, &v);
+    }
+    // Unknown members: the JSON Schema is closed; the typed reader still ignores them (SIEM_MAPPING.md).
+    let mut v = example("sensor.heartbeat");
+    v["data"]["extra"] = json!(1);
+    assert!(
+        validator.check(&v).is_err(),
+        "schema must reject unknown members"
+    );
+    v = example("sensor.heartbeat");
+    v["sensor"]["decoy"] = json!("telnet");
     assert!(matches!(rejected(&validator, &v), ParseError::Envelope(_)));
 }
 

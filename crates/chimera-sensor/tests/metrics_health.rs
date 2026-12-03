@@ -22,7 +22,10 @@ use chimera_sensor::config::{Config, LimitsConfig, SpoolConfig};
 use chimera_sensor::metrics::SensorMetrics;
 use chimera_sensor::signing::EventSigner;
 use chimera_sensor::sink::EventSink;
-use chimera_sensor::spool::{HealthSettings, SpoolStats, run_writer, run_writer_with_health};
+use chimera_sensor::spool::{
+    HealthSettings, HeartbeatSettings, SpoolStats, jittered_period, run_writer,
+    run_writer_with_health,
+};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -163,6 +166,7 @@ async fn health_reports_lost_events_as_deltas_per_interval_and_at_shutdown() {
         stats.clone(),
         signer.clone(),
         Some(health(Duration::from_millis(150), &queue_full, &budget)),
+        None,
     ));
     tx.send(start("telnet")).await.unwrap();
 
@@ -239,6 +243,7 @@ async fn health_counts_saturate_and_the_report_bypasses_the_daily_cap() {
         signer.clone(),
         // Only the report at shutdown within this test.
         Some(health(Duration::from_secs(3600), &queue_full, &budget)),
+        None,
     ));
     for _ in 0..20 {
         tx.send(start("telnet")).await.unwrap();
@@ -496,6 +501,7 @@ async fn health_reports_at_most_once_per_interval() {
         stats.clone(),
         signer,
         Some(health(interval, &queue_full, &budget)),
+        None,
     ));
     // Lose an event every 10 ms for about four intervals.
     for _ in 0..100 {
@@ -560,4 +566,121 @@ fn health_interval_minimum_and_reserved_profile_are_enforced_by_config() {
     let http = format!("{BASE}[http]\nprofile = \"{SENSOR_WIDE}\"\n");
     let e = Config::parse(&http).unwrap_err();
     assert!(format!("{e:#}").contains("reserved"), "{e:#}");
+}
+
+#[test]
+fn heartbeat_secs_is_off_or_300_to_86400() {
+    for secs in [1, 299, 86401, 100_000] {
+        let e = Config::parse(&format!("{BASE}[health]\nheartbeat_secs = {secs}\n")).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("health.heartbeat_secs"),
+            "{secs}: {e:#}"
+        );
+    }
+    for secs in [0, 300, 3600, 86400] {
+        Config::parse(&format!("{BASE}[health]\nheartbeat_secs = {secs}\n")).unwrap();
+    }
+    assert_eq!(Config::parse(BASE).unwrap().health.heartbeat_secs, 0);
+}
+
+#[test]
+fn jittered_period_stays_within_10_percent() {
+    let interval = Duration::from_secs(1000);
+    let lo = Duration::from_secs(900);
+    let hi = Duration::from_secs(1100);
+    for _ in 0..400 {
+        let p = jittered_period(interval);
+        assert!(p >= lo && p <= hi, "{p:?} outside {lo:?}..={hi:?}");
+    }
+    assert_eq!(jittered_period(Duration::ZERO), Duration::from_millis(1));
+}
+
+fn heartbeat_settings(interval: Duration) -> HeartbeatSettings {
+    HeartbeatSettings {
+        interval,
+        interval_secs: 3600,
+        tenant: "scs".into(),
+        sensor: sensor(""),
+    }
+}
+
+fn heartbeat_lines(spool: &Path) -> Vec<String> {
+    lines(spool)
+        .into_iter()
+        .filter(|l| l.contains("\"kind\":\"sensor.heartbeat\""))
+        .collect()
+}
+
+/// The writer signs `sensor.heartbeat` into the spool; the line verifies and matches the schema.
+#[tokio::test]
+async fn heartbeat_is_signed_and_schema_valid() {
+    let work = tempfile::tempdir().unwrap();
+    let signer = common::test_signer(&work.path().join("state"));
+    let spool = work.path().join("spool");
+    let config = SpoolConfig {
+        dir: spool.clone(),
+        ..SpoolConfig::default()
+    };
+    let stats = Arc::new(SpoolStats::default());
+    let (tx, rx) = mpsc::channel(16);
+    let writer = tokio::spawn(run_writer_with_health(
+        config,
+        rx,
+        stats.clone(),
+        signer.clone(),
+        None,
+        Some(heartbeat_settings(Duration::from_millis(80))),
+    ));
+    let first = timeout(T, async {
+        loop {
+            let found = heartbeat_lines(&spool);
+            if !found.is_empty() {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a signed sensor.heartbeat in the spool");
+    let validator = Validator::new();
+    let (event, data) = check(&first[0], &signer, &validator);
+    assert_eq!(event.kind(), "sensor.heartbeat");
+    assert_eq!(data, serde_json::json!({"interval_secs": 3600}));
+    assert_eq!(event.seq, 0);
+    drop(tx);
+    timeout(T, writer).await.unwrap().unwrap().unwrap();
+    assert!(
+        stats
+            .written_by()
+            .contains(&((SENSOR_WIDE.into(), "sensor.heartbeat"), 1))
+    );
+}
+
+/// A `sensor.heartbeat` arriving through the decoys' queue is dropped, like `sensor.health`.
+#[tokio::test]
+async fn heartbeat_from_the_queue_is_dropped() {
+    let work = tempfile::tempdir().unwrap();
+    let signer = common::test_signer(&work.path().join("state"));
+    let spool = work.path().join("spool");
+    let config = SpoolConfig {
+        dir: spool.clone(),
+        ..SpoolConfig::default()
+    };
+    let stats = Arc::new(SpoolStats::default());
+    let (tx, rx) = mpsc::channel(16);
+    let writer = tokio::spawn(run_writer_with_health(
+        config,
+        rx,
+        stats.clone(),
+        signer,
+        None,
+        None,
+    ));
+    let forged =
+        Event::sensor_heartbeat("scs".into(), sensor(""), Uuid::now_v7(), 0, 3600).unwrap();
+    tx.send(forged).await.unwrap();
+    drop(tx);
+    timeout(T, writer).await.unwrap().unwrap().unwrap();
+    assert!(heartbeat_lines(&spool).is_empty());
+    assert_eq!(stats.dropped_error.load(Ordering::Relaxed), 1);
 }

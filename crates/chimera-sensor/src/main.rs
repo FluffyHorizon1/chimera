@@ -13,7 +13,9 @@ use chimera_sensor::key::{GENERATED_KEY_BYTES, generate_key_file};
 use chimera_sensor::metrics::SensorMetrics;
 use chimera_sensor::signing;
 use chimera_sensor::sink::EventSink;
-use chimera_sensor::spool::{HealthSettings, SpoolStats, run_writer_with_health};
+use chimera_sensor::spool::{
+    HealthSettings, HeartbeatSettings, SpoolStats, run_writer_with_health,
+};
 use chimera_sensor::ssh::SshDecoy;
 use chimera_sensor::telnet::TelnetDecoy;
 use clap::{Parser, Subcommand};
@@ -606,12 +608,25 @@ async fn run(config: Config, policy: PasswordPolicy, started: StartedUp) -> Resu
             budget: Arc::new(move || budget.stats().events_dropped_budget.load(Ordering::Relaxed)),
         }
     });
+    let heartbeat = config.health.heartbeat_interval().map(|interval| {
+        tracing::info!(
+            interval_secs = interval.as_secs(),
+            "sensor.heartbeat events on"
+        );
+        HeartbeatSettings {
+            interval,
+            interval_secs: config.health.heartbeat_secs as u32,
+            tenant: config.sensor.tenant.clone(),
+            sensor: sensor.clone(),
+        }
+    });
     let mut writer = tokio::spawn(run_writer_with_health(
         config.spool.clone(),
         rx,
         Arc::clone(&stats),
         signer,
         health,
+        heartbeat,
     ));
     let metrics = SensorMetrics::new(Arc::clone(&stats), Arc::clone(&admission), sink.probe());
     let mut metric_tasks = JoinSet::new();

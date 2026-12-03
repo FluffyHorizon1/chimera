@@ -167,8 +167,13 @@ log_interval_secs = 0
 # Sensor-wide sensor.health events (#123, agreed with the SIEM; docs/EVENT_SCHEMA.md). On by default: the sensor
 # writes one at most this often (seconds, 60..=86400) if events were lost since the previous one, and once more at
 # shutdown. Nothing is written while nothing is lost. 0 turns it off.
+#
+# sensor.heartbeat (#27, agreed) is a periodic liveness event so the SIEM can tell a quiet sensor from a silent one.
+# OFF by default: an older SIEM rejects the kind as unknown_kind. When the SIEM side has merged, set this to 3600
+# (seconds, 300..=86400; the period is jittered by up to ±10%). 0 keeps it off.
 [health]
 event_interval_secs = 300
+heartbeat_secs = 0
 
 # In-process Landlock confinement (Linux, #111; docs/DEPLOYMENT.md). After start-up the sensor restricts itself to its
 # spool directory (and read access to spool.ship_state_dir) and refuses outbound TCP connections. "auto" (the

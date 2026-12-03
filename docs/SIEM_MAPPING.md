@@ -39,7 +39,7 @@ health view and never mapped, alerted on, correlated or partially parsed. In ord
    `unknown_kind`, and fields outside supported revs are rejected. Unknown keys fail SIEM v5.2 strict parse,
    except for kinds and fields whitelisted by field revision, as agreed for #120
    (`events_dropped_oversized`, field rev 1), #123 (`sensor.health`, field rev 1,
-   `SENSOR_HEALTH_FIELD_REV`), #103 (`command.attempt`, field rev 1, `COMMAND_ATTEMPT_FIELD_REV`) and #22
+   `SENSOR_HEALTH_FIELD_REV`), #27 (`sensor.heartbeat`, field rev 1, `SENSOR_HEARTBEAT_FIELD_REV`), #103 (`command.attempt`, field rev 1, `COMMAND_ATTEMPT_FIELD_REV`) and #22
    phase 1 (`ssh.handshake` and `session.end` `data.ssh`, rev 1, `SSH_HANDSHAKE_FIELD_REV`; accepted once SIEM
    support ships, see [`ssh.handshake`](#sshhandshake)). Each rev the SIEM supports is listed explicitly;
 4. verifies the Ed25519 signature **on the received bytes** (see [SIGNING.md](SIGNING.md) and #75). A record that
@@ -105,6 +105,7 @@ health view and never mapped, alerted on, correlated or partially parsed. In ord
 | `session.end` | | `deception.session.end` | `low` | Session summary |
 | `http.request` | | `deception.http.request` | `low` | Request to an HTTP decoy |
 | `sensor.health` | | `deception.sensor.health` | `low` | Sensor-wide counts of lost events (#123, agreed, field rev 1); health view only, never correlated |
+| `sensor.heartbeat` | | `deception.sensor.heartbeat` | `low` | Periodic liveness (#27, agreed, field rev 1); health view only, never a CorrEvent, never correlated; off by default |
 | `command.attempt` | | `deception.command.attempt` | `medium` | Command line captured by a decoy (#103, agreed, field rev 1; off by default). `high` only through HIGH-A and HIGH-B, which never escalate to `critical` |
 | `ssh.handshake` | | `deception.ssh.handshake` | `low` | SSH client identification and HASSH fingerprint (#22 phase 1, agreed, rev 1; SSH decoy off by default). At most `medium` through the fingerprint rule; never `high` or `critical` |
 
@@ -156,10 +157,36 @@ SIEM v5.2 strict parse:
 
 Unknown keys in any event fail SIEM v5.2 strict parse, except for kinds and fields that have been
 whitelisted by field revision, as agreed for #120 (`events_dropped_oversized`, field rev 1), #123
-(`sensor.health`, field rev 1, `SENSOR_HEALTH_FIELD_REV`), #103 (`command.attempt`, field rev 1,
+(`sensor.health`, field rev 1, `SENSOR_HEALTH_FIELD_REV`), #27 (`sensor.heartbeat`, field rev 1,
+`SENSOR_HEARTBEAT_FIELD_REV`), #103 (`command.attempt`, field rev 1,
 `COMMAND_ATTEMPT_FIELD_REV`) and #22 phase 1 (`ssh.handshake` and `session.end` `data.ssh`, rev 1,
 `SSH_HANDSHAKE_FIELD_REV`). The JSON Schema and the typed Chimera reader still ignore unknown
 members; that tolerance does not apply to the SIEM's strict parser.
+
+### `sensor.heartbeat`
+
+**Agreed with the SIEM (#27), field rev 1** (`SENSOR_HEARTBEAT_FIELD_REV` in `chimera-event`, `field_rev` in
+`schemas/siem-mapping.v1.json`). Off by default on the sensor (`[health] heartbeat_secs = 0`) because an older SIEM
+rejects the kind as `unknown_kind`. When on, `heartbeat_secs` is 300..=86400 and the period is jittered by up to
+±10%. `sensor.health` is unchanged: it remains a loss report.
+
+The event must be signed and verified. Unsigned or bad signatures are quarantined. It updates the **health view
+only**: it never enters correlation and is never a `CorrEvent`. The usual `event_id` dedup applies. The SIEM accepts
+at most one `sensor.heartbeat` per sensor per 60 s and counts the extras as `health_suppressed`.
+
+Alert `deception.sensor.silent` is `low`, never higher, and is excluded from all correlation and `critical` rules. A
+sensor is known once a verified heartbeat arrives from it. The alert fires when no verified event of any kind has
+arrived for `chimera_heartbeat_missed_periods` × the last `interval_secs` + 300 s, where
+`chimera_heartbeat_missed_periods` is set per tenant from 2 to 24 (default 2). Any verified event resets the timer.
+It fires once per silence and clears on the next verified event. An operator retire action stops alerts for a
+removed sensor. A sensor with `heartbeat_secs = 0` never gets a silence alert.
+
+SIEM v5.2 strict parse:
+
+- `data` is a closed object with exactly one member, `interval_secs`, a JSON integer from 300 to 86400. Any other
+  member, a missing `interval_secs`, or a value outside that range fails parse.
+- The envelope must have `src` and `dst` exactly `0.0.0.0:0` and `sensor.decoy` / `sensor.profile` = `sensor`. Any
+  other combination with `kind: sensor.heartbeat` fails parse.
 
 ### `command.attempt`
 

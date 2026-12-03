@@ -6,6 +6,7 @@ All notable changes to this project are recorded here.
 
 ### Added
 
+- `sensor.heartbeat` (#27, agreed with the SIEM; off by default): a periodic liveness event (`[health] heartbeat_secs`, 0 or 300..=86400, jittered ±10%) sent through the normal spool, signing and shipper path so the SIEM can tell a quiet sensor from a silent one. `sensor.health` is unchanged. See `docs/EVENT_SCHEMA.md` and `docs/SIEM_MAPPING.md`.
 - `docs/SECURITY_REVIEW_CHECKLIST.md`: the internal checklist to work through before each release candidate (#37); outcomes are recorded privately.
 - Non-required `SBOM` workflow (#45): CycloneDX SBOMs for the Linux release binaries on every push to `main`, kept as workflow artefacts. See `docs/RELEASING.md`.
 - Non-required `Draft artefacts` workflow (#46): Linux and Windows release binaries with SHA256SUMS on every push to `main`, kept as workflow artefacts only (never a release). See `docs/RELEASING.md`.

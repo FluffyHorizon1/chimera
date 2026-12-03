@@ -102,9 +102,9 @@ reason, except inside `ssh.handshake` `data` and `session.end` `ssh`, whose memb
 
 SIEM v5.2 strict parse is tighter: unknown keys are rejected, except for kinds and fields that have been
 whitelisted by a field-rev marker, as agreed for #120 (`events_dropped_oversized`, field rev 1), #123
-(`sensor.health`, field rev 1, `SENSOR_HEALTH_FIELD_REV`), #103 (`command.attempt`, field rev 1,
-`COMMAND_ATTEMPT_FIELD_REV`) and #22 phase 1 (`ssh.handshake` and `session.end` `ssh`, rev 1,
-`SSH_HANDSHAKE_FIELD_REV`). A kind the SIEM does not know is rejected as `unknown_kind`, and fields
+(`sensor.health`, field rev 1, `SENSOR_HEALTH_FIELD_REV`), #27 (`sensor.heartbeat`, field rev 1,
+`SENSOR_HEARTBEAT_FIELD_REV`), #103 (`command.attempt`, field rev 1, `COMMAND_ATTEMPT_FIELD_REV`) and #22
+phase 1 (`ssh.handshake` and `session.end` `ssh`, rev 1, `SSH_HANDSHAKE_FIELD_REV`). A kind the SIEM does not know is rejected as `unknown_kind`, and fields
 outside supported revs are rejected. The SIEM does the strict parse and schema check before signature
 verification; a record rejected there is not verified or quarantined, it is dropped as rejected (counted per
 sensor on the health view, never mapped, alerted on, correlated or partially parsed). See
@@ -594,7 +594,7 @@ capture), then the SIEM transport (SecureSeaHorseSIEM#28), then wire compatibili
 
 | Draft proposal | Decision | Why |
 | --- | --- | --- |
-| `schema`, `event_id` (UUIDv7), JSON Lines, `snake_case`, unknown keys ignored, breaking change → `/2` | Kept for the JSON Schema and the typed reader, which ignore unknown members. SIEM v5.2 strict parse rejects unknown keys, except for kinds and fields whitelisted by field revision, as agreed for #120 (`events_dropped_oversized`, field rev 1), #123 (`sensor.health`, field rev 1, `SENSOR_HEALTH_FIELD_REV`), #103 (`command.attempt`, field rev 1, `COMMAND_ATTEMPT_FIELD_REV`) and #22 phase 1 (`ssh.handshake`, rev 1, `SSH_HANDSHAKE_FIELD_REV`). Unknown kinds (`unknown_kind`) and fields outside supported revs are rejected and never partially parsed. | The schema stays additive for older Chimera readers; the SIEM's strict parser is tighter. See [SIEM_MAPPING.md](SIEM_MAPPING.md). |
+| `schema`, `event_id` (UUIDv7), JSON Lines, `snake_case`, unknown keys ignored, breaking change → `/2` | Kept for the JSON Schema and the typed reader, which ignore unknown members. SIEM v5.2 strict parse rejects unknown keys, except for kinds and fields whitelisted by field revision, as agreed for #120 (`events_dropped_oversized`, field rev 1), #123 (`sensor.health`, field rev 1, `SENSOR_HEALTH_FIELD_REV`), #103 (`command.attempt`, field rev 1, `COMMAND_ATTEMPT_FIELD_REV`), #22 phase 1 (`ssh.handshake`, rev 1, `SSH_HANDSHAKE_FIELD_REV`) and #27 (`sensor.heartbeat`, field rev 1, `SENSOR_HEARTBEAT_FIELD_REV`). Unknown kinds (`unknown_kind`) and fields outside supported revs are rejected and never partially parsed. | The schema stays additive for older Chimera readers; the SIEM's strict parser is tighter. See [SIEM_MAPPING.md](SIEM_MAPPING.md). |
 | `ts` RFC 3339 UTC with milliseconds | Adopted: producers write milliseconds with `Z`; readers accept any precision | Compatible with existing records |
 | Max 64 KiB per event | Adopted (`MAX_EVENT_BYTES`), measured on the signed line. The sensor bounds captured input and drops (never truncates) anything still over the limit (#71); the shipper also counts and skips larger records | Truncating a signed record would break its signature |
 | `sensor.id` (operator string such as `chm-lab-01`) | `sensor.sensor_id` kept, defined as the persisted random UUID; `sensor.display_name` added | Owner decision #13 overrides the draft |
@@ -635,3 +635,26 @@ An `auth.attempt` line, with synthetic values and the RFC 5737 documentation add
 ```json
 {"schema":"chimera.event/1","event_id":"01a22379-f97e-70d0-aba1-66dd2431755d","ts":"2026-11-28T18:45:26.014Z","tenant":"scs","sensor":{"sensor_id":"3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93","display_name":"lab-sensor-01","deployment_id":"scs-lab","environment":"lab","decoy":"telnet","profile":"generic-router","software":"chimera-sensor 0.1.0"},"session_id":"01a22379-f95c-710a-8918-45bbf10579c0","seq":1,"src":{"ip":"203.0.113.7","port":51234},"dst":{"ip":"198.51.100.2","port":2323},"kind":"auth.attempt","data":{"attempt":1,"method":"telnet_login","username":{"text":"root"},"password":{"mode":"hmac_sha256","length":6,"hmac_sha256":"57db291199c4e313bca414cdfbb22811c73a327564693b183431bfd40897af63","key_id":"test-only-k1"},"success":false}}
 ```
+
+### `sensor.heartbeat`
+
+**Agreed with the SIEM (#27), field rev 1** (`SENSOR_HEARTBEAT_FIELD_REV` in `chimera-event`; the revision is not on
+the wire). A periodic liveness event so the SIEM can tell a quiet sensor from a silent one. It is a sensor-health
+signal, not a security one: the SIEM maps it as `low`, category `deception.sensor.heartbeat`, and keeps it in the
+health view only. It never feeds correlation, never becomes a `CorrEvent`, and never raises severity. An older SIEM
+rejects the kind as `unknown_kind`, so the sensor leaves it **off by default** (`[health] heartbeat_secs = 0`). When
+on, `heartbeat_secs` is 300..=86400; the sensor jitters the period by up to ±10%. `sensor.health` is unchanged.
+
+Envelope: the same sensor-wide envelope as `sensor.health` (`src` and `dst` exactly `0.0.0.0:0`, `sensor.decoy` and
+`sensor.profile` exactly `sensor`). `session_id` identifies one sensor run and `seq` counts that run's heartbeats
+from 0. The event is signed like every other event and travels the normal spool and shipper path.
+
+`data` is a closed object with exactly one member:
+
+| Member | Type | Meaning |
+| --- | --- | --- |
+| `interval_secs` | integer | The configured period in seconds, a JSON integer from 300 to 86400. The SIEM uses this as the last advertised interval when computing silence. |
+
+Any other member, a missing `interval_secs`, or a value outside 300..=86400 fails parse. The schema allows no other
+members.
+
