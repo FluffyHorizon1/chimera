@@ -340,11 +340,17 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         serve(listener, || render(&families())).unwrap();
         let r = get(addr, b"GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n");
-        assert!(r.starts_with("HTTP/1.1 200 OK\r\n"), "{r}");
-        assert!(r.contains("text/plain; version=0.0.4"), "{r}");
-        assert!(r.ends_with("x_depth 7\n"), "{r}");
+        assert!(r.starts_with("HTTP/1.1 200 OK\r\n"), "expected 200 OK");
+        assert!(
+            r.contains("text/plain; version=0.0.4"),
+            "expected the Prometheus content type"
+        );
+        assert!(r.ends_with("x_depth 7\n"), "expected the metrics body");
         let r = get(addr, b"GET /other HTTP/1.1\r\n\r\n");
-        assert!(r.starts_with("HTTP/1.1 404"), "{r}");
+        assert!(
+            r.starts_with("HTTP/1.1 404"),
+            "expected 404 for another path"
+        );
         // An oversized head is answered (bad request) and does not block later scrapes.
         let mut big = b"GET /metrics".to_vec();
         big.extend(std::iter::repeat_n(b'a', MAX_REQUEST_BYTES * 2));
@@ -355,14 +361,34 @@ mod tests {
             if s.read_to_string(&mut out).is_ok() && !out.is_empty() {
                 assert!(
                     out.starts_with("HTTP/1.1 400") || out.starts_with("HTTP/1.1 404"),
-                    "{out}"
+                    "expected 400 or 404 for an oversized request"
                 );
             }
         }
         let r = get(addr, b"HEAD /metrics HTTP/1.1\r\n\r\n");
         assert!(
             r.starts_with("HTTP/1.1 200") && r.ends_with("\r\n\r\n"),
-            "{r}"
+            "expected a 200 head without a body"
         );
+    }
+
+    #[test]
+    fn never_echoes_request_text() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        serve(listener, || render(&families())).unwrap();
+        for request in [
+            b"GET /metrics%0d%0aInjected-Marker:1 HTTP/1.1\r\n\r\n".as_slice(),
+            b"GET /Injected-Marker\x1b[2J HTTP/1.1\r\n\r\n".as_slice(),
+            b"Injected-Marker /metrics HTTP/1.1\r\n\r\n".as_slice(),
+            b"GET /metrics HTTP/1.1\r\nX-Injected-Marker: \x07\r\n\r\n".as_slice(),
+        ] {
+            let r = get(addr, request);
+            assert!(r.starts_with("HTTP/1.1 "), "expected an HTTP status line");
+            assert!(
+                !r.contains("Injected-Marker") && !r.contains('\x1b') && !r.contains('\x07'),
+                "request text was echoed in the response"
+            );
+        }
     }
 }

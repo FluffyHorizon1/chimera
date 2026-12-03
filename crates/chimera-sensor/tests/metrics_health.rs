@@ -287,14 +287,17 @@ fn scrape(addr: SocketAddr) -> String {
         .unwrap();
     let mut out = String::new();
     s.read_to_string(&mut out).unwrap();
-    assert!(out.starts_with("HTTP/1.1 200 OK\r\n"), "{out}");
+    assert!(
+        out.starts_with("HTTP/1.1 200 OK\r\n"),
+        "expected 200 OK from the metrics endpoint"
+    );
     out.split_once("\r\n\r\n").unwrap().1.to_owned()
 }
 
 fn has(body: &str, line: &str) {
     assert!(
         body.lines().any(|l| l == line),
-        "missing `{line}` in:\n{body}"
+        "missing `{line}` in the scraped metrics"
     );
 }
 
