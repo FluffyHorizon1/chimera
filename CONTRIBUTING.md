@@ -35,7 +35,7 @@ toolchain is pinned to stable in `rust-toolchain.toml`. Please run them before o
 
 - Stable Rust, `rustfmt` defaults, no clippy warnings. Crates use `#![forbid(unsafe_code)]`; do not lift it.
 - Do not add a dependency without a clear reason in the pull request. Prefer well-maintained crates with permissive licences, and commit the updated `Cargo.lock`.
-- Changes to the event schema (`crates/chimera-event`) must keep `docs/EVENT_SCHEMA.md` in step. A change that removes or renames a field, or changes its meaning, bumps the schema version.
+- Changes to the event schema (`crates/chimera-event`) must keep `docs/EVENT_SCHEMA.md` in step. A change that removes or renames a field, or changes its meaning, bumps the schema version. See [`docs/VERSIONING.md`](docs/VERSIONING.md) for crate semver, when to add a kind or bump `chimera.event/N`, and the `FIELD_REV` switches.
 
 ## Safety
 

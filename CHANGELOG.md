@@ -1,11 +1,12 @@
 # Changelog
 
-All notable changes to this project are recorded here.
+All notable changes to this project are recorded here. Crate semver and how schema changes are versioned are in [`docs/VERSIONING.md`](docs/VERSIONING.md).
 
 ## Unreleased
 
 ### Added
 
+- Versioning policy (#47): `docs/VERSIONING.md` records crate semver while `0.x`, how schema changes map to a new kind or to `chimera.event/2` (there is no field revision on the wire), and the per-feature `FIELD_REV` switches.
 - Operator documentation (#35): `docs/OPERATIONS.md` is the deployment guide, a configuration reference that points at `docs/CONFIG.md`, and a runbook for the stale-key procedure, retention, shipper backlog metrics, heartbeat and silence alerts, and Landlock `auto` vs `required`. Loopback-only defaults stay prominent; internet exposure and the first pilot need the #49 gate.
 - `sensor.heartbeat` (#27, agreed with the SIEM; off by default): a periodic liveness event (`[health] heartbeat_secs`, 0 or 300..=86400, jittered ±10%) sent through the normal spool, signing and shipper path so the SIEM can tell a quiet sensor from a silent one. `sensor.health` is unchanged. See `docs/EVENT_SCHEMA.md` and `docs/SIEM_MAPPING.md`.
 - Debian/Ubuntu package (#44): `packaging/deb/build-deb.sh` (binaries, hardened units, service accounts, examples; never enables a service) and a non-required `Packages` workflow that builds it and installs it in a clean Ubuntu 24.04 container. Workflow artefact only, never published. See `docs/DEPLOYMENT.md`.
