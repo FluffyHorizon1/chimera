@@ -5,25 +5,19 @@ priority.
 
 ## Supported versions
 
-Chimera is pre-1.0. Only the latest release and `main` get security fixes. Please check that a problem still exists
-in the latest release (or `main`) before you report it.
+Chimera is pre-1.0. Only the latest 0.x pre-release and `main` get security fixes. Please check that a problem still
+exists in the latest 0.x pre-release (or `main`) before you report it.
 
 | Version | Supported |
 | --- | --- |
 | `main` | Yes |
-| Latest release (currently the 0.2 line, a pre-release) | Yes |
+| Latest 0.x pre-release | Yes |
 | Anything older | No |
 
 ## Reporting a vulnerability
 
-**Please don't report vulnerabilities in public issues, pull requests or discussions.** Report them privately:
-
-1. **Primary channel: GitHub private vulnerability reporting.** On this repository, use **Security tab > Report a
-   vulnerability**.
-2. **Email:** `<<PLACEHOLDER: security contact address, to be chosen by the owner>>`
-
-<!-- TODO(owner): replace the email placeholder above with the confirmed address before this file is merged. Until
-     then the GitHub route above is the only one that works. -->
+**Please don't report vulnerabilities in public issues, pull requests or discussions.** The only reporting route is
+GitHub private vulnerability reporting: on this repository, use **Security tab > Report a vulnerability**.
 
 Please include:
 
@@ -36,10 +30,11 @@ instead.
 
 ## What to expect
 
-- We acknowledge a report within **5 working days**.
-- We aim to give a first assessment (accepted or not, and severity) within **10 working days**.
+- We review reports on a best-effort basis and will acknowledge them and give a first assessment when we can. We do
+  not commit to a response-time SLA.
 - We fix accepted issues privately, then publish a fix and a GitHub security advisory, crediting you unless you ask us
-  not to. We will agree the publication date with you, and we ask you not to disclose the issue publicly before then.
+  not to. We will try to coordinate the publication date with you, and we ask you not to disclose the issue publicly
+  before then.
 - If we decide a report is not a vulnerability, we will say why.
 
 ## Scope
@@ -61,5 +56,5 @@ Please test only against software you run yourself, never against other people's
 deployments. Decoys are designed to accept hostile traffic, but a deployment you don't own is not yours to test.
 Don't access, change or keep data that isn't yours.
 
-For how the system is meant to resist attack, see the [threat model](docs/THREAT_MODEL.md) once it is published and
+For how the system is meant to resist attack, see the [threat model](docs/THREAT_MODEL.md) and
 [DESIGN §2](docs/DESIGN.md#2-safety-model).
