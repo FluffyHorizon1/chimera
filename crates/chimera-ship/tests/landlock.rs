@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 
 use chimera_ship::config::Config;
 use chimera_ship::sandbox::{LandlockMode, Outcome, Plan, apply};
-use common::{MockSiem, Pki};
 
 fn toml_path(p: &Path) -> String {
     format!("'{}'", p.display())
@@ -76,6 +75,7 @@ mod linux {
     use std::time::{Duration, Instant};
 
     use super::*;
+    use common::{MockSiem, Pki};
 
     const CHILD: &str = "CHIMERA_LANDLOCK_CHILD";
     const SKIP: &str = "LANDLOCK-SKIP";
