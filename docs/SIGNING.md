@@ -116,6 +116,27 @@ modification time is used instead.
   after the seed`). After a rotation — and after `activate`, which keeps the line on the new active key — remove
   that line by hand from `signing-key` and/or `signing-key.next` before running an older binary.
 
+### Runbook: remove an expired or abandoned pending key from the SIEM (#124)
+
+A pending key that is never activated has signed nothing, but it may already be enrolled at the SIEM from step 2.
+Remove it there so the SIEM's key registry only lists keys that can appear on events. This step belongs to the
+operator runbook (#35).
+
+1. **Find the `key_id`.**
+   - `rotate` replaced an expired pending key: it prints `replaced stale pending signing key <key_id> (older than 7
+     days, never activated); remove it from the SIEM's enrolment` on standard error. Note that `key_id`; the new
+     pending key is printed after it.
+   - You are abandoning a rotation: *before* deleting the file, run `chimera-sensor signing-key show --config
+     chimera.toml` and note the `key_id` of the record with `"status":"pending"`. Then delete
+     `<state_dir>/signing-key.next`.
+2. **Check it is not the active key.** `signing-key show` (or `check-config`) prints the active `key_id`; it must
+   differ from the one you are removing. Never remove the active key this way: that is revocation, below.
+3. **Remove that `key_id` from the SIEM's enrolment** for this `sensor_id`, using the SIEM's own key-registry
+   procedure. Delete it outright: unlike a retired key (step 4 above), it needs no grace period, because no event in
+   any spool carries it. If the SIEM ever sees an event under that `key_id`, treat it as a key compromise.
+4. **Carry on.** After a replacement, enrol the new pending key and activate it within 7 days. After abandoning a
+   rotation, nothing else changes: the sensor keeps signing with the active key.
+
 Rotate on a schedule chosen by the deployment owner, when an operator with access to the state directory leaves, and
 whenever the key may have been exposed (then follow revocation instead).
 
