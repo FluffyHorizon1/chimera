@@ -71,6 +71,11 @@ fn main() -> Result<()> {
         Command::Run { config, log_format } => {
             chimera_ship::logging::init(log_format.into());
             let config = Config::load(&config)?;
+            let Some(started) = chimera_ship::start_up(&config)? else {
+                return Ok(());
+            };
+            // Before the runtime starts any thread, so that every thread inherits the restriction (#111).
+            chimera_ship::confine(&config)?;
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
@@ -83,7 +88,8 @@ fn main() -> Result<()> {
                             let _ = tx.send(true);
                         }
                     });
-                    chimera_ship::run(&config, Arc::new(ShipStats::default()), rx).await
+                    chimera_ship::run_started(&config, started, Arc::new(ShipStats::default()), rx)
+                        .await
                 })
         }
     }

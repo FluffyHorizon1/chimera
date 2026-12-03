@@ -42,6 +42,7 @@ fn every_setting_is_documented() {
         (ship, "ship", "ShipConfig"),
         (ship, "siem", "SiemConfig"),
         (ship, "metrics", "MetricsConfig"),
+        (ship, "sandbox", "SandboxConfig"),
     ];
     let mut missing = Vec::new();
     for (source, table, name) in tables {

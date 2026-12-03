@@ -423,11 +423,16 @@ fn main() -> Result<()> {
             let config = Config::load(&config)?;
             // Refuse to start without a usable key in `hmac_sha256` mode; never fall back to another mode.
             let policy = config.capture.password_policy()?;
+            // Everything that needs the state directory happens here, before the runtime exists.
+            let started = start_up(&config)?;
+            // Landlock applies to the calling thread and the threads it creates afterwards (#111), so confine the
+            // main thread before the runtime starts its worker and blocking threads: every thread inherits it.
+            confine(&config)?;
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .context("starting runtime")?
-                .block_on(run(config, policy))
+                .block_on(run(config, policy, started))
         }
     }
 }
@@ -470,7 +475,15 @@ fn start_metrics(config: &Config, metrics: &SensorMetrics, tasks: &mut JoinSet<(
     Ok(())
 }
 
-async fn run(config: Config, policy: PasswordPolicy) -> Result<()> {
+/// What [`start_up`] loaded from the state directory.
+struct StartedUp {
+    sensor: chimera_event::SensorInfo,
+    signer: Arc<signing::EventSigner>,
+}
+
+/// The start-up steps that use the sensor's state directory (identity, signing key). They run before the Landlock
+/// confinement, which leaves the process only the spool directory.
+fn start_up(config: &Config) -> Result<StartedUp> {
     // The persisted identity (#13). A missing file is created; a corrupt one stops the sensor (never regenerated).
     let identity = identity::load_or_create(&config.sensor.state_dir)?;
     if config.spool.share_with_group {
@@ -518,7 +531,14 @@ async fn run(config: Config, policy: PasswordPolicy) -> Result<()> {
             );
         }
     }
-    let signer = Arc::new(key.signer);
+    Ok(StartedUp {
+        sensor,
+        signer: Arc::new(key.signer),
+    })
+}
+
+async fn run(config: Config, policy: PasswordPolicy, started: StartedUp) -> Result<()> {
+    let StartedUp { sensor, signer } = started;
     if sensor.environment == Environment::Lab {
         tracing::info!("environment = lab: events are excluded from training data");
     }
@@ -631,8 +651,6 @@ async fn run(config: Config, policy: PasswordPolicy) -> Result<()> {
         servers.spawn(decoy.serve(listener, stop_rx.clone()));
     }
 
-    confine(&config)?;
-
     tokio::select! {
         r = tokio::signal::ctrl_c() => {
             r.context("waiting for Ctrl-C")?;
@@ -691,8 +709,10 @@ async fn run(config: Config, policy: PasswordPolicy) -> Result<()> {
     Ok(())
 }
 
-/// In-process Landlock confinement (#111), applied once every listener is bound and every key is loaded: from here
-/// on the sensor can use only its spool directory (and read the shipper's cursor) and cannot connect out.
+/// In-process Landlock confinement (#111), applied on the main thread once the identity and keys are loaded and
+/// before the runtime starts any other thread, so that every thread of the process is confined: from here on the
+/// sensor can use only its spool directory (and read the shipper's cursor) and cannot connect out. Listening sockets
+/// are bound afterwards; Landlock does not restrict binding here.
 fn confine(config: &Config) -> Result<()> {
     use chimera_sensor::sandbox::{self, Outcome, Plan};
 
