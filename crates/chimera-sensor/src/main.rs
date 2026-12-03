@@ -76,6 +76,21 @@ enum Command {
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
+    /// HMAC a list of common passwords (one per line) under the capture key (`capture.key_file` + `capture.key_id`)
+    /// and write the values as a suppression list for the SIEM (#125). The passwords are never printed, logged or
+    /// spooled; only counts go to standard error. Needs `capture.password = "hmac_sha256"`. Run it only on a host
+    /// that already holds the capture key; the key is read from `capture.key_file`, never from the command line.
+    HmacPasswords {
+        #[arg(short, long, default_value = "chimera.toml")]
+        config: PathBuf,
+        /// Password list to read, one per line (`-` for standard input).
+        #[arg(short, long)]
+        input: PathBuf,
+        /// New file to write the suppression list to (never overwritten; owner-only, 0600, on Unix). Standard
+        /// output when omitted.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
     /// Write a new random per-deployment credential-capture key (32 bytes, hex) to a new file, owner-only (0600) on
     /// Unix. Never overwrites an existing file and never prints the key.
     GenKey {
@@ -105,6 +120,69 @@ enum SigningKeyAction {
         #[arg(short, long, default_value = "chimera.toml")]
         config: PathBuf,
     },
+}
+
+fn hmac_passwords(
+    config: &std::path::Path,
+    input: &std::path::Path,
+    out: Option<&std::path::Path>,
+) -> Result<()> {
+    use std::io::Write;
+    let config = Config::load(config)?;
+    let PasswordPolicy::HmacSha256(key) = config.capture.password_policy()? else {
+        anyhow::bail!(
+            "hmac-passwords needs capture.password = \"hmac_sha256\" with capture.key_file and capture.key_id: \
+             the suppression list must use the same key as the events"
+        );
+    };
+    let (list, summary) = if input == std::path::Path::new("-") {
+        chimera_sensor::suppression::build(&key, &config.sensor.tenant, std::io::stdin().lock())?
+    } else {
+        let file = std::fs::File::open(input)
+            .with_context(|| format!("opening the password list {}", input.display()))?;
+        chimera_sensor::suppression::build(
+            &key,
+            &config.sensor.tenant,
+            std::io::BufReader::new(file),
+        )?
+    };
+    let mut json = serde_json::to_vec(&list)?;
+    json.push(b'\n');
+    match out {
+        Some(path) => {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut f = options
+                .open(path)
+                .with_context(|| format!("creating {} (it must not exist yet)", path.display()))?;
+            f.write_all(&json)?;
+            f.sync_all()?;
+        }
+        None => std::io::stdout().lock().write_all(&json)?,
+    }
+    eprintln!(
+        "hashed {} passwords into {} distinct values ({} blank and {} over-long lines skipped; line endings \
+         removed: {} LF, {} CRLF; leading UTF-8 BOM removed: {}); the key_id is in the output",
+        summary.hashed,
+        summary.distinct,
+        summary.blank,
+        summary.too_long,
+        summary.lf_stripped,
+        summary.crlf_stripped,
+        if summary.bom_stripped { "yes" } else { "no" }
+    );
+    if summary.distinct > chimera_sensor::suppression::RECOMMENDED_MAX_VALUES as u64 {
+        eprintln!(
+            "note: {} or fewer values are recommended",
+            chimera_sensor::suppression::RECOMMENDED_MAX_VALUES
+        );
+    }
+    Ok(())
 }
 
 fn print_json(value: &serde_json::Value) -> Result<()> {
@@ -308,6 +386,9 @@ fn main() -> Result<()> {
             public_key,
             files,
         } => verify(config, public_key, files),
+        Command::HmacPasswords { config, input, out } => {
+            hmac_passwords(&config, &input, out.as_deref())
+        }
         Command::GenKey { out } => {
             generate_key_file(&out)?;
             eprintln!(
