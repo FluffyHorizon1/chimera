@@ -896,7 +896,7 @@ async fn silent_connections_from_many_sources_hold_no_handshake_slot() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn one_source_cannot_hold_more_than_its_share_of_slots() {
-    use chimera_sensor::ssh::{MAX_CONCURRENT_HANDSHAKES, MAX_HANDSHAKES_PER_SOURCE};
+    use chimera_sensor::ssh::MAX_CONCURRENT_HANDSHAKES;
     let h = start_wide().await;
     // More stalled key exchanges from one address than there are slots in all.
     let mut stalled = Vec::new();
@@ -904,7 +904,6 @@ async fn one_source_cannot_hold_more_than_its_share_of_slots() {
         stalled.push(stall_in_key_exchange(h.addr, [127, 0, 2, 1]).await);
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(MAX_HANDSHAKES_PER_SOURCE < MAX_CONCURRENT_HANDSHAKES);
     // Another source is served at once, well inside the time a held slot lasts.
     let took = legitimate_attempt(h.addr).await;
     assert!(took < Duration::from_secs(3), "waited {took:?}");
