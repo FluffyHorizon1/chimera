@@ -57,7 +57,7 @@ Crate layout (agreed in #7, [ADR 0001](adr/0001-crate-layout.md)):
 | --- | --- | --- |
 | Telnet (login prompt, option negotiation, always refuses) | On `main`; M2 hardening done | — |
 | HTTP admin panel (login form, Basic auth, always refuses) | On `main` (#52); M2 hardening done | — |
-| SSH auth-only (version, KEX fingerprint, credentials, always refuses) | Planned (DESIGN Phase 1) | Post-0.1.0 features (#22) |
+| SSH auth-only (version, KEX fingerprint, credentials, always refuses) | Implemented on `main` (#22); SIEM support now exists, and the decoy stays off by default pending review | Post-0.1.0 features (#22) |
 | Decoy profiles / personas | **Done** (#23, PR #135); see [`PROFILES.md`](PROFILES.md) | — |
 
 All decoys stay **low-interaction**. A medium-interaction emulated shell is out of scope until the owner decides
