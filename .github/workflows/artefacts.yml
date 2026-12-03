@@ -3,8 +3,10 @@ name: Draft artefacts
 # Builds the release binaries for Linux and Windows and keeps them, with SHA256SUMS, as workflow artefacts (#46): the
 # draft of what a release would contain, for testing. It never creates, edits or publishes a release, never pushes a
 # tag and never publishes to a registry; attaching assets to a release stays with release.yml and the owner (#48).
-# Runs on pushes to main, by hand, and on pull requests that change this workflow (its dry run). Not a required check;
-# it needs only a read token and no secrets.
+# On pushes to main and by hand, a follow-up job keyless-signs every artefact with Sigstore (cosign): the job's GitHub
+# OIDC identity gets a short-lived certificate, so there is no signing key or secret to store. Pull requests that
+# change this workflow still run the build only (a dry run). Not a required check; no secrets. release.yml stays
+# unsigned until ADR 0006 is accepted.
 on:
   push:
     branches: [main]
@@ -23,6 +25,9 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
+  # Pinned cosign release, checked against its SHA-256 before use; bump deliberately.
+  COSIGN_VERSION: v3.1.6
+  COSIGN_SHA256: 318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6
 
 # Actions are pinned to full commit SHAs (the release tag is in the comment). No build cache: artefacts are always
 # built from a clean tree.
@@ -70,6 +75,48 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: draft-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  sign:
+    name: sign draft artefacts (keyless)
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      # Keyless signing only: the OIDC token proves this workflow's identity to Sigstore. No long-lived key.
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Install cosign (pinned, checksum verified)
+        run: |
+          curl -fsSL -o cosign "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64"
+          echo "${COSIGN_SHA256}  cosign" | sha256sum -c -
+          chmod +x cosign
+      - name: Sign every artefact (keyless) and verify the signatures
+        env:
+          IDENTITY: ${{ github.server_url }}/${{ github.repository }}/.github/workflows/artefacts.yml@${{ github.ref }}
+        run: |
+          cd dist
+          for f in *; do
+            ../cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
+          done
+          for f in *; do
+            case $f in *.sigstore.json) continue ;; esac
+            ../cosign verify-blob --bundle "$f.sigstore.json" \
+              --certificate-identity "$IDENTITY" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com "$f"
+          done
+          ls -l
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: draft-signed
           path: dist/
           if-no-files-found: error
           retention-days: 14
