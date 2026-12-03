@@ -219,6 +219,41 @@ The SIEM decides "repeated"; sensors stay stateless about severity. The values a
   escalation feed.
 - HIGH-A and HIGH-B never give `critical`.
 
+### Common-password suppression (#125, proposed: pending SIEM agreement)
+
+Very common passwords (`admin`, `123456`, vendor defaults) are tried by almost every scanner, so their fingerprints
+add noise to HIGH 1 and HIGH 2. The sensor can give the SIEM the fingerprints of such a list without the SIEM ever
+seeing the passwords or the capture key.
+
+**Operator.** On a host that holds the tenant's capture key (the same `capture.key_file` and `capture.key_id` as the
+sensors), run:
+
+```sh
+chimera-sensor hmac-passwords --config chimera.toml --input common-passwords.txt --out suppression.json
+```
+
+- The list has one password per line; a trailing `\n` or `\r\n` is removed and nothing else is changed. Blank
+  lines and lines over 4096 bytes are skipped. Use a public list of common or default passwords, never collected
+  credentials.
+- The command needs `capture.password = "hmac_sha256"`. It never prints, logs or spools the passwords; standard
+  error shows only counts and the `key_id`. `--out` must name a new file (it is never overwritten); without
+  `--out` the list goes to standard output.
+- Run it again after every capture-key rotation: values only compare within one `key_id`.
+- Decoys hash the bytes they kept, at most `telnet.max_line_bytes` (Telnet) or 256 bytes (HTTP), so a list entry
+  longer than that never matches.
+
+**Output** (one JSON object, values distinct and sorted):
+
+```json
+{"format":"chimera.password-suppression/1","tenant":"client-01","key_id":"lab-2026-11","hmac_sha256":["<64 hex>", "..."]}
+```
+
+**SIEM (proposed).** Load the set per (`tenant`, `key_id`) over an authenticated channel, replacing any earlier
+set for that pair. An `auth.attempt` whose (`tenant`, `password.key_id`, `password.hmac_sha256`) is in the set is
+still ingested, mapped and stored as usual, but is left out of the HIGH 2 fingerprint store, so common passwords
+never raise `deception_credential_reuse`. HIGH 1 still counts it: spraying common passwords is still spraying.
+Never apply a set to another tenant or `key_id`.
+
 ### Escalation to `critical`
 
 - **Coordinated attack (`multi_device_campaign`, `critical`):** 2 or more distinct enrolled sensors (`sensor_id`s, equivalently bound `device_id`s) of the same tenant, each contributing a verified `high`, within 300 s
