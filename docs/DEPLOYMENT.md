@@ -178,6 +178,35 @@ Prefer forwarding in the host firewall (for example port 23 to 2323). If that is
 `low-ports.conf.example` as a drop-in. It grants exactly `CAP_NET_BIND_SERVICE` and leaves every other restriction in
 place. The sensor still never runs as root.
 
+## Container (#43)
+
+`packaging/container/Dockerfile` builds an image with `chimera-sensor` (the entrypoint) and `chimera-ship` on a
+distroless base (glibc only: no shell, no package manager), as user `65532:65532`. Base images are pinned by digest.
+The non-required `Container` workflow builds it and runs `packaging/container/test.sh` on every push to `main`; the
+image is never pushed to a registry (publishing one is an owner decision), so build it yourself:
+
+```sh
+docker build -f packaging/container/Dockerfile --build-arg CHIMERA_BUILD_COMMIT=$(git rev-parse HEAD) -t chimera .
+```
+
+Run it with a read-only root filesystem, no capabilities and no privilege gain. The only writable path is the volume
+at `/var/lib/chimera-sensor` (`state/` and `spool/`); the configuration and capture key are mounted read-only at
+`/etc/chimera`, owned by uid 65532 (the key `0600`):
+
+```sh
+docker run -d --name chimera-sensor --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+  -v /srv/chimera/etc:/etc/chimera:ro -v chimera-data:/var/lib/chimera-sensor \
+  -p 2323:2323 chimera
+```
+
+In `chimera.toml` set `state_dir = "/var/lib/chimera-sensor/state"`, `[spool] dir = "/var/lib/chimera-sensor/spool"`,
+and a decoy `listen = "0.0.0.0:<port>"` with `expose = true` (inside the container, a loopback listener can't be
+reached through a published port). Keep the container's ports at 1024 and above and map low ports on the host
+(`-p 23:2323`). Logs go to standard output (JSON Lines by default in the image). Landlock (`[sandbox] landlock =
+"auto"`) applies where the runtime's seccomp profile allows it, and otherwise logs a warning; `required` makes it
+mandatory. To run `chimera-ship` from the same image, override the entrypoint:
+`--entrypoint /usr/local/bin/chimera-ship ... run --config /etc/chimera/chimera-ship.toml`.
+
 ## Windows
 
 - Run each program as its own **virtual service account** (`NT SERVICE\chimera-sensor`, `NT SERVICE\chimera-ship`),
