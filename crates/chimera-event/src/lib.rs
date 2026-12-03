@@ -77,8 +77,9 @@ pub const MSG_DECEPTION: u8 = 0x0D;
 /// Upper bound, in bytes, for one serialised event (one JSON Lines line, without the newline), agreed with the SIEM
 /// side in #8 (the SIEM handler enforces it).
 ///
-/// **Not enforced by the sensor** (its per-source event budgets, #16, limit volume, not the size of
-/// one record; the shipper counts and skips larger records). Consumers may reject larger records.
+/// The limit applies to the signed line, signature included. The sensor's spool writer drops (and counts) a
+/// signed line over this limit, and the shipper counts and skips any larger record it finds in the spool, so no
+/// record over this size is sent. Consumers may reject larger records.
 pub const MAX_EVENT_BYTES: usize = 64 * 1024;
 
 /// Maximum length of [`Event::tenant`], in bytes (the length of a DNS label).
