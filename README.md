@@ -32,6 +32,7 @@ limits (below) stop one noisy peer from dominating the event queue or the daily 
 - Fuzzing the parsers: [`docs/FUZZING.md`](docs/FUZZING.md)
 - Tests, property tests and the load and soak procedure: [`docs/TESTING.md`](docs/TESTING.md)
 - Threat model: [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)
+- Internal security review checklist (run before each release candidate): [`docs/SECURITY_REVIEW_CHECKLIST.md`](docs/SECURITY_REVIEW_CHECKLIST.md)
 - Decoy profiles: [`docs/PROFILES.md`](docs/PROFILES.md)
 
 ## Build
