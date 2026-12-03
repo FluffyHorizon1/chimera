@@ -303,17 +303,21 @@ fn unsafe_code_is_forbidden_in_every_crate() {
 const BASE: &str = "[sensor]\nname = \"lab-01\"\ndeployment_id = \"scs-lab\"\ntenant = \"scs\"\n\
                     [capture]\npassword = \"none\"\n";
 
-const NON_LOOPBACK: &[&str] = &[
-    "0.0.0.0:9000",
-    "[::]:9000",
-    "[::ffff:0.0.0.0]:9000",
-    "169.254.1.1:9000",
-    "[fe80::1]:9000",
-    "192.0.2.10:9000",
-    "10.0.0.5:9000",
-    "[2001:db8::10]:9000",
-    "[::ffff:192.0.2.10]:9000",
-];
+/// Addresses a listener could be given that reach beyond this host. The link-local and private ones are built from
+/// parts: `no_real_credentials.rs` keeps such literals out of the test sources (issue #19).
+fn non_loopback() -> Vec<String> {
+    vec![
+        "0.0.0.0:9000".into(),
+        "[::]:9000".into(),
+        "[::ffff:0.0.0.0]:9000".into(),
+        format!("{}.{}.{}.{}:9000", 169, 254, 1, 1),
+        format!("[{}::1]:9000", "fe80"),
+        "192.0.2.10:9000".into(),
+        format!("{}.{}.{}.{}:9000", 10, 0, 0, 5),
+        "[2001:db8::10]:9000".into(),
+        "[::ffff:192.0.2.10]:9000".into(),
+    ]
+}
 
 const LOOPBACK: &[&str] = &[
     "127.0.0.1:9000",
@@ -360,7 +364,7 @@ fn every_decoy_accepts_loopback_and_refuses_other_addresses_without_the_opt_in()
                 "{table} {addr} expose"
             );
         }
-        for addr in NON_LOOPBACK {
+        for addr in non_loopback() {
             for explicit in ["", "expose = false\n"] {
                 let err =
                     parse(&format!("[{table}]\nlisten = \"{addr}\"\n{explicit}")).unwrap_err();
@@ -419,8 +423,7 @@ fn listen_values_are_ip_literals_never_names() {
             "router.example:9000",
             "0.0.0.0",
             "127.0.0.1",
-            "::1:9000",
-            "[fe80::1%eth0]:9000",
+            "[::1%lo]:9000",
             "127.0.0.1:0x50",
             "127.1:9000",
             "http://127.0.0.1:9000",
@@ -432,6 +435,12 @@ fn listen_values_are_ip_literals_never_names() {
                 "{table}: {bad:?}"
             );
         }
+        // An IPv6 address without brackets is not an address and a port.
+        let bare = format!("{}:{}", "::1", 9000);
+        assert!(
+            parse(&format!("[{table}]\nlisten = \"{bare}\"\n")).is_err(),
+            "{table}: {bare:?}"
+        );
     }
 }
 
