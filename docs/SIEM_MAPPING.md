@@ -29,25 +29,28 @@ The SIEM's severity scale is fixed: exactly the lowercase strings `low`, `medium
 
 ## Ingest order
 
-For each record of a `0x0D` batch, the SIEM:
+For each record of a `0x0D` batch, the SIEM does the strict parse and schema check before signature verification;
+a record rejected there is not verified or quarantined, it is dropped as rejected. It is counted per sensor on the
+health view and never mapped, alerted on, correlated or partially parsed. In order, the SIEM:
 
-1. parses it strictly and rejects unsupported versions. A kind the SIEM does not know is rejected as
-   `unknown_kind`; a field rev higher than the SIEM knows is rejected as `unknown_rev`. In both cases the
-   SIEM still verifies the record, stores it as rejected, counts it per sensor on the health view, and
-   never maps, alerts on, correlates or partially parses it. Unknown keys fail SIEM v5.2 strict parse,
+1. parses it as strict JSON;
+2. checks it against the batch's `device_id` (the enrolment binding, #75);
+3. checks it against the schema and rejects unsupported versions. A kind the SIEM does not know is rejected as
+   `unknown_kind`, and fields outside supported revs are rejected. Unknown keys fail SIEM v5.2 strict parse,
    except for kinds and fields whitelisted by field revision, as agreed for #120
    (`events_dropped_oversized`, field rev 1), #123 (`sensor.health`, field rev 1,
    `SENSOR_HEALTH_FIELD_REV`), #103 (`command.attempt`, field rev 1, `COMMAND_ATTEMPT_FIELD_REV`) and #22
    phase 1 (`ssh.handshake` and `session.end` `data.ssh`, rev 1, `SSH_HANDSHAKE_FIELD_REV`; accepted once SIEM
    support ships, see [`ssh.handshake`](#sshhandshake)). Each rev the SIEM supports is listed explicitly;
-2. verifies the signature and the enrolment binding **on the received bytes** (see [SIGNING.md](SIGNING.md) and
-   #75); a record that fails is rejected, not mapped. Verification comes before stripping because the signature
-   covers the unstripped record; for a stripped record the SIEM stores the verification result;
-3. strips what must not be stored (see [Fields the SIEM must drop](#fields-the-siem-must-drop));
-4. stores the record;
-5. builds its `CorrEvent` as below;
-6. deduplicates ([Deduplication keys](#deduplication-keys));
-7. feeds the `CorrEvent` to correlation and alerting **only if** `sensor.environment` is `production` and the
+4. verifies the Ed25519 signature **on the received bytes** (see [SIGNING.md](SIGNING.md) and #75). A record that
+   passed the schema check but fails verification (unsigned, unknown or retired key, bad signature) is
+   quarantined, never mapped. Verification comes before stripping because the signature covers the unstripped
+   record; for a stripped record the SIEM stores the verification result;
+5. strips what must not be stored (see [Fields the SIEM must drop](#fields-the-siem-must-drop));
+6. stores the record;
+7. builds its `CorrEvent` as below;
+8. deduplicates ([Deduplication keys](#deduplication-keys));
+9. feeds the `CorrEvent` to correlation and alerting **only if** `sensor.environment` is `production` and the
    signature verified against an enrolled key (`siem_mapping::feeds_correlation` covers the environment part).
 
 ## `CorrEvent` fields
@@ -55,7 +58,7 @@ For each record of a `0x0D` batch, the SIEM:
 | `CorrEvent` field | Value |
 | --- | --- |
 | `device_id` | The `device_id` of the `0x0D` batch (bound to the connection; derived from `sensor.sensor_id`) |
-| `timestamp_ms` | `ts` as milliseconds since the Unix epoch, UTC. `ts` is the sensor's clock: the SIEM should clamp a value in the future (beyond its clock-skew allowance) to its receive time. |
+| `timestamp_ms` | `ts` as milliseconds since the Unix epoch, UTC. `ts` is the sensor's clock. If `ts` is more than 300000 ms after the SIEM's receive time, the event time is set to the receive time (not to the receive time plus 300000 ms). A `ts` up to 300000 ms ahead is kept as it is; past timestamps are never changed. |
 | `source` | `"chimera"` for every kind |
 | `category` | Per kind, below |
 | `severity` | Per kind, below; at most `medium` for a single event |
@@ -109,9 +112,8 @@ For each record of a `0x0D` batch, the SIEM:
   how the sensor captures passwords.
 - The SIEM may still raise a single `http.request` with its own content rules (for example its Sigma
   rules), **at most to `medium`**.
-- New kinds are additive (EVENT_SCHEMA.md). A kind or field rev the SIEM does not know is rejected
-  (`unknown_kind` / `unknown_rev`) as in [Ingest order](#ingest-order), and is never mapped at a default
-  severity.
+- New kinds are additive (EVENT_SCHEMA.md). A kind the SIEM does not know (`unknown_kind`) and fields outside
+  supported revs are rejected as in [Ingest order](#ingest-order), and are never mapped at a default severity.
 
 ### `sensor.health`
 
@@ -165,7 +167,7 @@ SIEM v5.2 strict parse (rev 1):
   `https`, `ftp` or `tftp`. Anything outside those rules fails parse; the SIEM does not truncate the
   array or the entries.
 - `urls_truncated` is `true` or omitted, never `false`.
-- A rev higher than the SIEM knows is rejected as `unknown_rev` and is never partially parsed.
+- Fields outside supported revs are rejected and never partially parsed.
 
 The SIEM re-applies userinfo, query and fragment stripping to `urls` and to any URL found inside
 `line`. `line` is stored and searchable for analysts, always escaped, and never placed in `detail` or
@@ -220,7 +222,7 @@ log lines.
   resends never inflate a count. Lab, unsigned, `unknown_key`, `retired_key` and failed events never feed any rule,
   alert, response action or fingerprint store.
 - **Scope:** per `tenant`, always.
-- **Windows:** sliding, evaluated on each event. Event time is `ts` clamped to the SIEM's receipt time. An event that
+- **Windows:** sliding, evaluated on each event. Event time is `ts` after the future clamp in [`CorrEvent` fields](#correvent-fields). An event that
   arrives later than a rule's window (for example a spool backlog after an outage) is stored and searchable but does
   not count, so a backlog replay cannot look like a burst.
 - **Source:** the attacker address (`indicator`) aggregated to IPv4 `/32` or IPv6 `/64`, the sensor's own
@@ -461,8 +463,10 @@ drop list (with the additions above), and confirmed:
 2. HIGH 1, HIGH 2 and the `critical` escalation as defined above, decided by the SIEM.
 3. Every count and key is per tenant; only `production`, verified, enrolled events count.
 4. The ingest order: verify before stripping.
-5. The clamp for future `timestamp_ms` (the original `ts` is kept in the stored record).
+5. The clamp for future `timestamp_ms` (the original `ts` is kept in the stored record): more than 300000 ms
+   after receive time is set to the receive time; anything else is kept.
 6. OCSF as a later export target.
+7. The SIEM treats event counters as u32 and shows a saturated one as `>= 4294967295`.
 
 All of it is SIEM v5.2 work, after the device/tenant binding and signature verification from #75. An optional
 idea from the review, not adopted yet: a `chimera-sensor` command that computes the HMACs of a common-password list
