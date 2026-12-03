@@ -38,7 +38,7 @@ pub struct Config {
     #[serde(default)]
     pub metrics: MetricsConfig,
     /// The sensor-wide `sensor.health` event (#123, agreed with the SIEM). On by default, every 300 s. Also
-    /// `[health] heartbeat_secs` for `sensor.heartbeat` (#27), off by default.
+    /// `[health] heartbeat_secs` for `sensor.heartbeat` (#27), on by default, every hour.
     #[serde(default)]
     pub health: HealthConfig,
     /// In-process Landlock confinement (#111). `auto` by default.
@@ -103,9 +103,9 @@ pub struct HealthConfig {
     /// Write a `sensor.health` event at most this often, in seconds, when events were lost since the previous one
     /// (and once more at shutdown): 60..=86400, default [`DEFAULT_HEALTH_INTERVAL_SECS`] (300). 0 turns it off.
     pub event_interval_secs: u64,
-    /// Write a `sensor.heartbeat` event this often, in seconds (#27, agreed). 0 (the default,
-    /// [`DEFAULT_HEARTBEAT_SECS`]) turns it off. When on: 300..=86400. An older SIEM rejects the kind as
-    /// `unknown_kind`, so it stays off until SIEM support has merged.
+    /// Write a `sensor.heartbeat` event this often, in seconds (#27, agreed). Default
+    /// [`DEFAULT_HEARTBEAT_SECS`] (3600). 0 turns it off. Otherwise 300..=86400. A SIEM without support for the kind
+    /// rejects it as `unknown_kind`; set 0 for such a SIEM.
     pub heartbeat_secs: u64,
 }
 
@@ -121,8 +121,8 @@ impl Default for HealthConfig {
     }
 }
 
-/// Default `health.heartbeat_secs`: off (#27, agreed). Becomes 3600 once the SIEM side has merged.
-pub const DEFAULT_HEARTBEAT_SECS: u64 = 0;
+/// Default `health.heartbeat_secs`: one hour (#27, agreed; the SIEM side has merged support). 0 turns it off.
+pub const DEFAULT_HEARTBEAT_SECS: u64 = 3600;
 
 impl HealthConfig {
     pub fn validate(&self) -> Result<()> {

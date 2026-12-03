@@ -105,7 +105,7 @@ health view and never mapped, alerted on, correlated or partially parsed. In ord
 | `session.end` | | `deception.session.end` | `low` | Session summary |
 | `http.request` | | `deception.http.request` | `low` | Request to an HTTP decoy |
 | `sensor.health` | | `deception.sensor.health` | `low` | Sensor-wide counts of lost events (#123, agreed, field rev 1); health view only, never correlated |
-| `sensor.heartbeat` | | `deception.sensor.heartbeat` | `low` | Periodic liveness (#27, agreed, field rev 1); health view only, never a CorrEvent, never correlated; off by default |
+| `sensor.heartbeat` | | `deception.sensor.heartbeat` | `low` | Periodic liveness (#27, agreed, field rev 1); health view only, never a CorrEvent, never correlated; on by default (hourly), `heartbeat_secs = 0` turns it off |
 | `command.attempt` | | `deception.command.attempt` | `medium` | Command line captured by a decoy (#103, agreed, field rev 1; off by default). `high` only through HIGH-A and HIGH-B, which never escalate to `critical` |
 | `ssh.handshake` | | `deception.ssh.handshake` | `low` | SSH client identification and HASSH fingerprint (#22 phase 1, agreed, rev 1; SSH decoy off by default). At most `medium` through the fingerprint rule; never `high` or `critical` |
 
@@ -166,9 +166,9 @@ members; that tolerance does not apply to the SIEM's strict parser.
 ### `sensor.heartbeat`
 
 **Agreed with the SIEM (#27), field rev 1** (`SENSOR_HEARTBEAT_FIELD_REV` in `chimera-event`, `field_rev` in
-`schemas/siem-mapping.v1.json`). Off by default on the sensor (`[health] heartbeat_secs = 0`) because an older SIEM
-rejects the kind as `unknown_kind`. When on, `heartbeat_secs` is 300..=86400 and the period is jittered by up to
-±10%. `sensor.health` is unchanged: it remains a loss report.
+`schemas/siem-mapping.v1.json`). On by default on the sensor (`[health] heartbeat_secs = 3600`) now that the SIEM
+supports the kind; a SIEM without that support rejects it as `unknown_kind`, so use `heartbeat_secs = 0` with one.
+`0` turns it off; otherwise `heartbeat_secs` is 300..=86400 and the period is jittered by up to ±10%. `sensor.health` is unchanged: it remains a loss report.
 
 The event must be signed and verified. Unsigned or bad signatures are quarantined. It updates the **health view
 only**: it never enters correlation and is never a `CorrEvent`. The usual `event_id` dedup applies. The SIEM accepts

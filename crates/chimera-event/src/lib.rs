@@ -278,7 +278,7 @@ pub enum ParseError {
     UnsupportedSchema(String),
     /// A `chimera.event/1` record with a `kind` this crate version does not know (a newer producer added it).
     /// Under the compatibility rule this is not fatal: consumers skip the record (and should count it).
-    /// An older SIEM rejects `sensor.heartbeat` this way (`unknown_kind`), which is why that event is off by default.
+    /// An older SIEM rejects `sensor.heartbeat` this way (`unknown_kind`), which is why `heartbeat_secs = 0` exists for such a SIEM.
     UnknownKind(String),
     /// A well-formed record whose envelope does not fit its kind ([`Event::check_envelope`]), for example a
     /// `sensor.health` or `sensor.heartbeat` with connection addresses or a decoy event using the reserved
@@ -1007,7 +1007,7 @@ pub enum EventBody {
     #[serde(rename = "sensor.health")]
     SensorHealth(SensorHealth),
     /// A periodic liveness event so the SIEM can tell a quiet sensor from a silent one (#27, agreed, field rev 1,
-    /// [`SENSOR_HEARTBEAT_FIELD_REV`]). Off by default. Never produced by a decoy: see [`Event::sensor_heartbeat`].
+    /// [`SENSOR_HEARTBEAT_FIELD_REV`]). On by default in the sensor. Never produced by a decoy: see [`Event::sensor_heartbeat`].
     #[serde(rename = "sensor.heartbeat")]
     SensorHeartbeat(SensorHeartbeat),
     /// A line that looks like a shell command, sent to a decoy that never runs anything. Agreed with the SIEM (#103,
@@ -1346,8 +1346,8 @@ impl SensorHealth {
 }
 
 /// A periodic liveness event, not a security one (#27, agreed with the SIEM, field rev 1, [`SENSOR_HEARTBEAT_FIELD_REV`]).
-/// The SIEM maps it to `low` in its health view, never correlates it, and never uses it as a `CorrEvent`. An older
-/// SIEM rejects the kind as `unknown_kind`, which is why sensors leave it off by default (`[health] heartbeat_secs = 0`).
+/// The SIEM maps it to `low` in its health view, never correlates it, and never uses it as a `CorrEvent`. Sensors send it
+/// by default (`[health] heartbeat_secs = 3600`); a SIEM without support rejects the kind as `unknown_kind`, so use 0 there.
 ///
 /// Envelope (enforced by [`Event::sensor_heartbeat`], [`Event::check_envelope`] and [`Event::from_json`]): the same
 /// sensor-wide envelope as [`SensorHealth`]: `src` and `dst` are exactly `0.0.0.0:0`, and `sensor.decoy` and

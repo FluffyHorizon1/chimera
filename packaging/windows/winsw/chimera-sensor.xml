@@ -1,0 +1,26 @@
+<!--
+  Chimera sensor: reference service definition for a service wrapper (WinSW, https://github.com/winsw/winsw).
+  See packaging/windows/README.md. Reference only: nothing here is published or run by CI, and the wrapper is not
+  bundled; you supply it. The service runs as the virtual account NT SERVICE\chimera-sensor, which the install script
+  assigns after installing the service. It must not run as LocalSystem or an Administrator (the sensor refuses an
+  elevated start).
+-->
+<service>
+  <id>chimera-sensor</id>
+  <name>Chimera sensor</name>
+  <description>Chimera decoy sensor (reference definition)</description>
+  <executable>C:\Program Files\Chimera\chimera-sensor.exe</executable>
+  <arguments>run --config "C:\ProgramData\Chimera\sensor\chimera.toml"</arguments>
+  <workingdirectory>C:\ProgramData\Chimera\sensor</workingdirectory>
+  <!-- On stop the wrapper sends Ctrl+C to the console program, then waits this long before ending it. -->
+  <stoptimeout>20 sec</stoptimeout>
+  <onfailure action="restart" delay="10 sec"/>
+  <onfailure action="restart" delay="30 sec"/>
+  <onfailure action="restart" delay="60 sec"/>
+  <resetfailure>1 hour</resetfailure>
+  <log mode="roll-by-size">
+    <logpath>C:\ProgramData\Chimera\sensor\logs</logpath>
+    <sizeThreshold>5120</sizeThreshold>
+    <keepFiles>5</keepFiles>
+  </log>
+</service>

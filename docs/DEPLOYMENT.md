@@ -266,7 +266,7 @@ the production platform; use Windows for evaluation and lab work. The programs b
 CI, but the controls below that exist on Linux do not all have a Windows counterpart yet.
 
 - Run each program as its own **virtual service account** (`NT SERVICE\chimera-sensor`, `NT SERVICE\chimera-ship`),
-  for example with a service wrapper, never as LocalSystem or an Administrator. The sensor refuses an elevated
+  for example with a service wrapper (a reference is in [`packaging/windows`](../packaging/windows/README.md)), never as LocalSystem or an Administrator. The sensor refuses an elevated
   start.
 - Use high decoy ports and the Windows Firewall to forward or restrict traffic; nothing needs elevation.
 - With one account for both programs, nothing is needed: the folders get owner-only ACLs at every start
@@ -288,7 +288,7 @@ CI, but the controls below that exist on Linux do not all have a Windows counter
 | Elevation check | Effective UID | Whether the process can open the first physical disk; some hosts read as unprivileged when elevated. Use a virtual service account. |
 | Capture key and TLS client key permissions | Checked at start; a key readable by others is refused | Checked at start: a key whose access control list grants access to any account besides the running one, `SYSTEM` and `Administrators` (inherited entries included) is refused. `gen-key` restricts the file it creates. |
 | Stopping the service | `SIGTERM` and `SIGINT` end sessions, write the final statistics and commit the cursor | Ctrl-C only. A service wrapper must send Ctrl-C; there is no service-control integration. |
-| Service definition and installer | systemd units, Debian/Ubuntu package | None shipped; use a service wrapper. |
+| Service definition and installer | systemd units, Debian/Ubuntu package | A reference only: WinSW definitions and an install script in [`packaging/windows`](../packaging/windows/README.md) (not tested on a host by CI beyond parsing). No installer or package. |
 | Container | Linux image | Not applicable (Linux containers only). |
 | Tests | Full suite, including confinement, shutdown and packaging tests | The cross-platform suite on `windows-2025`; Linux-only tests do not run. |
 
@@ -388,8 +388,8 @@ permissions. There is no other data store, and the sensor never writes captured 
   responses as for the other decoys (keyed hash by default), and for public-key offers only their count and up to 8
   SHA-256 fingerprints, never a key. No channel, command or file is ever accepted, and `raw_input` stays empty. The
   persistent host key (`ssh-host-key`, `0600`) is one more file in the state directory.
-- **Health and liveness:** `sensor.health` (counters of local loss) and, only if `[health] heartbeat_secs` is set, a
-  periodic `sensor.heartbeat` carrying just its interval. Neither carries captured data.
+- **Health and liveness:** `sensor.health` (counters of local loss) and, unless `[health] heartbeat_secs = 0`, a
+  periodic `sensor.heartbeat` (hourly by default) carrying just its interval. Neither carries captured data.
 - **Artifacts:** no uploaded files and no downloaded payloads. Decoys never fetch a URL they are sent.
 - **Retention:** spool files are deleted after `spool.retention_days` (30 by default). Unshipped events are kept at
   most `spool.unshipped_max_days` (60) when shipping is enabled, and the oldest files are deleted, shipped or not,
