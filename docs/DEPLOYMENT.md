@@ -266,7 +266,7 @@ the production platform; use Windows for evaluation and lab work. The programs b
 CI, but the controls below that exist on Linux do not all have a Windows counterpart yet.
 
 - Run each program as its own **virtual service account** (`NT SERVICE\chimera-sensor`, `NT SERVICE\chimera-ship`),
-  for example with a service wrapper, never as LocalSystem or an Administrator. The sensor refuses an elevated
+  for example with a service wrapper (a reference is in [`packaging/windows`](../packaging/windows/README.md)), never as LocalSystem or an Administrator. The sensor refuses an elevated
   start.
 - Use high decoy ports and the Windows Firewall to forward or restrict traffic; nothing needs elevation.
 - With one account for both programs, nothing is needed: the folders get owner-only ACLs at every start
@@ -287,7 +287,7 @@ CI, but the controls below that exist on Linux do not all have a Windows counter
 | Elevation check | Effective UID | Whether the process can open the first physical disk; some hosts read as unprivileged when elevated. Use a virtual service account. |
 | Capture key and TLS client key permissions | Checked at start; a key readable by others is refused | Not checked; restrict the file's ACL yourself. |
 | Stopping the service | `SIGTERM` and `SIGINT` end sessions, write the final statistics and commit the cursor | Ctrl-C only. A service wrapper must send Ctrl-C; there is no service-control integration. |
-| Service definition and installer | systemd units, Debian/Ubuntu package | None shipped; use a service wrapper. |
+| Service definition and installer | systemd units, Debian/Ubuntu package | A reference only: WinSW definitions and an install script in [`packaging/windows`](../packaging/windows/README.md) (not tested on a host by CI beyond parsing). No installer or package. |
 | Container | Linux image | Not applicable (Linux containers only). |
 | Tests | Full suite, including confinement, shutdown and packaging tests | The cross-platform suite on `windows-2025`; Linux-only tests do not run. |
 
