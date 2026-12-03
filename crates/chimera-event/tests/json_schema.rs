@@ -227,6 +227,7 @@ fn built_events() -> Vec<Event> {
                 options_truncated: true,
             }),
             http: Some(HttpSummary { requests: 1 }),
+            ssh: None,
             events_dropped_oversized: std::num::NonZeroU32::new(u32::MAX),
         }),
         EventBody::HttpRequest(HttpRequest {
@@ -272,6 +273,7 @@ fn built_events() -> Vec<Event> {
             },
             telnet: None,
             http: None,
+            ssh: None,
             events_dropped_oversized: None,
         }));
     }
@@ -1030,5 +1032,171 @@ fn command_attempt_rev_1_bounds_are_enforced_everywhere() {
     assert!(matches!(
         Event::from_json(&multi.to_string()),
         Err(ParseError::Envelope(EnvelopeError::InvalidCommand(_)))
+    ));
+}
+
+/// #22 phase 1, agreed as rev 1: the `ssh.handshake` rules and `session.end` `data.ssh` hold in the JSON Schema and
+/// in `Event::from_json` alike.
+#[test]
+fn ssh_handshake_rev_1_rules_are_enforced_everywhere() {
+    use chimera_event::{
+        MAX_SSH_CLIENT_VERSION_BYTES, MAX_SSH_HASSH_ALGORITHMS_BYTES,
+        MAX_SSH_HOST_KEY_ALGORITHMS_BYTES, SSH_HANDSHAKE_FIELD_REV,
+    };
+    assert_eq!(SSH_HANDSHAKE_FIELD_REV, 1);
+    let validator = Validator::new();
+    let base = example("ssh.handshake");
+    accepted(&validator, &base);
+
+    let with_data = |key: &str, value: Value| {
+        let mut v = base.clone();
+        v["data"][key] = value;
+        v
+    };
+    let without = |keys: &[&str]| {
+        let mut v = base.clone();
+        for key in keys {
+            v["data"].as_object_mut().unwrap().remove(*key);
+        }
+        v
+    };
+    let version_only = || {
+        let mut v = without(&["hassh", "hassh_algorithms", "server_host_key_algorithms"]);
+        v["data"]["stage"] = json!("version");
+        v
+    };
+
+    for ok in [
+        version_only(),
+        without(&["server_host_key_algorithms"]),
+        with_data("client_version_truncated", json!(true)),
+        with_data("hassh_algorithms_truncated", json!(true)),
+        with_data("server_host_key_algorithms_truncated", json!(true)),
+        with_data(
+            "client_version",
+            json!(format!(
+                "SSH-{}",
+                "x".repeat(MAX_SSH_CLIENT_VERSION_BYTES - 4)
+            )),
+        ),
+        with_data("client_version", json!("SSH-2.0-\u{fffd}é")),
+        with_data(
+            "hassh_algorithms",
+            json!("a".repeat(MAX_SSH_HASSH_ALGORITHMS_BYTES)),
+        ),
+        with_data(
+            "server_host_key_algorithms",
+            json!("a".repeat(MAX_SSH_HOST_KEY_ALGORITHMS_BYTES)),
+        ),
+    ] {
+        accepted(&validator, &ok);
+    }
+
+    let mut version_with_hassh = version_only();
+    version_with_hassh["data"]["hassh"] = json!("0".repeat(32));
+    let mut version_with_hka = version_only();
+    version_with_hka["data"]["server_host_key_algorithms"] = json!("ssh-ed25519");
+    // Rejected by both the schema and the reader.
+    for bad in [
+        version_with_hassh,
+        version_with_hka,
+        without(&["hassh"]),
+        without(&["hassh_algorithms"]),
+        without(&["client_version"]),
+        with_data("stage", json!("auth")),
+        with_data("stage", json!("KEXINIT")),
+        with_data("client_version", json!("OpenSSH_9.6")),
+        with_data(
+            "client_version",
+            json!(format!(
+                "SSH-{}",
+                "x".repeat(MAX_SSH_CLIENT_VERSION_BYTES - 3)
+            )),
+        ),
+        with_data("client_version", json!("SSH-2.0-x\u{0}")),
+        with_data("client_version", json!("SSH-2.0-x\ty")),
+        with_data("client_version", json!("SSH-2.0-x\u{7f}")),
+        with_data("client_version", json!("SSH-2.0-x\u{85}")),
+        with_data("client_version", json!("SSH-2.0-x\u{202e}")),
+        with_data("client_version", json!("SSH-2.0-x\u{2066}")),
+        with_data("hassh", json!("0".repeat(31))),
+        with_data("hassh", json!("A".repeat(32))),
+        with_data("hassh", json!("g".repeat(32))),
+        with_data("hassh_algorithms", json!("")),
+        with_data("hassh_algorithms", json!("a b")),
+        with_data("hassh_algorithms", json!("é")),
+        with_data(
+            "hassh_algorithms",
+            json!("a".repeat(MAX_SSH_HASSH_ALGORITHMS_BYTES + 1)),
+        ),
+        with_data("server_host_key_algorithms", json!("ssh-ed25519 x")),
+        with_data(
+            "server_host_key_algorithms",
+            json!("a".repeat(MAX_SSH_HOST_KEY_ALGORITHMS_BYTES + 1)),
+        ),
+        with_data("client_version_truncated", json!("yes")),
+    ] {
+        rejected(&validator, &bad);
+    }
+
+    // A flag without its field.
+    let mut flag_alone = without(&["server_host_key_algorithms"]);
+    flag_alone["data"]["server_host_key_algorithms_truncated"] = json!(true);
+    rejected(&validator, &flag_alone);
+    let mut flag_alone = version_only();
+    flag_alone["data"]["hassh_algorithms_truncated"] = json!(true);
+    rejected(&validator, &flag_alone);
+
+    // Only from the SSH decoy.
+    let mut telnet = base.clone();
+    telnet["sensor"]["decoy"] = json!("telnet");
+    assert!(matches!(
+        Event::from_json(&telnet.to_string()),
+        Err(ParseError::Envelope(EnvelopeError::InvalidSsh(_)))
+    ));
+
+    // Closed member set in the schema (the typed reader stays tolerant of unknown members); `false` flags are never
+    // written and the schema refuses them.
+    assert!(validator.check(&with_data("x_future", json!(1))).is_err());
+    for key in [
+        "client_version_truncated",
+        "hassh_algorithms_truncated",
+        "server_host_key_algorithms_truncated",
+    ] {
+        assert!(
+            validator.check(&with_data(key, json!(false))).is_err(),
+            "{key}"
+        );
+    }
+
+    // session.end data.ssh: 1 to 2^32-1, SSH decoy only, closed.
+    let mut end = example("session.end");
+    end["sensor"]["decoy"] = json!("ssh");
+    end["data"].as_object_mut().unwrap().remove("telnet");
+    for n in [json!(1), json!(4_294_967_295u64)] {
+        let mut v = end.clone();
+        v["data"]["ssh"] = json!({"kexinit_bytes": n});
+        accepted(&validator, &v);
+    }
+    for n in [
+        json!(0),
+        json!(4_294_967_296u64),
+        json!(-1),
+        json!(1.5),
+        json!("1"),
+    ] {
+        let mut v = end.clone();
+        v["data"]["ssh"] = json!({"kexinit_bytes": n});
+        rejected(&validator, &v);
+    }
+    let mut v = end.clone();
+    v["data"]["ssh"] = json!({"kexinit_bytes": 1, "x_future": 1});
+    assert!(validator.check(&v).is_err());
+    let mut v = end.clone();
+    v["data"]["ssh"] = json!({"kexinit_bytes": 7});
+    v["sensor"]["decoy"] = json!("telnet");
+    assert!(matches!(
+        Event::from_json(&v.to_string()),
+        Err(ParseError::Envelope(EnvelopeError::InvalidSsh(_)))
     ));
 }

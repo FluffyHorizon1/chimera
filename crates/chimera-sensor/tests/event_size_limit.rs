@@ -161,6 +161,7 @@ fn small_end(base: &Event, session: Uuid) -> Event {
         raw_input: raw.finish(),
         telnet: None,
         http: None,
+        ssh: None,
         events_dropped_oversized: None,
     });
     e
@@ -304,6 +305,7 @@ fn worst_case_telnet_events_fit_when_signed() {
                 options_truncated: true,
             }),
             http: None,
+            ssh: None,
             events_dropped_oversized: std::num::NonZeroU32::new(u32::MAX),
         }),
     );

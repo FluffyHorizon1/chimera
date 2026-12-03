@@ -568,6 +568,7 @@ impl<'a> Session<'a> {
             http: Some(HttpSummary {
                 requests: self.requests,
             }),
+            ssh: None,
             // Filled in by the spool writer (#86).
             events_dropped_oversized: None,
         };

@@ -692,6 +692,10 @@
         "reason": {
           "$ref": "#/$defs/EndReason"
         },
+        "ssh": {
+          "$ref": "#/$defs/SshSummary",
+          "description": "SSH part of the summary (#22, agreed rev 1): only for `sensor.decoy` `ssh`, and only when the client sent\nkey exchange bytes (absent means 0)."
+        },
         "telnet": {
           "$ref": "#/$defs/TelnetFingerprint",
           "description": "Present for Telnet sessions."
@@ -780,6 +784,151 @@
           "type": "string"
         }
       ]
+    },
+    "SshHandshake": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "stage": {
+                "const": "version"
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "hassh"
+                  ]
+                },
+                {
+                  "required": [
+                    "hassh_algorithms"
+                  ]
+                },
+                {
+                  "required": [
+                    "server_host_key_algorithms"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "stage": {
+                "const": "kexinit"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "hassh",
+              "hassh_algorithms"
+            ]
+          }
+        }
+      ],
+      "dependentRequired": {
+        "hassh_algorithms_truncated": [
+          "hassh_algorithms"
+        ],
+        "server_host_key_algorithms_truncated": [
+          "server_host_key_algorithms"
+        ]
+      },
+      "description": "The clear-text start of an SSH connection to the SSH decoy (`ssh.handshake`).\n\nAgreed with the SIEM (#22 phase 1, rev 1, [`SSH_HANDSHAKE_FIELD_REV`]): category `deception.ssh.handshake`,\n`low`. A closed member set; at most one per session; only with `sensor.decoy` `ssh`. Flags are `true` or\nomitted, never `false`, and only beside their field. [`SshHandshake::check`] enforces the rules, and\n[`Event::check_envelope`] applies it on read. Attacker input: never execute or interpret it.",
+      "properties": {
+        "client_version": {
+          "description": "The client's identification line without CR LF, decoded as UTF-8 (invalid sequences replaced), with C0, DEL,\nC1 and bidirectional controls replaced with U+FFFD, then cut to at most 255 bytes on a character boundary.",
+          "maxLength": 255,
+          "minLength": 4,
+          "pattern": "^SSH-[^\\u0000-\\u001F\\u007F-\\u009F\\u061C\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069]*$",
+          "type": "string"
+        },
+        "client_version_truncated": {
+          "const": true,
+          "description": "`true` when `client_version` was cut; omitted otherwise, never `false`.",
+          "type": "boolean"
+        },
+        "hassh": {
+          "description": "HASSH: MD5 (a fingerprint, not a security hash) of the full, uncut `kex;enc_c2s;mac_c2s;comp_c2s` algorithm\nlists, 32 lowercase hex. Present exactly when `stage` is `kexinit`.",
+          "maxLength": 32,
+          "minLength": 32,
+          "pattern": "^[0-9a-f]{32}$",
+          "type": "string"
+        },
+        "hassh_algorithms": {
+          "description": "The `kex;enc_c2s;mac_c2s;comp_c2s` lists HASSH is computed over: printable ASCII, no spaces, at most 2048\nbytes. Present exactly when `stage` is `kexinit`.",
+          "maxLength": 2048,
+          "minLength": 1,
+          "pattern": "^[!-~]+$",
+          "type": "string"
+        },
+        "hassh_algorithms_truncated": {
+          "const": true,
+          "description": "`true` when `hassh_algorithms` was cut (`hassh` is still over the full lists); omitted otherwise.",
+          "type": "boolean"
+        },
+        "server_host_key_algorithms": {
+          "description": "The client's host key algorithm list: printable ASCII, no spaces, at most 1024 bytes. Optional; only when\n`stage` is `kexinit`.",
+          "maxLength": 1024,
+          "minLength": 1,
+          "pattern": "^[!-~]+$",
+          "type": "string"
+        },
+        "server_host_key_algorithms_truncated": {
+          "const": true,
+          "description": "`true` when `server_host_key_algorithms` was cut; omitted otherwise.",
+          "type": "boolean"
+        },
+        "stage": {
+          "$ref": "#/$defs/SshStage",
+          "description": "How far the client got (closed set)."
+        }
+      },
+      "required": [
+        "stage",
+        "client_version"
+      ],
+      "type": "object"
+    },
+    "SshStage": {
+      "description": "How far the SSH client got before the decoy closed the connection. A closed set.",
+      "oneOf": [
+        {
+          "const": "version",
+          "description": "The client sent its identification string (a line starting `SSH-`) but no complete key exchange offer.",
+          "type": "string"
+        },
+        {
+          "const": "kexinit",
+          "description": "The client also sent its key exchange offer (`SSH_MSG_KEXINIT`).",
+          "type": "string"
+        }
+      ]
+    },
+    "SshSummary": {
+      "additionalProperties": false,
+      "description": "SSH part of a session summary (#22, agreed rev 1). A closed member set; only for `sensor.decoy` `ssh`.",
+      "properties": {
+        "kexinit_bytes": {
+          "description": "Bytes of the client's key exchange packet the decoy read (complete or not), an integer from 1 to 2^32-1.\n`data.ssh` is omitted when there were none (absent means 0; an explicit 0 is invalid).",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kexinit_bytes"
+      ],
+      "type": "object"
     },
     "TelnetCommand": {
       "description": "Part of `chimera.event/1` as agreed with the SIEM side in #8.",
@@ -1046,6 +1195,23 @@
         },
         "kind": {
           "const": "command.attempt",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The clear-text start of an SSH connection: the client's identification string and, when it got that far, its\nkey exchange offer (HASSH). Agreed with the SIEM (#22 phase 1, rev 1); only from the SSH decoy, which is off by\ndefault. At most one per session.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/SshHandshake"
+        },
+        "kind": {
+          "const": "ssh.handshake",
           "type": "string"
         }
       },

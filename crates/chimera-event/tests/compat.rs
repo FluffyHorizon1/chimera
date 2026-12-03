@@ -20,8 +20,8 @@ use chimera_event::{
     AuthAttempt, CapturedText, CommandAttempt, CommandContext, EndReason, Endpoint, Environment,
     Event, EventBody, HttpBody, HttpHeader, HttpRequest, HttpSummary, KINDS, ParseError,
     PasswordCapture, PasswordMode, RawCapture, RejectReason, SensorHealth, SensorInfo, SessionEnd,
-    SessionRejected, SessionStart, Signature, SignatureAlg, TelnetCommand, TelnetFingerprint,
-    TelnetOption, Transport, json_schema,
+    SessionRejected, SessionStart, Signature, SignatureAlg, SshHandshake, SshStage, SshSummary,
+    TelnetCommand, TelnetFingerprint, TelnetOption, Transport, json_schema,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -113,6 +113,7 @@ fn session_end(reason: EndReason, full: bool) -> SessionEnd {
             options_truncated: true,
         }),
         http: full.then_some(HttpSummary { requests: 2 }),
+        ssh: None,
         events_dropped_oversized: None,
     }
 }
@@ -245,6 +246,46 @@ fn cases() -> Vec<(&'static str, Event)> {
         urls: Some(vec!["http://192.0.2.44/a".into()]),
         urls_truncated: true,
     }));
+    // #22 phase 1 (agreed, rev 1): SSH handshakes at both stages, every optional field and flag, and the SSH
+    // session summary. These records come from the SSH decoy (sensor.decoy "ssh").
+    bodies.push(EventBody::SshHandshake(SshHandshake {
+        stage: SshStage::Version,
+        client_version: "SSH-2.0-Go".into(),
+        client_version_truncated: false,
+        hassh: None,
+        hassh_algorithms: None,
+        hassh_algorithms_truncated: false,
+        server_host_key_algorithms: None,
+        server_host_key_algorithms_truncated: false,
+    }));
+    bodies.push(EventBody::SshHandshake(SshHandshake {
+        stage: SshStage::Kexinit,
+        client_version: "SSH-2.0-libssh_0.9.6 \u{fffd}x".into(),
+        client_version_truncated: true,
+        hassh: Some("ec7378c1a92f5a8dde7e8b7a1ddf33d1".into()),
+        hassh_algorithms: Some(
+            "curve25519-sha256,diffie-hellman-group14-sha1;aes128-ctr;hmac-sha2-256;none".into(),
+        ),
+        hassh_algorithms_truncated: true,
+        server_host_key_algorithms: Some("ssh-ed25519,rsa-sha2-256".into()),
+        server_host_key_algorithms_truncated: true,
+    }));
+    bodies.push(EventBody::SshHandshake(SshHandshake {
+        stage: SshStage::Kexinit,
+        client_version: "SSH-2.0-OpenSSH_9.6".into(),
+        client_version_truncated: false,
+        hassh: Some("0f".repeat(16)),
+        hassh_algorithms: Some("diffie-hellman-group1-sha1;aes128-cbc;hmac-sha1;none".into()),
+        hassh_algorithms_truncated: false,
+        server_host_key_algorithms: None,
+        server_host_key_algorithms_truncated: false,
+    }));
+    bodies.push(EventBody::SessionEnd(SessionEnd {
+        ssh: Some(SshSummary {
+            kexinit_bytes: std::num::NonZeroU32::new(1392).unwrap(),
+        }),
+        ..session_end(EndReason::ProtocolError, false)
+    }));
 
     let ts = parse_rfc3339("2026-11-28T18:45:26.014Z").unwrap();
     let session = Uuid::parse_str("01a22379-f95c-710a-8918-45bbf10579c0").unwrap();
@@ -254,7 +295,7 @@ fn cases() -> Vec<(&'static str, Event)> {
         .map(|(i, body)| {
             // Alternate the optional and enumerated envelope fields across records.
             let production = i % 2 == 1;
-            let sensor = sensor(
+            let mut sensor = sensor(
                 if production {
                     Environment::Production
                 } else {
@@ -262,6 +303,12 @@ fn cases() -> Vec<(&'static str, Event)> {
                 },
                 (i % 3 != 2).then_some("lab-sensor-01"),
             );
+            if matches!(
+                &body,
+                EventBody::SshHandshake(_) | EventBody::SessionEnd(SessionEnd { ssh: Some(_), .. })
+            ) {
+                "ssh".clone_into(&mut sensor.decoy);
+            }
             let mut event = match body {
                 // Sensor-wide: no connection and no decoy (#123).
                 EventBody::SensorHealth(health) => {

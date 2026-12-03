@@ -37,8 +37,9 @@ For each record of a `0x0D` batch, the SIEM:
    never maps, alerts on, correlates or partially parses it. Unknown keys fail SIEM v5.2 strict parse,
    except for kinds and fields whitelisted by field revision, as agreed for #120
    (`events_dropped_oversized`, field rev 1), #123 (`sensor.health`, field rev 1,
-   `SENSOR_HEALTH_FIELD_REV`) and #103 (`command.attempt`, field rev 1, `COMMAND_ATTEMPT_FIELD_REV`).
-   Each rev the SIEM supports is listed explicitly;
+   `SENSOR_HEALTH_FIELD_REV`), #103 (`command.attempt`, field rev 1, `COMMAND_ATTEMPT_FIELD_REV`) and #22
+   phase 1 (`ssh.handshake` and `session.end` `data.ssh`, rev 1, `SSH_HANDSHAKE_FIELD_REV`; accepted once SIEM
+   support ships, see [`ssh.handshake`](#sshhandshake)). Each rev the SIEM supports is listed explicitly;
 2. verifies the signature and the enrolment binding **on the received bytes** (see [SIGNING.md](SIGNING.md) and
    #75); a record that fails is rejected, not mapped. Verification comes before stripping because the signature
    covers the unstripped record; for a stripped record the SIEM stores the verification result;
@@ -69,7 +70,8 @@ For each record of a `0x0D` batch, the SIEM:
 - `session.rejected`: `reason`, `suppressed`, `events_dropped`.
 - `auth.attempt`: `method`, `password_mode`, `password_length`, and `password_hmac_sha256` with `password_key_id`
   when the mode is `hmac_sha256`. Never a password value.
-- `session.end`: `reason`, `duration_ms`, `bytes_in`, `auth_attempts`, and `events_dropped_oversized` when it is
+- `session.end`: `reason`, `duration_ms`, `bytes_in`, `auth_attempts`, `kexinit_bytes` when `data.ssh` is present
+  (#22), and `events_dropped_oversized` when it is
   present (**agreed for 0.1.0, field rev 1**; #86, PR #121). This is an informational sensor-health counter for
   events of the session the sensor dropped for exceeding 64 KiB. The SIEM shows it in detail only when
   non-zero and never uses it to change severity. Strict parse: a JSON integer from 1 to 2^32−1; absent
@@ -85,6 +87,9 @@ For each record of a `0x0D` batch, the SIEM:
   header values or the body (which sensors no longer store).
 - `command.attempt` (**agreed, field rev 1**, `COMMAND_ATTEMPT_FIELD_REV`; #103; off by default): `context`, `command` and `truncated` / `urls_truncated` when present. Never `line` or
   `urls`.
+- `ssh.handshake` (**agreed, rev 1**, `SSH_HANDSHAKE_FIELD_REV`; #22 phase 1; SSH decoy off by default): `stage`,
+  `hassh` when present, and `client_version_truncated` / `hassh_algorithms_truncated` /
+  `server_host_key_algorithms_truncated` when present. Never `client_version` or the algorithm lists.
 
 ## Category and severity per kind
 
@@ -98,6 +103,7 @@ For each record of a `0x0D` batch, the SIEM:
 | `http.request` | | `deception.http.request` | `low` | Request to an HTTP decoy |
 | `sensor.health` | | `deception.sensor.health` | `low` | Sensor-wide counts of lost events (#123, agreed, field rev 1); health view only, never correlated |
 | `command.attempt` | | `deception.command.attempt` | `medium` | Command line captured by a decoy (#103, agreed, field rev 1; off by default). `high` only through HIGH-A and HIGH-B, which never escalate to `critical` |
+| `ssh.handshake` | | `deception.ssh.handshake` | `low` | SSH client identification and HASSH fingerprint (#22 phase 1, agreed, rev 1; SSH decoy off by default). At most `medium` through the fingerprint rule; never `high` or `critical` |
 
 - The condition uses `password.length`, which is present in every password mode, so the result does not depend on
   how the sensor captures passwords.
@@ -133,8 +139,9 @@ SIEM v5.2 strict parse:
 
 Unknown keys in any event fail SIEM v5.2 strict parse, except for kinds and fields that have been
 whitelisted by field revision, as agreed for #120 (`events_dropped_oversized`, field rev 1), #123
-(`sensor.health`, field rev 1, `SENSOR_HEALTH_FIELD_REV`) and #103 (`command.attempt`, field rev 1,
-`COMMAND_ATTEMPT_FIELD_REV`). The JSON Schema and the typed Chimera reader still ignore unknown
+(`sensor.health`, field rev 1, `SENSOR_HEALTH_FIELD_REV`), #103 (`command.attempt`, field rev 1,
+`COMMAND_ATTEMPT_FIELD_REV`) and #22 phase 1 (`ssh.handshake` and `session.end` `data.ssh`, rev 1,
+`SSH_HANDSHAKE_FIELD_REV`). The JSON Schema and the typed Chimera reader still ignore unknown
 members; that tolerance does not apply to the SIEM's strict parser.
 
 ### `command.attempt`
@@ -167,6 +174,43 @@ never fetches or resolves them and never sends them to outside services. Matchin
 loaded indicator lists is allowed, with no network access.
 
 Alerts are deduplicated to one per (`tenant`, `sensor_id`, source, `category`) per hour.
+
+### `ssh.handshake`
+
+The SIEM has agreed this kind as **rev 1** (#22 phase 1, `SSH_HANDSHAKE_FIELD_REV` in `chimera-event`, and
+`field_rev` in `schemas/siem-mapping.v1.json`). The revision is not on the wire: an incompatible change needs a new
+kind or a new schema version. Only the SSH decoy (`sensor.decoy` `ssh`) emits it, at most once per session (the
+SIEM rejects a second one per `tenant`, `sensor_id`, `session_id` and kind). A single event maps to category
+`deception.ssh.handshake` at `low`.
+
+**Rollout.** The SSH decoy is **off by default** (it runs only when an `[ssh]` table is configured) and is phase 1
+only: it reads the client's clear-text identification string and key exchange offer, sends its own, and closes. It
+uses no SSH cryptography library, completes no key exchange and receives no credentials. Current SIEM ingest
+rejects a `session.end` with an `ssh` member, so the SSH decoy must not be enabled by default until SIEM support
+ships. (`command.attempt` likewise stays off by default until the SIEM supports it.)
+
+SIEM strict parse (rev 1):
+
+- `data` is a closed member set: `stage`, `client_version`, `client_version_truncated`, `hassh`,
+  `hassh_algorithms`, `hassh_algorithms_truncated`, `server_host_key_algorithms`,
+  `server_host_key_algorithms_truncated`. Any other member fails parse.
+- `stage` is a closed enum: `version` or `kexinit`.
+- `client_version` is required: at most 255 bytes, starting `SSH-`, with no raw bytes member. The sensor emits it
+  only after a line starting `SSH-`; it strips CR/LF, decodes UTF-8 lossily, replaces C0, DEL, C1 and bidirectional
+  controls with U+FFFD, then cuts to 255 bytes on a character boundary. A record still containing those characters
+  fails parse.
+- `hassh` and `hassh_algorithms` appear only at stage `kexinit`, and both are required there. `hassh` is 32
+  lowercase hex (MD5 of the full `kex;enc_c2s;mac_c2s;comp_c2s` lists: a fingerprint, not a security hash).
+  `hassh_algorithms` is ASCII without spaces, at most 2048 bytes.
+- `server_host_key_algorithms` is optional, only at stage `kexinit`: ASCII without spaces, at most 1024 bytes.
+- `client_version_truncated`, `hassh_algorithms_truncated` and `server_host_key_algorithms_truncated` are `true` or
+  omitted, never `false`, and only alongside their field.
+- `session.end` `data.ssh` is a closed object `{"kexinit_bytes": n}`, only for `sensor.decoy` `ssh`: `n` is a JSON
+  integer from 1 to 2^32−1 (bytes of the client's key exchange packet the decoy read). Absent means 0; an explicit
+  0 fails parse.
+
+`client_version` is attacker text: stored and searchable, always escaped, and never placed in `detail` or in SIEM
+log lines.
 
 ## Correlation and rules
 
@@ -281,12 +325,26 @@ the key is retired.
 - HIGH 1, severity, storage and alerts are unchanged: the event is still ingested, mapped, stored and counted by
   HIGH 1 as usual (spraying common passwords is still spraying).
 
+### Fingerprint rule (`medium`)
+
+Agreed with #22 phase 1 (`fingerprint_rules` in `schemas/siem-mapping.v1.json`, `siem_mapping::FINGERPRINT_RULES`):
+
+| Rule | Groups by | Fires on | Window | Severity |
+| --- | --- | --- | --- | --- |
+| `deception_ssh_hassh_campaign` | (`tenant`, `data.hassh`) | the same `hassh` from 10 or more distinct source prefixes (IPv4 `/32`, IPv6 `/64`) | 86400 s (24 h) (sliding) | at most `medium` |
+
+- Verified `production` events only, per tenant, never across tenants.
+- One alert per (`tenant`, `hassh`) per 24 h.
+- Never `critical`, kept out of the `critical` escalation feed, and never an input to a `high` rule.
+- The SIEM tracks at most 4,096 `hassh` values per tenant; overflow is counted, never evicted.
+
 ### Escalation to `critical`
 
 - **Coordinated attack (`multi_device_campaign`, `critical`):** 2 or more distinct enrolled sensors (`sensor_id`s, equivalently bound `device_id`s) of the same tenant, each contributing a verified `high`, within 300 s
   (the SIEM's campaign window). The rule and its cooldown are per tenant; the correlation-feed deduplication
   applies, so one session counts once. A decoy plus a real host of the same tenant counts as two devices.
   HIGH-A and HIGH-B `command.attempt` highs are kept out of this feed.
+  The `ssh.handshake` fingerprint rule never feeds it either.
 - Single events (at most `medium`) never feed the escalation directly.
 
 ### Other rules
@@ -326,7 +384,8 @@ the counters (`suppressed`, `events_dropped`, `events_dropped_oversized`, `durat
 `password.mode`, `password.length`, `password.hmac_sha256`, `password.key_id`, `raw_input.hmac_sha256` and
 `raw_input.key_id`, `telnet.options`, `http.request` `method`, `target`, `version`, `status` and header **names**,
 `body.declared_length`, `command.attempt` `context`, `command`, `truncated` and `urls_truncated`,
-and `sig.key_id` with the SIEM's signature state. `command.attempt` `line` may be stored and searched
+`ssh.handshake` `stage`, `hassh`, `hassh_algorithms`, `server_host_key_algorithms` and the truncation flags,
+`session.end` `ssh.kexinit_bytes`, and `sig.key_id` with the SIEM's signature state. `command.attempt` `line` may be stored and searched
 by analysts (always escaped) but is not placed in `detail` or in log lines. `urls` may be stored
 after stripping and shown only as defanged text, never as links, and are not placed in `detail`.
 

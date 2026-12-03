@@ -139,6 +139,20 @@ max_body_bytes = 8192
 max_session_bytes = 65536
 failure_delay_ms = 500
 
+# SSH decoy, phase 1 (#22): records the client's identification string and HASSH fingerprint, then closes. No
+# SSH cryptography, no key exchange, no credentials. OFF by default: keep it off until the SIEM supports
+# ssh.handshake (docs/SIEM_MAPPING.md). To turn it on, uncomment the table below.
+# [ssh]
+# listen = "127.0.0.1:2222"
+# Built-in profiles (docs/PROFILES.md): generic-linux-server (default), generic-router, generic-camera.
+# profile = "generic-linux-server"
+# server_version = "SSH-2.0-sshd"
+# idle_timeout_secs = 30
+# session_timeout_secs = 60
+# max_sessions = 256
+# max_sessions_per_source = 4
+# max_session_bytes = 65536
+
 # Local runtime metrics (#25, docs/METRICS.md). Off by default. Counters only: no event content or addresses.
 [metrics]
 # Serve Prometheus text at GET /metrics. Loopback only unless expose = true (the same opt-in as the decoys).

@@ -12,6 +12,11 @@ All notable changes to this project are recorded here.
   (`chimera.password-suppression/1`, agreed with the SIEM), HMACed under the capture key so the SIEM never sees the
   passwords (#125). The SIEM uses it at HIGH 2 evaluation only, from v5.2. See `docs/SIEM_MAPPING.md` and
   `schemas/chimera.password-suppression.v1.schema.json`.
+- SSH decoy, phase 1 (#22), **off by default** (`[ssh]` table): records the client's identification string and
+  HASSH fingerprint as the new `ssh.handshake` kind (agreed with the SIEM as rev 1), then closes. No SSH
+  cryptography library, no key exchange, no credentials. `session.end` gains `ssh.kexinit_bytes` for SSH
+  sessions. Keep the decoy off until the SIEM supports `ssh.handshake`. See `docs/EVENT_SCHEMA.md`,
+  `docs/SIEM_MAPPING.md` and `docs/PROFILES.md`.
 
 ## 0.2.0 — 2026-12-02 (pre-release)
 

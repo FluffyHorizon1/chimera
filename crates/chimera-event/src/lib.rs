@@ -55,6 +55,7 @@ pub const KINDS: &[&str] = &[
     "http.request",
     "sensor.health",
     "command.attempt",
+    "ssh.handshake",
 ];
 
 /// `sensor.decoy` and `sensor.profile` of a sensor-wide event ([`SensorHealth`]), which no decoy produced. Reserved:
@@ -312,6 +313,8 @@ pub enum EnvelopeError {
     EmptyHealth,
     /// A `command.attempt` outside the agreed rev 1 bounds (#103).
     InvalidCommand(&'static str),
+    /// An `ssh.handshake`, or the `ssh` member of a `session.end`, outside the agreed rev 1 rules (#22).
+    InvalidSsh(&'static str),
 }
 
 impl std::fmt::Display for EnvelopeError {
@@ -326,6 +329,7 @@ impl std::fmt::Display for EnvelopeError {
             Self::HealthWithAddress => "sensor.health must have src and dst 0.0.0.0:0",
             Self::EmptyHealth => "sensor.health must carry at least one counter",
             Self::InvalidCommand(why) => return write!(f, "command.attempt: {why}"),
+            Self::InvalidSsh(why) => return write!(f, "ssh: {why}"),
         })
     }
 }
@@ -535,6 +539,21 @@ impl Event {
                 Err(EnvelopeError::ReservedDecoyName)
             }
             EventBody::CommandAttempt(command) => command.check(),
+            EventBody::SshHandshake(handshake) => {
+                if self.sensor.decoy != SSH_DECOY {
+                    return Err(EnvelopeError::InvalidSsh(
+                        "ssh.handshake must have sensor.decoy \"ssh\"",
+                    ));
+                }
+                handshake.check()
+            }
+            EventBody::SessionEnd(SessionEnd { ssh: Some(_), .. })
+                if self.sensor.decoy != SSH_DECOY =>
+            {
+                Err(EnvelopeError::InvalidSsh(
+                    "session.end data.ssh is only for sensor.decoy \"ssh\"",
+                ))
+            }
             _ => Ok(()),
         }
     }
@@ -916,6 +935,11 @@ pub enum EventBody {
     /// field rev 1, [`COMMAND_ATTEMPT_FIELD_REV`]); sensors emit it only when the operator turns it on.
     #[serde(rename = "command.attempt")]
     CommandAttempt(CommandAttempt),
+    /// The clear-text start of an SSH connection: the client's identification string and, when it got that far, its
+    /// key exchange offer (HASSH). Agreed with the SIEM (#22 phase 1, rev 1); only from the SSH decoy, which is off by
+    /// default. At most one per session.
+    #[serde(rename = "ssh.handshake")]
+    SshHandshake(SshHandshake),
 }
 
 impl EventBody {
@@ -928,6 +952,7 @@ impl EventBody {
             Self::HttpRequest(_) => "http.request",
             Self::SensorHealth(_) => "sensor.health",
             Self::CommandAttempt(_) => "command.attempt",
+            Self::SshHandshake(_) => "ssh.handshake",
         }
     }
 }
@@ -1176,6 +1201,10 @@ pub struct SessionEnd {
     /// Present for HTTP sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http: Option<HttpSummary>,
+    /// SSH part of the summary (#22, agreed rev 1): only for `sensor.decoy` `ssh`, and only when the client sent
+    /// key exchange bytes (absent means 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<SshSummary>,
     /// Events of this session the sensor dropped because their signed line exceeded the 64 KiB per-event limit
     /// (#71), agreed with the SIEM side (#86) as an informational counter with no severity effect. Only on
     /// `session.end`. An integer from 1 to 4294967295 (2^32-1): absent when no event was dropped (never 0), and
@@ -1342,6 +1371,181 @@ impl CommandAttempt {
         }
         Ok(())
     }
+}
+
+/// `sensor.decoy` of the SSH decoy (#22). [`SshHandshake`] events and [`SessionEnd::ssh`] come only from it.
+pub const SSH_DECOY: &str = "ssh";
+/// Most bytes of [`SshHandshake::client_version`] (RFC 4253 section 4.2; agreed rev 1, #22).
+pub const MAX_SSH_CLIENT_VERSION_BYTES: usize = 255;
+/// Most bytes of [`SshHandshake::hassh_algorithms`] (agreed rev 1, #22).
+pub const MAX_SSH_HASSH_ALGORITHMS_BYTES: usize = 2048;
+/// Most bytes of [`SshHandshake::server_host_key_algorithms`] (agreed rev 1, #22).
+pub const MAX_SSH_HOST_KEY_ALGORITHMS_BYTES: usize = 1024;
+/// Field revision of `ssh.handshake` ([`SshHandshake`]) and of [`SessionEnd::ssh`], agreed with the SIEM (#22 phase
+/// 1). Not on the wire: an incompatible change needs a new kind or a new schema version.
+pub const SSH_HANDSHAKE_FIELD_REV: u32 = 1;
+
+/// How far the SSH client got before the decoy closed the connection. A closed set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SshStage {
+    /// The client sent its identification string (a line starting `SSH-`) but no complete key exchange offer.
+    Version,
+    /// The client also sent its key exchange offer (`SSH_MSG_KEXINIT`).
+    Kexinit,
+}
+
+/// Whether `c` is replaced with U+FFFD in [`SshHandshake::client_version`]: C0 controls, DEL, C1 controls and the
+/// Unicode bidirectional controls.
+pub fn ssh_version_char_replaced(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Whether `s` is a non-empty SSH algorithm list as recorded: printable ASCII without spaces, at most `max` bytes.
+fn ssh_algorithms_ok(s: &str, max: usize) -> bool {
+    !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// The clear-text start of an SSH connection to the SSH decoy (`ssh.handshake`).
+///
+/// Agreed with the SIEM (#22 phase 1, rev 1, [`SSH_HANDSHAKE_FIELD_REV`]): category `deception.ssh.handshake`,
+/// `low`. A closed member set; at most one per session; only with `sensor.decoy` `ssh`. Flags are `true` or
+/// omitted, never `false`, and only beside their field. [`SshHandshake::check`] enforces the rules, and
+/// [`Event::check_envelope`] applies it on read. Attacker input: never execute or interpret it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(extend(
+    "additionalProperties" = false,
+    "dependentRequired" = {
+        "hassh_algorithms_truncated": ["hassh_algorithms"],
+        "server_host_key_algorithms_truncated": ["server_host_key_algorithms"]
+    },
+    "allOf" = [
+        {
+            "if": {"properties": {"stage": {"const": "version"}}},
+            "then": {"not": {"anyOf": [
+                {"required": ["hassh"]},
+                {"required": ["hassh_algorithms"]},
+                {"required": ["server_host_key_algorithms"]}
+            ]}}
+        },
+        {
+            "if": {"properties": {"stage": {"const": "kexinit"}}},
+            "then": {"required": ["hassh", "hassh_algorithms"]}
+        }
+    ]
+))]
+pub struct SshHandshake {
+    /// How far the client got (closed set).
+    pub stage: SshStage,
+    /// The client's identification line without CR LF, decoded as UTF-8 (invalid sequences replaced), with C0, DEL,
+    /// C1 and bidirectional controls replaced with U+FFFD, then cut to at most 255 bytes on a character boundary.
+    #[schemars(
+        length(min = 4, max = 255),
+        regex(
+            pattern = r"^SSH-[^\u0000-\u001F\u007F-\u009F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]*$"
+        )
+    )]
+    pub client_version: String,
+    /// `true` when `client_version` was cut; omitted otherwise, never `false`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[schemars(schema_with = "true_or_omitted")]
+    pub client_version_truncated: bool,
+    /// HASSH: MD5 (a fingerprint, not a security hash) of the full, uncut `kex;enc_c2s;mac_c2s;comp_c2s` algorithm
+    /// lists, 32 lowercase hex. Present exactly when `stage` is `kexinit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 32, max = 32), regex(pattern = r"^[0-9a-f]{32}$"))]
+    pub hassh: Option<String>,
+    /// The `kex;enc_c2s;mac_c2s;comp_c2s` lists HASSH is computed over: printable ASCII, no spaces, at most 2048
+    /// bytes. Present exactly when `stage` is `kexinit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 2048), regex(pattern = r"^[!-~]+$"))]
+    pub hassh_algorithms: Option<String>,
+    /// `true` when `hassh_algorithms` was cut (`hassh` is still over the full lists); omitted otherwise.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[schemars(schema_with = "true_or_omitted")]
+    pub hassh_algorithms_truncated: bool,
+    /// The client's host key algorithm list: printable ASCII, no spaces, at most 1024 bytes. Optional; only when
+    /// `stage` is `kexinit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 1024), regex(pattern = r"^[!-~]+$"))]
+    pub server_host_key_algorithms: Option<String>,
+    /// `true` when `server_host_key_algorithms` was cut; omitted otherwise.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[schemars(schema_with = "true_or_omitted")]
+    pub server_host_key_algorithms_truncated: bool,
+}
+
+impl SshHandshake {
+    /// Check the agreed rev 1 rules.
+    pub fn check(&self) -> Result<(), EnvelopeError> {
+        let bad = |why| Err(EnvelopeError::InvalidSsh(why));
+        let v = &self.client_version;
+        if !v.starts_with("SSH-") || v.len() > MAX_SSH_CLIENT_VERSION_BYTES {
+            return bad("client_version must start with SSH- and be at most 255 bytes");
+        }
+        if v.chars().any(ssh_version_char_replaced) {
+            return bad("client_version contains a control or bidirectional character");
+        }
+        match self.stage {
+            SshStage::Version => {
+                if self.hassh.is_some()
+                    || self.hassh_algorithms.is_some()
+                    || self.server_host_key_algorithms.is_some()
+                {
+                    return bad(
+                        "hassh, hassh_algorithms and server_host_key_algorithms are only at stage kexinit",
+                    );
+                }
+            }
+            SshStage::Kexinit => {
+                let hex = |h: &str| {
+                    h.len() == 32 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                };
+                if !self.hassh.as_deref().is_some_and(hex) {
+                    return bad("stage kexinit needs hassh, 32 lowercase hex");
+                }
+                if !self
+                    .hassh_algorithms
+                    .as_deref()
+                    .is_some_and(|a| ssh_algorithms_ok(a, MAX_SSH_HASSH_ALGORITHMS_BYTES))
+                {
+                    return bad(
+                        "stage kexinit needs hassh_algorithms, printable ASCII without spaces, at most 2048 bytes",
+                    );
+                }
+                if let Some(a) = &self.server_host_key_algorithms
+                    && !ssh_algorithms_ok(a, MAX_SSH_HOST_KEY_ALGORITHMS_BYTES)
+                {
+                    return bad(
+                        "server_host_key_algorithms must be printable ASCII without spaces, at most 1024 bytes",
+                    );
+                }
+            }
+        }
+        if self.hassh_algorithms_truncated && self.hassh_algorithms.is_none() {
+            return bad("hassh_algorithms_truncated only beside hassh_algorithms");
+        }
+        if self.server_host_key_algorithms_truncated && self.server_host_key_algorithms.is_none() {
+            return bad(
+                "server_host_key_algorithms_truncated only beside server_host_key_algorithms",
+            );
+        }
+        Ok(())
+    }
+}
+
+/// SSH part of a session summary (#22, agreed rev 1). A closed member set; only for `sensor.decoy` `ssh`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub struct SshSummary {
+    /// Bytes of the client's key exchange packet the decoy read (complete or not), an integer from 1 to 2^32-1.
+    /// `data.ssh` is omitted when there were none (absent means 0; an explicit 0 is invalid).
+    #[schemars(range(min = 1, max = 4_294_967_295u32))]
+    pub kexinit_bytes: std::num::NonZeroU32,
 }
 
 fn true_or_omitted(_: &mut SchemaGenerator) -> Schema {
@@ -1594,6 +1798,7 @@ mod tests {
                     options_truncated: false,
                 }),
                 http: None,
+                ssh: None,
                 events_dropped_oversized: None,
             }),
         )

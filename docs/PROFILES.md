@@ -6,8 +6,8 @@ recorded in every event as `sensor.profile`.
 
 Rules:
 
-- **Explicit settings win.** `telnet.hostname`, `telnet.banner`, `http.server_header` and `http.title` override the
-  profile when set, including an explicitly empty banner.
+- **Explicit settings win.** `telnet.hostname`, `telnet.banner`, `http.server_header`, `http.title` and
+  `ssh.server_version` override the profile when set, including an explicitly empty banner.
 - **Custom personas.** A `profile` name that is not in the catalogue is recorded as configured and uses the default
   profile's text, unless the settings above are given. Existing configurations keep working unchanged.
 - **Generic only.** Profiles imitate a class of device, never a vendor or product, and contain no trademarks or
@@ -36,6 +36,20 @@ explicit `telnet.hostname` changes the prompt too. `generic-switch` does not sho
 | `generic-camera-web` | `WebServer` | `Network Camera` |
 | `generic-nas-web` | `HTTP Server` | `Storage Manager` |
 | `generic-printer-web` | `Embedded Web Server` | `Printer Status` |
+
+## SSH
+
+The SSH decoy (#22 phase 1) is off by default; see [EVENT_SCHEMA.md](EVENT_SCHEMA.md#sshhandshake).
+
+| Profile | Identification string |
+| --- | --- |
+| `generic-linux-server` (default) | `SSH-2.0-sshd` |
+| `generic-router` | `SSH-2.0-sshd_embedded` |
+| `generic-camera` | `SSH-2.0-ipcam_sshd` |
+
+An explicit `ssh.server_version` must be `SSH-2.0-<software version>[ <comments>]`: printable ASCII, at most 253
+bytes, with no spaces or minus signs in the software version (RFC 4253 section 4.2). Every profile offers the same
+algorithm lists.
 
 ## Fingerprinting
 
