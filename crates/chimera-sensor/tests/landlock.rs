@@ -26,17 +26,40 @@ fn child_main() {
     // A listener and a client opened *before* the restriction keep working; a new connection does not.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
+    // Made before the restriction, so they are outside the sandbox: a TCP port to bind afterwards, one to be refused,
+    // an abstract UNIX socket and a helper process (it ends when this process closes its stdin).
+    let free_port = || {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let (bind_port, other_port) = (free_port(), free_port());
+    let abstract_name = format!("chimera-test-{}", std::process::id());
+    let abstract_addr = {
+        use std::os::linux::net::SocketAddrExt;
+        std::os::unix::net::SocketAddr::from_abstract_name(abstract_name.as_bytes()).unwrap()
+    };
+    let _abstract_listener = std::os::unix::net::UnixListener::bind_addr(&abstract_addr).unwrap();
+    #[allow(clippy::zombie_processes)] // it ends when this process closes its stdin
+    let mut helper = Command::new("cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
     let plan = Plan {
         read_write: vec![rw.clone()],
         read_only: vec![ro.clone()],
+        bind_ports: vec![bind_port],
     };
-    match apply(LandlockMode::Auto, &plan).unwrap() {
-        Outcome::Enforced { abi } => println!("enforced abi={abi}"),
+    let scoped = match apply(LandlockMode::Auto, &plan).unwrap() {
+        Outcome::Enforced { abi, scoped, .. } => {
+            println!("enforced abi={abi} scoped={scoped}");
+            scoped
+        }
         other => {
             println!("{SKIP} {other:?}");
             return;
         }
-    }
+    };
 
     // Spool directory: create, append, read back, delete.
     let file = rw.join("events-2026-12-03.jsonl");
@@ -71,6 +94,37 @@ fn child_main() {
     // Outbound TCP is refused, to a listener that is right there on loopback.
     let err = TcpStream::connect(addr).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+    // Binding: only the planned port. Another port, and an ephemeral one, are refused.
+    let err = TcpListener::bind(("127.0.0.1", other_port)).unwrap_err();
+    assert_eq!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "bind: {err}"
+    );
+    let err = TcpListener::bind("127.0.0.1:0").unwrap_err();
+    assert_eq!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "bind 0: {err}"
+    );
+    let listener_on_plan = TcpListener::bind(("127.0.0.1", bind_port)).unwrap();
+    drop(listener_on_plan);
+    // On a kernel with the newer layers (ABI v6): an abstract UNIX socket made before the restriction, and a process
+    // started before it, are out of reach.
+    if scoped {
+        let err = std::os::unix::net::UnixStream::connect_addr(&abstract_addr).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "abstract socket: {err}"
+        );
+        let err = helper.kill().unwrap_err();
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "signal: {err}"
+        );
+    }
     // Accepting is not a connect: nothing about the listener changed.
     drop(listener);
     println!("child ok");
@@ -120,9 +174,10 @@ fn child_threads_main() {
     let plan = Plan {
         read_write: vec![dir.join("rw")],
         read_only: vec![dir.join("ro")],
+        bind_ports: Vec::new(),
     };
     match apply(LandlockMode::Auto, &plan).unwrap() {
-        Outcome::Enforced { abi } => println!("enforced abi={abi}"),
+        Outcome::Enforced { abi, .. } => println!("enforced abi={abi}"),
         other => {
             println!("{SKIP} {other:?}");
             return;

@@ -1,14 +1,28 @@
-# Build context for packaging/container/Dockerfile: sources only. Never send build output, local configuration,
-# keys, spools or sensor state to the builder.
-.git
-.github
+# Build context for packaging/container/Dockerfile: an allow-list. Only what the build needs is sent to the builder;
+# everything else (keys, configuration, spools, sensor state, logs, build output, history) never leaves the checkout.
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!clippy.toml
+!LICENSE
+!NOTICE
+!.cargo
+!crates
+!schemas
+!tools
+!chimera.example.toml
+!chimera-ship.example.toml
+
+# Even inside the allowed directories, never send these, wherever they are (the `**/` prefix matches at any depth).
 **/target
-fuzz
-spool
-state
-ship-state
-*.key
-chimera.toml
-chimera-ship.toml
-*.jsonl
+**/*.key
+**/*.pem
+**/.env
+**/chimera.toml
+**/chimera-ship.toml
+**/spool
+**/state
+**/ship-state
+**/*.jsonl
 !crates/chimera-event/tests/golden/*.jsonl

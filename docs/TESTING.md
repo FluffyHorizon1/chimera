@@ -7,6 +7,7 @@
 | Property tests | `crates/chimera-sensor/tests/properties.rs` (proptest): capture bounding and UTF-8 handling, the connection limiter, spool file naming and retention (#32) | Yes |
 | End-to-end binary test | `crates/chimera-sensor/tests/sensor_binary_e2e.rs`: runs the `chimera-sensor` binary and validates every event against the schema (#31) | Yes |
 | In-process confinement | `crates/chimera-sensor/tests/landlock.rs`: the Landlock restriction in a child process and with the real binary (#111); skips on a kernel without Landlock | Yes (Linux) |
+| SSH session limits | `crates/chimera-sensor/tests/ssh_limits.rs`: the per-session request cap and requests made before authentication, over a real SSH client | Yes |
 | Fuzzing | `fuzz/`, see [`FUZZING.md`](FUZZING.md) | Build only |
 | Coverage | `.github/workflows/coverage.yml`: `cargo llvm-cov` over the workspace tests (#33), with a 90% line floor | Yes, as a separate non-required workflow |
 | Load and soak | `crates/chimera-sensor/tests/load_soak.rs` (#34), below | No (ignored test, run by hand) |
@@ -41,6 +42,12 @@ CHIMERA_SOAK_SECS=7200 CHIMERA_SOAK_SAMPLE_SECS=60 CHIMERA_SOAK_SPOOL_BYTES=2684
 
 The test uses a sensor-wide limit of 64 sessions (8 per source, a burst of 50 connections and 600 per minute per source),
 the default per-source event budget, and a decoy limit of 32 sessions (4 per source).
+
+`ssh_load_and_soak_limits_hold` is the same idea for the SSH decoy, over a real SSH client: short sessions with one
+failed password attempt from several loopback sources, a decoy limit of 16 sessions (4 per source), and checks that
+concurrent sessions never exceed the limit, every started session ends, memory stays bounded and a session is admitted
+afterwards. It is smaller by default (20 seconds, 24 clients, 8 sources) and uses the same variables. Run it with
+`cargo test --release -p chimera-sensor --test load_soak ssh_ -- --ignored --nocapture`.
 
 While it runs it prints one CSV line per sample to standard error: elapsed seconds, resident memory in KiB (Linux
 only), spool bytes and files, events written, events dropped at the daily cap, completed logins and refused

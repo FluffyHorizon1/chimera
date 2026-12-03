@@ -39,7 +39,8 @@ The units in [`packaging/systemd`](../packaging/systemd) are the reference:
 `packaging/deb/build-deb.sh` builds `chimera_<version>_amd64.deb` from release binaries; the non-required
 `Packages` workflow builds it on every push to `main`, installs it in a clean Ubuntu 24.04 container
 (`packaging/deb/test-install.sh`) and keeps it as a workflow artefact. It is not published to any package
-repository. The package installs:
+repository. The separate non-required `Systemd units` workflow installs it on a GitHub-hosted Ubuntu runner (real
+systemd) and starts both hardened units (`packaging/deb/test-systemd.sh`). The package installs:
 
 | Path | Contents |
 | --- | --- |
@@ -62,7 +63,7 @@ the operator to delete.
 | `/etc/chimera/chimera.toml` | `root:chimera-sensor 0640` | Sensor |
 | `/etc/chimera/chimera-capture.key` | `chimera-sensor:chimera-sensor 0600` | Sensor only (it refuses a group-readable key) |
 | `/etc/chimera/chimera-ship.toml` | `root:chimera-ship 0640` | Shipper |
-| `/etc/chimera/ship/` (TLS client key and certificate, CA) | `chimera-ship`, key `0600` | Shipper only |
+| `/etc/chimera/ship/` (TLS client key and certificate, CA) | `chimera-ship`, key `0600` | Shipper only (it refuses a client key with any group or other permission bit on Unix) |
 | `/var/lib/chimera-sensor/state/` | `chimera-sensor`, `0750` | `sensor-id` (`0640`) is read by the shipper; `signing-key` stays `0600` |
 | `/var/lib/chimera-sensor/spool/` | `chimera-sensor`, `0750`, files `0640` | Read by the shipper |
 | `/var/lib/chimera-ship/` | `chimera-ship`, `0750`, cursor `0640` | Read by the sensor's retention |
@@ -153,8 +154,9 @@ life to:
 - **the spool directory** (`spool.dir`): read, create, append to and delete files;
 - **the shipper's state directory** (`spool.ship_state_dir`), read only, so retention can read the cursor;
 - **no other file system access**, and **no outbound TCP connections** (Landlock ABI v4, Linux 6.7 or later). The
-  decoys only ever accept connections, so this changes nothing in normal operation. Binding the listeners is not
-  restricted.
+  decoys only ever accept connections, so this changes nothing in normal operation;
+- **TCP `bind` only on the configured ports** (the `listen` ports of the enabled decoys and of `[metrics]`; ABI v4).
+  The listeners are bound after the restriction, so a port that is not configured cannot be opened later.
 
 The shipper (`chimera-ship`, its own `[sandbox] landlock` in `chimera-ship.toml`) restricts itself, once the sensor
 identity and the TLS material are loaded, to:
@@ -168,10 +170,28 @@ identity and the TLS material are loaded, to:
   `/etc/ld.so.cache`, the directory `/etc/resolv.conf` links to if it is outside `/etc`, and the library directories
   `/lib`, `/lib64`, `/usr/lib`, `/usr/lib64` for the name-service modules), and TCP port 53 for DNS over TCP;
 - **outbound TCP only to `siem.port`** (ABI v4). Landlock rules are per port, not per address; the shipper's own code
-  connects to `siem.host` only, and the host firewall rules above restrict the address.
+  connects to `siem.host` only, and the host firewall rules above restrict the address;
+- **TCP `bind` only on the `[metrics]` port**, when it is enabled (none otherwise).
 
 This is defence in depth on top of the hardened unit above, which stays the supported confinement. A compromised
 process cannot widen the restriction. The log line `landlock: confined ...` names the ABI level in use.
+
+Both programs also ask for the newer layers, best effort in every mode (`required` does not insist on them, because
+older kernels do not have them): on ABI v5 (Linux 6.10) ioctls on device files are refused, and on ABI v6 (Linux 6.12)
+the process cannot connect to an abstract UNIX socket created outside the sandbox or send signals to processes outside
+it. The log line says which of the two are in force (`device_ioctl_restricted`, `sockets_and_signals_scoped`).
+
+What Landlock does not cover, so the units, the host firewall and the container runtime still matter:
+
+- **Addresses.** TCP rules are per port. A host name in `siem.host` also opens TCP port 53 on any address (the shipper
+  logs a warning); an IP address in `siem.host` does not.
+- **UDP and other protocols.** Landlock's network rules cover TCP only (a host-name lookup uses UDP, which is why the
+  host firewall is the egress control).
+- **Pathname UNIX sockets.** Connecting to a socket file is not a file system right before ABI v9 (a newer kernel than
+  the rules here are written for). The hardened units restrict address families; a container needs its own seccomp
+  profile for this.
+- **What was open before the restriction**, such as the listening sockets, the standard streams and files already
+  opened, and the system calls themselves (seccomp is the unit's `SystemCallFilter`, not Landlock).
 
 `[sandbox] landlock` chooses what happens:
 
@@ -219,16 +239,22 @@ at `/var/lib/chimera-sensor` (`state/` and `spool/`); the configuration and capt
 ```sh
 docker run -d --name chimera-sensor --read-only --cap-drop ALL --security-opt no-new-privileges:true \
   -v /srv/chimera/etc:/etc/chimera:ro -v chimera-data:/var/lib/chimera-sensor \
-  -p 2323:2323 chimera
+  -p 127.0.0.1:2323:2323 chimera
 ```
 
 In `chimera.toml` set `state_dir = "/var/lib/chimera-sensor/state"`, `[spool] dir = "/var/lib/chimera-sensor/spool"`,
 and a decoy `listen = "0.0.0.0:<port>"` with `expose = true` (inside the container, a loopback listener can't be
-reached through a published port). Keep the container's ports at 1024 and above and map low ports on the host
-(`-p 23:2323`). Logs go to standard output (JSON Lines by default in the image). Landlock (`[sandbox] landlock =
-"auto"`) applies where the runtime's seccomp profile allows it, and otherwise logs a warning; `required` makes it
+reached through a published port). Keep the container's ports at 1024 and above. Logs go to standard output (JSON
+Lines by default in the image). Landlock (`[sandbox] landlock = "auto"`) applies where the runtime's seccomp profile allows it, and otherwise logs a warning; `required` makes it
 mandatory. To run `chimera-ship` from the same image, override the entrypoint:
 `--entrypoint /usr/local/bin/chimera-ship ... run --config /etc/chimera/chimera-ship.toml`.
+
+**Publish on loopback only.** Always give the host address in `-p` (`127.0.0.1:2323:2323`). `-p 2323:2323` publishes on
+every host interface, which is exposure to any network that can reach the host. Publishing beyond loopback needs the #49
+decision (see [OPERATIONS.md](OPERATIONS.md)). Docker adds its own forwarding rules, so a published port **bypasses
+host firewalls** such as ufw and the usual nftables input rules: a deny rule there does not stop it. Restrict published
+ports in the `DOCKER-USER` chain, or keep the publish address on loopback and forward from a host firewall you
+control. Do not publish a low port such as 23 directly either; it is the same exposure.
 
 ## Windows
 
