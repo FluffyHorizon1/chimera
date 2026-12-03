@@ -49,7 +49,7 @@ not in a public issue or pull request.
 - [ ] **(blocking)** `cargo audit` and `cargo deny` pass on the release candidate commit, with no new ignore entries
       that lack a written reason and an expiry.
 - [ ] Every new direct dependency since the last review was reviewed for network, process and file-system behaviour,
-      unsafe code and maintenance status, and the review is noted.
+      unsafe code and maintenance status, and the review is noted in [`docs/dependency-reviews/`](dependency-reviews/).
 - [ ] Every GitHub Action is pinned to a full commit SHA; base images are pinned by digest; downloaded tools are
       checksum-verified.
 - [ ] The release build is reproducible (the `Reproducible build` workflow passes on the candidate commit), and an
