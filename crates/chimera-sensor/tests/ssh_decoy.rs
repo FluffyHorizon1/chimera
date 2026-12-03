@@ -468,6 +468,72 @@ async fn password_attempts_are_recorded_refused_and_limited() {
     assert!(!common::json_lines(&events).contains("pässwörd"));
 }
 
+/// Nothing ever authenticates, so no session channel, command, shell or port forward exists. A client that opens
+/// one anyway (before or after failed attempts) is refused, and a forward to a loopback listener that this test
+/// owns never connects there.
+#[tokio::test]
+async fn no_channel_command_or_forward_is_ever_available() {
+    let canary = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    canary.set_nonblocking(true).unwrap();
+    let canary_port = canary.local_addr().unwrap().port();
+    let marker = std::env::temp_dir().join(format!("chimera-ssh-marker-{canary_port}"));
+    let _ = std::fs::remove_file(&marker);
+
+    let h = start(SshConfig {
+        max_attempts: 10,
+        ..fast()
+    })
+    .await;
+    let c = connect(h.addr).await;
+    // Before any authentication attempt.
+    assert!(
+        timeout(T, c.channel_open_session()).await.unwrap().is_err(),
+        "a session channel opened before authentication"
+    );
+    // The connection may have been dropped by now; the rest is best effort on a fresh connection.
+    let mut c = connect(h.addr).await;
+    let r = c
+        .authenticate_password(format!("$(touch {})", marker.display()), "x")
+        .await;
+    assert!(!r.unwrap().success());
+    for attempt in 0..2 {
+        let opened = timeout(
+            T,
+            c.channel_open_direct_tcpip("127.0.0.1", u32::from(canary_port), "127.0.0.1", 12345),
+        )
+        .await
+        .unwrap();
+        assert!(opened.is_err(), "attempt {attempt}: a forward opened");
+        let opened = timeout(T, c.channel_open_session()).await.unwrap();
+        assert!(
+            opened.is_err(),
+            "attempt {attempt}: a session channel opened"
+        );
+        // Whether the connection survives the refusal is up to the SSH library; a new one must not either.
+        c = connect(h.addr).await;
+        let r = c.authenticate_password("root", "http://127.0.0.1/x").await;
+        assert!(!r.unwrap().success());
+    }
+    drop(c);
+    // Keyboard-interactive and publickey leave the decoy without a channel as well.
+    let mut c = connect(h.addr).await;
+    let r = c.authenticate_none("root").await.unwrap();
+    assert!(!r.success());
+    assert!(timeout(T, c.channel_open_session()).await.unwrap().is_err());
+    drop(c);
+    let events = h.stop().await;
+    for e in &events {
+        if let EventBody::AuthAttempt(a) = &e.body {
+            assert!(!a.success);
+        }
+    }
+    assert!(
+        matches!(canary.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "the decoy connected to a host named by the client"
+    );
+    assert!(!marker.exists(), "client input was executed");
+}
+
 #[tokio::test]
 async fn keyboard_interactive_rounds_capture_the_first_response_and_share_the_budget() {
     let mut h = start(SshConfig {
