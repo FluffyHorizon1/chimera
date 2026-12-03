@@ -36,7 +36,7 @@ are binding on every decoy:
 | **Captures are inert.** | Payloads are stored as escaped JSON strings, base64 and SHA-256. Nothing reads a captured payload back to act on it, and spool files are created without execute permission. |
 | **Safe logs.** | Operator logs print attacker strings with `Debug` escaping, so control characters cannot forge log lines or terminal escapes. |
 | **Safe defaults.** | Decoys bind to loopback unless a listener sets `expose = true`. A non-loopback listen logs a `DECOY EXPOSED` warning at startup. The default `environment` is `lab`. |
-| **Signing keys stay on the host.** | The per-sensor signing key lives in the sensor state directory, next to the persisted identity. Protect that directory: a copy of it copies the key. A full threat model is tracked in #36; platform permission hardening for the state directory is **Done (#80, PR #116)**. |
+| **Signing keys stay on the host.** | The per-sensor signing key lives in the sensor state directory, next to the persisted identity. Protect that directory: a copy of it copies the key. A full threat model is in [THREAT_MODEL.md](THREAT_MODEL.md) (#36); platform permission hardening for the state directory is **Done (#80, PR #116)**. |
 | **No real credentials.** Decoy personas, banners and planted material are synthetic. | Policy and checks are in [CONTRIBUTING.md, Synthetic data only](../CONTRIBUTING.md#synthetic-data-only). The sensor refuses persona text that looks like a real credential at start-up. |
 
 Interaction level: this phase builds **low-interaction** decoys only. They capture the handshake, banners, credentials
@@ -256,7 +256,7 @@ credential taken from a breach list. Chimera's handling:
   - Spool files are owner-only (0600 on Unix).
   - The signing key and sensor identity live in the state directory; that directory needs the same care as the
     spool (owner-only on Unix; permission hardening **Done (#80 and #21, PR #116)**). A copied state directory copies the key,
-    so each sensor must have its own. The written threat model is #36.
+    so each sensor must have its own. The written threat model is [THREAT_MODEL.md](THREAT_MODEL.md) (#36).
   - Transport to the collector uses mTLS (phase 2).
   - Real captures are never committed to this repository or used in tests.
 - **Rights and transparency.**
