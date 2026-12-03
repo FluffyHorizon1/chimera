@@ -5,7 +5,10 @@ Both binaries keep counters (#25). Operators can read them in three ways:
 - **A local endpoint** (`[metrics] listen`): Prometheus text format 0.0.4 at `GET /metrics` (`HEAD` too). Off by
   default. It must be a loopback address unless `[metrics] expose = true`, the same explicit opt-in as the decoys
   (#15). An exposed endpoint is named in a warning at startup (and, for the sensor, by `check-config`). It answers one scrape at a time,
-  reads at most 8 KiB of request with a 5 s timeout, and serves no other path.
+  reads at most 8 KiB of request with a 5 s timeout, and serves no other path than `/metrics` and `/healthz`.
+- **Liveness** (#27): `GET /healthz` (`HEAD` too) on the same endpoint answers `200` with the body `ok` while the
+  process is running. It carries no state and is meant for a local supervisor or container health check. It is not a
+  readiness check: decoys log `decoy listening` once they accept connections.
 - **Periodic logs** (`[metrics] log_interval_secs`, 10 to 86400, 0 = off, the default): one `info` line with target
   `chimera::metrics` and a `metrics` field holding every non-zero sample (`name{label="v"}=value`).
 - **Shutdown totals**: the sensor logs its counters when it stops, as before; the shipper logs them once more

@@ -6,6 +6,7 @@ All notable changes to this project are recorded here.
 
 ### Added
 
+- `GET /healthz` liveness check on the metrics endpoint of the sensor and the shipper (#27). See `docs/METRICS.md`.
 - `docs/CONFIG.md`: every sensor and shipper setting with its default and allowed values (#28).
 - Shipper backlog gauges `chimera_ship_backlog_bytes` and `chimera_ship_backlog_files`: spool data after the
   committed cursor, on the metrics endpoint and in the periodic metrics logs (#130). See `docs/METRICS.md`.
