@@ -125,7 +125,7 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 [ "$found" = 1 ] || fail "no auth.attempt reached the spool"
-[ "$(stat -c %U /var/lib/chimera-sensor/spool)" = chimera-sensor ] || fail "the spool is not owned by chimera-sensor"
+[ "$(sudo stat -c %U /var/lib/chimera-sensor/spool)" = chimera-sensor ] || fail "the spool is not owned by chimera-sensor"
 systemctl is-active --quiet "$sensor_unit" || fail "$sensor_unit is no longer running"
 
 echo "::group::systemd-analyze security (informational)"
