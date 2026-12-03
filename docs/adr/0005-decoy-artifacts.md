@@ -8,7 +8,7 @@
 
 `docs/EVENT_SCHEMA.md` defers `artifacts`: download URLs, uploaded payload metadata and similar material that only
 becomes relevant once a decoy accepts commands or uploads. Today every decoy is low-interaction. Telnet and HTTP
-never grant access, and the planned SSH decoy (#22) is auth-only. Captures are inert and bounded inside events: the
+never grant access, and the SSH decoy (#22, delivered, off by default) is auth-only. Captures are inert and bounded inside events: the
 raw input of a session is kept only as a keyed hash and a length under the default `hmac_sha256` capture mode
 (#24), HTTP bodies and cookies are never stored, and decoys never fetch attacker-supplied URLs (#18). The command
 event kind (#103) brings the first data that looks like an artifact: commands that bots send blind, often with a
@@ -58,13 +58,23 @@ Rules for every artifact that is recorded:
   query and fragment are dropped; the operator can turn command capture off. The approved data-protection rules
   (#39) apply as for every captured field.
 
+### Standing constraint on uploads
+
+Until a later ADR says otherwise, **any decoy that accepts uploads records the hash and the length only, and never
+stores the bytes**: no uploaded file, payload or archive is written to disk, held in memory beyond the hashing,
+executed, interpreted or fetched. The hash is a keyed hash or a plain digest chosen in that later ADR, and it
+follows the same bounds, retention and data-protection rules as every other artifact in this record. No decoy
+accepts uploads today, so this is a constraint on future work, not a behaviour change. Storing the bytes would be
+option 3 and needs a new ADR, a DPIA update (#39) and owner approval.
+
 ## Consequences
 
-- #103 adds the `command.attempt` kind with the bounds above, PROVISIONAL until the SIEM agrees its fields and
-  mapping. Its fields are documented in `docs/EVENT_SCHEMA.md` and the JSON Schema.
+- #103 added the `command.attempt` kind with the bounds above. The SIEM agreed its fields and mapping as field rev 1
+  and it is delivered, off by default (`telnet.command_events = false`). Its fields are documented in
+  `docs/EVENT_SCHEMA.md`, `docs/SIEM_MAPPING.md` and the JSON Schema.
 - No new storage, dependency, network access or `unsafe` code.
 - Tests must show that recorded URLs are never fetched (the existing no-outbound tests, #18) and that the bounds
   hold.
-- The SSH decoy (#22) stays auth-only: no channels, so no commands or uploads over SSH. If a later decoy accepts
+- The SSH decoy (#22, phases 1 and 2 delivered) stays auth-only: no channels, so no commands or uploads over SSH. If a later decoy accepts
   commands or uploads, this ADR is revisited first.
 - Operator documentation (DEPLOYMENT.md) describes what is stored and for how long.

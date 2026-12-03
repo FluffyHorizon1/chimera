@@ -6,6 +6,7 @@ All notable changes to this project are recorded here. Crate semver and how sche
 
 ### Added
 
+- Docs refresh: ADR 0005 (still proposed) no longer calls `command.attempt` provisional or SSH planned, and records the standing constraint that an upload-accepting decoy records hash and length only; `docs/THREAT_MODEL.md` reflects shipper Landlock, the heartbeat and SSH phase 2 as delivered; `docs/OPERATIONS.md` and `docs/SIEM_MAPPING.md` say recorded URLs are never fetched, including by automated enrichment.
 - ADR index and template (#41): `docs/adr/README.md` lists each architecture decision record with its status, and `docs/adr/TEMPLATE.md` is the starting point for a new one.
 - Versioning policy (#47): `docs/VERSIONING.md` records crate semver while `0.x`, how schema changes map to a new kind or to `chimera.event/2` (there is no field revision on the wire), and the per-feature `FIELD_REV` switches.
 - Operator documentation (#35): `docs/OPERATIONS.md` is the deployment guide, a configuration reference that points at `docs/CONFIG.md`, and a runbook for the stale-key procedure, retention, shipper backlog metrics, heartbeat and silence alerts, and Landlock `auto` vs `required`. Loopback-only defaults stay prominent; internet exposure and the first pilot need the #49 gate.
