@@ -29,6 +29,7 @@ limits (below) stop one noisy peer from dominating the event queue or the daily 
 - Operator guide (lab deploy, configuration pointer, runbook): [`docs/OPERATIONS.md`](docs/OPERATIONS.md)
 - Event format: [`docs/EVENT_SCHEMA.md`](docs/EVENT_SCHEMA.md)
 - Versioning (crate semver and schema): [`docs/VERSIONING.md`](docs/VERSIONING.md)
+- Architecture decision records: [`docs/adr/README.md`](docs/adr/README.md)
 - Shipping to the SIEM: [`docs/SHIPPING.md`](docs/SHIPPING.md); crate layout: [`docs/adr/0001-crate-layout.md`](docs/adr/0001-crate-layout.md)
 - Runtime metrics and the `sensor.health` event: [`docs/METRICS.md`](docs/METRICS.md)
 - Fuzzing the parsers: [`docs/FUZZING.md`](docs/FUZZING.md)
