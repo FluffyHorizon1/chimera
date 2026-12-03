@@ -6,9 +6,13 @@ All notable changes to this project are recorded here.
 
 ### Added
 
+- `SECURITY.md`: vulnerability reports go through GitHub private reporting only; the latest 0.x pre-release and `main` are supported (#38).
+- `docs/THREAT_MODEL.md`: a STRIDE-style threat model for the sensor, spool, shipper and SIEM path, with the control for each threat linked to code, configuration or documentation (#36).
 - Load and soak test for session and event limits (`crates/chimera-sensor/tests/load_soak.rs`, `#[ignore]` so required CI stays fast) and `docs/TESTING.md` (#34).
 - A non-required `Coverage` workflow (#33): `cargo llvm-cov` over the workspace tests, with the summary in the job summary and the LCOV file as an artefact. The job fails below 90% workspace line coverage (agreed floor); it is not a required check.
 - In-process Landlock confinement of the shipper on Linux (#111 part 2, ADR 0003): its state directory read-write, the spool read-only, the TLS files (with a CRL) and the resolver's files (with a host name) read-only, and outbound TCP only to the SIEM port. `[sandbox] landlock` in `chimera-ship.toml`, `auto` by default. Both binaries apply Landlock on the main thread before the async runtime starts, so the restriction covers every thread. See `docs/DEPLOYMENT.md`.
+- End-to-end test of the `chimera-sensor` binary: start, connect, and check spool output against the JSON Schema (#31).
+- Property tests for capture, limits and spool retention (#32).
 - In-process Landlock confinement of the sensor on Linux (#111, ADR 0003): after start-up it can use only its spool directory (and read the shipper's state directory) and cannot make outbound TCP connections (ABI v4). `[sandbox] landlock = "auto" | "off" | "required"`, `auto` by default with a warning where the kernel lacks Landlock. Adds the `landlock` crate on Linux. See `docs/DEPLOYMENT.md`.
 - `GET /healthz` liveness check on the metrics endpoint of the sensor and the shipper (#27). See `docs/METRICS.md`.
 - `docs/CONFIG.md`: every sensor and shipper setting with its default and allowed values (#28).
@@ -27,6 +31,9 @@ All notable changes to this project are recorded here.
 
 ### Changed
 
+- `cargo-deny` and `cargo-audit` check only the shipped targets (#162).
+- Docs record the agreed SIEM ingest order (schema check before signature verification), the future-only timestamp clamp, how a saturated u32 counter is displayed, and the wording "fields outside supported revs" (#163).
+- The `source_limits` flood test has its own timeout so it stays stable under load (#142, PR #164).
 - Configuration (#28): upper bounds for `spool.retention_days`, `spool.unshipped_max_days` (3650),
   `spool.max_daily_bytes` (1 TiB), `spool.max_total_bytes` (16 TiB), the shipper's `poll_interval_ms`, timeouts and
   `backoff_max_ms`; a decoy's `max_sessions_per_source` may not exceed its `max_sessions`; `spool.dir` may not be
