@@ -289,7 +289,7 @@ fn without_oci_digests(line: &str) -> String {
             let hex = &bytes[i + 7..i + 7 + 64];
             if hex
                 .iter()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F'))
+                .all(u8::is_ascii_hexdigit)
             {
                 i += 7 + 64;
                 continue;
