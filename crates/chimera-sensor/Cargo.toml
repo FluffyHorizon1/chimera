@@ -33,6 +33,10 @@ time = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", default-features = false, features = ["std", "process"] }
 
+# In-process Landlock confinement (#111, ADR 0003). Linux only; it has no network code.
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"
+
 [dev-dependencies]
 boon = { workspace = true }
 proptest = { workspace = true }

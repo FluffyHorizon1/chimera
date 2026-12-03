@@ -26,6 +26,7 @@ pub mod persona;
 pub mod privilege;
 pub mod profiles;
 pub mod redact;
+pub mod sandbox;
 pub mod server;
 pub mod signing;
 pub mod sink;
