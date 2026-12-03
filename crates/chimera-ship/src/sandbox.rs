@@ -126,6 +126,15 @@ pub const RESOLVER_FILES: &[&str] = &[
 /// Library directories (read-only) for the name-service modules the C library loads on its first lookup.
 pub const RESOLVER_LIB_DIRS: &[&str] = &["/lib", "/lib64", "/usr/lib", "/usr/lib64"];
 
+/// The `Seccomp:` mode (0 off, 1 strict, 2 filter) from the text of `/proc/self/status`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn seccomp_mode(status: &str) -> Option<u8> {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("Seccomp:"))
+        .and_then(|v| v.trim().parse().ok())
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use anyhow::{Context, Result};
@@ -209,8 +218,20 @@ mod imp {
                 });
             }
             LandlockStatus::NotImplemented => {
+                // The probe reports "not implemented" for a refused call as well as for a missing one. A process
+                // under a seccomp filter (a systemd `SystemCallFilter=`, a container profile) is the usual refuser.
+                let filtered = std::fs::read_to_string("/proc/self/status")
+                    .ok()
+                    .and_then(|t| super::seccomp_mode(&t))
+                    == Some(2);
                 return Ok(Outcome::Unavailable {
-                    reason: "this kernel has no Landlock".into(),
+                    reason: if filtered {
+                        "Landlock is unavailable: this kernel has no Landlock, or the seccomp filter on this process \
+                         refuses the landlock_* system calls (with systemd, allow `SystemCallFilter=@sandbox`)"
+                            .into()
+                    } else {
+                        "this kernel has no Landlock".into()
+                    },
                 });
             }
         };
@@ -245,6 +266,16 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_seccomp_mode_from_proc_status() {
+        assert_eq!(
+            seccomp_mode("Name:\tx\nSeccomp:\t2\nSeccomp_filters:\t1\n"),
+            Some(2)
+        );
+        assert_eq!(seccomp_mode("Seccomp:\t0\n"), Some(0));
+        assert_eq!(seccomp_mode("Name:\tx\n"), None);
+    }
 
     #[test]
     fn off_does_nothing() {

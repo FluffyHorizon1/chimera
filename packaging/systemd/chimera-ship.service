@@ -60,6 +60,10 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
+# The program confines itself with Landlock after start-up (docs/DEPLOYMENT.md). @system-service does not
+# include the landlock_* calls (they are in @sandbox); without them they fail with EPERM and the program
+# runs unconfined by Landlock. This layer stacks with the filter.
+SystemCallFilter=@sandbox
 SystemCallFilter=~@privileged @resources @mount @debug @cpu-emulation @obsolete @raw-io @reboot @swap @clock @module
 SystemCallErrorNumber=EPERM
 
