@@ -400,7 +400,7 @@ fn detail(event: &Event) -> String {
             d.insert("duration_ms".into(), e.duration_ms.into());
             d.insert("bytes_in".into(), e.bytes_in.into());
             d.insert("auth_attempts".into(), e.auth_attempts.into());
-            if let Some(ssh) = e.ssh {
+            if let Some(ssh) = &e.ssh {
                 d.insert("kexinit_bytes".into(), ssh.kexinit_bytes.get().into());
             }
             if let Some(n) = e.events_dropped_oversized {

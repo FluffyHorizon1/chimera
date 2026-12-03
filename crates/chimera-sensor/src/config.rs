@@ -622,9 +622,9 @@ impl CaptureConfig {
     }
 }
 
-/// `[ssh]`: the SSH decoy, phase 1 (#22, agreed with the SIEM as `ssh.handshake` rev 1). It reads the client's
-/// clear-text identification string and key exchange offer, sends its own, and closes: no SSH cryptography, no key
-/// exchange, no credentials. Runs only when the table is present (off by default).
+/// `[ssh]`: the SSH decoy (#22): `ssh.handshake` (phase 1) and, after the key exchange, every password and
+/// keyboard-interactive attempt as `auth.attempt` and publickey offers in `session.end` (phase 2, agreed with the
+/// SIEM). Nothing ever authenticates. Runs only when the table is present (off by default).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct SshConfig {
@@ -643,8 +643,13 @@ pub struct SshConfig {
     pub session_timeout_secs: u64,
     pub max_sessions: usize,
     pub max_sessions_per_source: usize,
-    /// Most bytes read from one connection (the identification line and the key exchange offer).
+    /// Most bytes read from one connection (everything the client sends, encrypted or not).
     pub max_session_bytes: u64,
+    /// Credential attempts per connection (password requests and keyboard-interactive rounds together), 1..=10;
+    /// then the session ends with `max_attempts` (#22 phase 2).
+    pub max_attempts: u32,
+    /// Every refused authentication request takes this long, in milliseconds (at most 10000).
+    pub failure_delay_ms: u64,
 }
 
 impl Default for SshConfig {
@@ -659,6 +664,8 @@ impl Default for SshConfig {
             max_sessions: 256,
             max_sessions_per_source: 4,
             max_session_bytes: 64 * 1024,
+            max_attempts: 3,
+            failure_delay_ms: 1000,
         }
     }
 }
@@ -681,8 +688,20 @@ impl SshConfig {
         Duration::from_secs(self.session_timeout_secs)
     }
 
+    pub fn failure_delay(&self) -> Duration {
+        Duration::from_millis(self.failure_delay_ms)
+    }
+
     pub fn validate(&self) -> Result<()> {
         bind::check_listener("ssh", self.listen, self.expose)?;
+        ensure!(
+            (1..=10).contains(&self.max_attempts),
+            "ssh.max_attempts must be 1..=10"
+        );
+        ensure!(
+            self.failure_delay_ms <= 10_000,
+            "ssh.failure_delay_ms must be at most 10000"
+        );
         check_profile("ssh", &self.profile)?;
         ensure!(
             (256..=1024 * 1024).contains(&self.max_session_bytes),

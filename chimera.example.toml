@@ -139,9 +139,11 @@ max_body_bytes = 8192
 max_session_bytes = 65536
 failure_delay_ms = 500
 
-# SSH decoy, phase 1 (#22): records the client's identification string and HASSH fingerprint, then closes. No
-# SSH cryptography, no key exchange, no credentials. OFF by default: keep it off until the SIEM supports
-# ssh.handshake (docs/SIEM_MAPPING.md). To turn it on, uncomment the table below.
+# SSH decoy (#22): records the client's identification string and HASSH fingerprint (ssh.handshake), then, after the
+# key exchange, every password and keyboard-interactive attempt (auth.attempt, captured like the other decoys) and
+# the publickey offers (in session.end). Nothing ever authenticates. Its host key is created in the state directory
+# on first start. OFF by default: keep it off until the SIEM supports it (docs/SIEM_MAPPING.md). To turn it on,
+# uncomment the table below.
 # [ssh]
 # listen = "127.0.0.1:2222"
 # Built-in profiles (docs/PROFILES.md): generic-linux-server (default), generic-router, generic-camera.
@@ -152,6 +154,8 @@ failure_delay_ms = 500
 # max_sessions = 256
 # max_sessions_per_source = 4
 # max_session_bytes = 65536
+# max_attempts = 3
+# failure_delay_ms = 1000
 
 # Local runtime metrics (#25, docs/METRICS.md). Off by default. Counters only: no event content or addresses.
 [metrics]

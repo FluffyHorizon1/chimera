@@ -321,7 +321,7 @@ connection that triggered the report.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `attempt` | integer ≥ 1 | Attempt number within the session |
-| `method` | string | `"telnet_login"`, `"http_form"` (form or query fields) or `"http_basic"` (`Authorization: Basic`) |
+| `method` | string | `"telnet_login"`, `"http_form"` (form or query fields), `"http_basic"` (`Authorization: Basic`), `"ssh_password"` (SSH "password" method) or `"ssh_keyboard_interactive"` (one SSH keyboard-interactive round: exactly one prompt, the first response captured, any others ignored). The two SSH values come only from `sensor.decoy` `ssh` (#22 phase 2; agreed as additive values, no wire revision). |
 | `username` | CapturedText | As typed |
 | `password.mode` | `"hmac_sha256"` \| `"none"` \| `"plain"` \| `"sha256"` | Set by sensor configuration; see below |
 | `password.length` | integer | Length in **bytes** (not characters) as received, before truncation. Present in every mode. |
@@ -396,7 +396,10 @@ raises the alert for the attempt (SecureSeaHorseSIEM#28).
 | `telnet.options` | array of `{command, option}` | Negotiations the client sent, in order. `command` is one of `will`, `wont`, `do`, `dont` or `sb`; `option` is the code (0–255). At most 64 entries. |
 | `telnet.options_truncated` | `true`, optional | The client sent more than 64 negotiations |
 | `http.requests` | integer | HTTP sessions only: complete requests answered |
-| `ssh.kexinit_bytes` | integer, optional | **Agreed, rev 1** (#22 phase 1). SSH decoy sessions only (`sensor.decoy` `ssh`): `ssh` is a closed object with this one member, the bytes of the client's key exchange packet the decoy read (complete or not), a JSON integer from 1 to 2^32−1. `ssh` is omitted when there were none (absent means 0; an explicit 0 fails parse). Any other decoy with `ssh` fails parse. Current SIEM ingest rejects this member until its `ssh.handshake` support ships, which is why the SSH decoy is off by default. |
+| `ssh.kexinit_bytes` | integer, optional | **Agreed, rev 1** (#22 phase 1), kept in rev 2. SSH decoy sessions only (`sensor.decoy` `ssh`): `ssh` is a closed object; this member is the bytes of the client's key exchange packet the decoy read (complete or not), a JSON integer from 1 to 2^32−1, and is required in it. `ssh` is omitted when there were none (absent means 0; an explicit 0 fails parse). Any other decoy with `ssh` fails parse. Current SIEM ingest rejects this member until its SSH support ships, which is why the SSH decoy is off by default. |
+| `ssh.publickey_offers` | integer, optional | **Agreed, rev 2** (#22 phase 2). "publickey" authentication requests in the session (offers, with or without a signature), a JSON integer from 1 to 2^32−1, saturating. Absent means 0. A publickey offer is never an `auth.attempt`, never succeeds and never raises severity. |
+| `ssh.publickey_sha256` | array of strings, optional | **Agreed, rev 2.** The distinct offered keys: each the lowercase hex SHA-256 (64 characters) of the raw public key blob as sent, sorted, at most 8 (the first 8 distinct keys seen). Only beside `publickey_offers`. Public keys, not secrets: for grouping campaigns that reuse a key. |
+| `ssh.publickey_sha256_truncated` | `true`, optional | **Agreed, rev 2.** More distinct keys were offered than `publickey_sha256` holds. Never `false`; only beside a full (8-key) `publickey_sha256`. |
 | `events_dropped_oversized` | integer, optional | **Agreed for 0.1.0, field rev 1** (#86, PR #121). A sensor-health signal, not a security one. An informational counter: indexed, shown in detail only when non-zero, and never used to change severity or to feed correlation, alerts or response. Valid only on `session.end`, as a JSON integer from 1 to 2^32−1. Absent means 0. An explicit 0, a negative, a float, a string or an out-of-range value fails strict parse and is not coerced. Counts events of this session the sensor dropped because their signed line exceeded the 64 KiB per-event limit (#71); dropped whole, never truncated. Omitted when 0. Set by the spool writer and covered by the signature. Drops that cannot be reported here — the `session.end` itself was dropped, too many sessions had unreported drops at once, or the session never emitted `session.end` (for example a crash or a killed connection) — are only counted on the sensor (`oversized_unreported`). The sensor-wide `sensor.health` event (**agreed, counter set field rev 1**; #123, PRs #128 and #131) reports those as `events_dropped_oversized_unreported`. Additive within `chimera.event/1`: readers that ignore unknown members are unaffected. |
 
 ### `http.request`
@@ -488,14 +491,27 @@ The SIEM mapping is in [SIEM_MAPPING.md](SIEM_MAPPING.md#commandattempt).
 **Agreed with the SIEM (#22 phase 1), rev 1** (`SSH_HANDSHAKE_FIELD_REV` in `chimera-event`, and `field_rev` in
 `schemas/siem-mapping.v1.json`). The revision is not on the wire: an incompatible change needs a new kind or a new
 schema version. Only the SSH decoy (`sensor.decoy` `ssh`) emits it, and that decoy is **off by default** (it runs
-only when an `[ssh]` table is configured). Phase 1 uses no SSH cryptography library: the decoy sends its
-identification string and key exchange offer, reads the client's (both are clear text before any key exchange),
-and closes with `session.end` reason `protocol_error` once the client's offer is in (it never continues the key
-exchange), so it never receives credentials.
+only when an `[ssh]` table is configured). The client's identification string and key exchange offer are clear text
+before any key exchange; the decoy decodes them from the stream as they arrive.
 
-At most one per session, emitted when the session ends, before `session.end`, and only if the client sent a
-complete line starting `SSH-`. A client that sends anything else (an HTTP request, a TLS hello, a bare word) gets
-no `ssh.handshake`, and its session ends with `protocol_error`.
+Phase 2 (#22, agreed with the SIEM): the decoy then completes the key exchange (with its own Ed25519 host key, kept
+in the sensor's state directory) and takes part in SSH authentication, where every request is refused:
+
+- each "password" request is one `auth.attempt` with `method` `ssh_password`;
+- each keyboard-interactive round (the decoy sends exactly one prompt) is one `auth.attempt` with `method`
+  `ssh_keyboard_interactive`, over the **first** response only; further responses are ignored and not recorded;
+- both are captured exactly like the other decoys' passwords (same mode, same key and `key_id`, over the exact bytes
+  received), so cross-decoy reuse and the suppression list work unchanged; `attempt` counts both together, up to
+  `ssh.max_attempts` (1–10, default 3), then the session ends with `max_attempts`;
+- "publickey" offers are counted in `session.end` `ssh.publickey_offers`, with up to 8 key fingerprints (rev 2);
+- `session.end` `raw_input` is always empty for SSH (`captured_bytes` 0, no hash; `total_bytes` counts the bytes
+  received): the stream is encrypted and, decrypted, carries passwords.
+
+Order per session: `session.start`, `ssh.handshake` (at most one), `auth.attempt` ×N, `session.end`.
+
+At most one `ssh.handshake` per session, emitted once the client's offer is in (or, at the latest, before
+`session.end`), and only if the client sent a complete line starting `SSH-`. A client that sends anything else (an
+HTTP request, a TLS hello, a bare word) gets no `ssh.handshake`.
 
 `data` is a closed member set:
 
