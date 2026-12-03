@@ -153,8 +153,9 @@ life to:
 - **the spool directory** (`spool.dir`): read, create, append to and delete files;
 - **the shipper's state directory** (`spool.ship_state_dir`), read only, so retention can read the cursor;
 - **no other file system access**, and **no outbound TCP connections** (Landlock ABI v4, Linux 6.7 or later). The
-  decoys only ever accept connections, so this changes nothing in normal operation. Binding the listeners is not
-  restricted.
+  decoys only ever accept connections, so this changes nothing in normal operation;
+- **TCP `bind` only on the configured ports** (the `listen` ports of the enabled decoys and of `[metrics]`; ABI v4).
+  The listeners are bound after the restriction, so a port that is not configured cannot be opened later.
 
 The shipper (`chimera-ship`, its own `[sandbox] landlock` in `chimera-ship.toml`) restricts itself, once the sensor
 identity and the TLS material are loaded, to:
@@ -168,10 +169,28 @@ identity and the TLS material are loaded, to:
   `/etc/ld.so.cache`, the directory `/etc/resolv.conf` links to if it is outside `/etc`, and the library directories
   `/lib`, `/lib64`, `/usr/lib`, `/usr/lib64` for the name-service modules), and TCP port 53 for DNS over TCP;
 - **outbound TCP only to `siem.port`** (ABI v4). Landlock rules are per port, not per address; the shipper's own code
-  connects to `siem.host` only, and the host firewall rules above restrict the address.
+  connects to `siem.host` only, and the host firewall rules above restrict the address;
+- **TCP `bind` only on the `[metrics]` port**, when it is enabled (none otherwise).
 
 This is defence in depth on top of the hardened unit above, which stays the supported confinement. A compromised
 process cannot widen the restriction. The log line `landlock: confined ...` names the ABI level in use.
+
+Both programs also ask for the newer layers, best effort in every mode (`required` does not insist on them, because
+older kernels do not have them): on ABI v5 (Linux 6.10) ioctls on device files are refused, and on ABI v6 (Linux 6.12)
+the process cannot connect to an abstract UNIX socket created outside the sandbox or send signals to processes outside
+it. The log line says which of the two are in force (`device_ioctl_restricted`, `sockets_and_signals_scoped`).
+
+What Landlock does not cover, so the units, the host firewall and the container runtime still matter:
+
+- **Addresses.** TCP rules are per port. A host name in `siem.host` also opens TCP port 53 on any address (the shipper
+  logs a warning); an IP address in `siem.host` does not.
+- **UDP and other protocols.** Landlock's network rules cover TCP only (a host-name lookup uses UDP, which is why the
+  host firewall is the egress control).
+- **Pathname UNIX sockets.** Connecting to a socket file is not a file system right before ABI v9 (a newer kernel than
+  the rules here are written for). The hardened units restrict address families; a container needs its own seccomp
+  profile for this.
+- **What was open before the restriction**, such as the listening sockets, the standard streams and files already
+  opened, and the system calls themselves (seccomp is the unit's `SystemCallFilter`, not Landlock).
 
 `[sandbox] landlock` chooses what happens:
 

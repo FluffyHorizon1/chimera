@@ -49,6 +49,7 @@ All notable changes to this project are recorded here. Crate semver and how sche
 
 ### Changed
 
+- Landlock (sensor and shipper): TCP `bind` is limited to the configured listen and metrics ports, and, where the kernel supports them (best effort, never required), device ioctls and abstract UNIX sockets and signals outside the sandbox are refused. The shipper warns when a host name in `siem.host` opens TCP port 53. `docs/DEPLOYMENT.md` lists what Landlock does not cover.
 - `cargo-deny` and `cargo-audit` check only the shipped targets (#162).
 - Docs record the agreed SIEM ingest order (schema check before signature verification), the future-only timestamp clamp, how a saturated u32 counter is displayed, and the wording "fields outside supported revs" (#163).
 - The `source_limits` flood test has its own timeout so it stays stable under load (#142, PR #164).
