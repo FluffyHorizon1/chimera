@@ -477,11 +477,10 @@ fn passwords_and_usernames_that_are_not_commands_make_no_body() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Cases tracked privately; run with `--ignored` once the work is done.
+// Further URL extraction and reader cases.
 // ---------------------------------------------------------------------------------------------------------------
 
 #[test]
-#[ignore = "tracked privately"]
 fn only_listed_schemes_are_recorded_for_unlisted_prefixes() {
     for line in [
         "wget sftp://192.0.2.1/a",
@@ -493,7 +492,6 @@ fn only_listed_schemes_are_recorded_for_unlisted_prefixes() {
 }
 
 #[test]
-#[ignore = "tracked privately"]
 fn userinfo_is_stripped_whatever_it_contains() {
     for userinfo in ["u;p", "u|p", "u&p", "u'p", "u(p", "u p", "u:p\u{a0}q"] {
         let line = format!("wget http://{userinfo}@192.0.2.1/a");

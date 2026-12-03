@@ -676,3 +676,34 @@ async fn profiles_select_title_and_server_header_and_explicit_settings_win() {
     assert!(!reply.contains("Printer Status"));
     h.stop().await;
 }
+
+/// #125: the suppression list built from a password contains the HMAC a real HTTP form login carries, with the
+/// password sent `%XX`- and `+`-encoded (the list holds the decoded bytes the decoy hashes).
+#[tokio::test]
+async fn suppression_list_contains_the_hmac_of_an_http_form_login() {
+    let h = start(fast(), keyed()).await;
+    // "p@ss wörd+1": `%40`, `+` for space, UTF-8 `%C3%B6`, and `%2B` for a literal plus.
+    let body = "username=admin&password=p%40ss+w%C3%B6rd%2B1";
+    let req = format!(
+        "POST /login HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    exchange(h.addr, req.as_bytes()).await;
+    let events = h.stop().await;
+    let a = attempts(&events);
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0].method, "http_form");
+    let hmac = a[0].password.hmac_sha256.clone().unwrap();
+    let PasswordPolicy::HmacSha256(key) = keyed() else {
+        unreachable!()
+    };
+    let list = "admin\np@ss wörd+1\r\n";
+    let (built, _) = chimera_sensor::suppression::build(&key, TENANT, list.as_bytes()).unwrap();
+    assert!(built.hmac_sha256.contains(&hmac), "{hmac} not in the list");
+    // The encoded form is not what the decoy hashes.
+    let (encoded, _) =
+        chimera_sensor::suppression::build(&key, TENANT, "p%40ss+w%C3%B6rd%2B1\n".as_bytes())
+            .unwrap();
+    assert!(!encoded.hmac_sha256.contains(&hmac));
+}

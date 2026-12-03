@@ -349,7 +349,6 @@ fn null_urls_are_rejected_by_the_schema() {
 }
 
 #[test]
-#[ignore = "tracked privately"]
 fn null_urls_are_rejected_by_the_reader() {
     reader_rejects(&with_data("urls", json!(null)));
 }

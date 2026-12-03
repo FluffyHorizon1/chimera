@@ -8,6 +8,10 @@ All notable changes to this project are recorded here.
 
 - Shipper backlog gauges `chimera_ship_backlog_bytes` and `chimera_ship_backlog_files`: spool data after the
   committed cursor, on the metrics endpoint and in the periodic metrics logs (#130). See `docs/METRICS.md`.
+- `chimera-sensor hmac-passwords`: a common-password suppression list for the SIEM
+  (`chimera.password-suppression/1`, agreed with the SIEM), HMACed under the capture key so the SIEM never sees the
+  passwords (#125). The SIEM uses it at HIGH 2 evaluation only, from v5.2. See `docs/SIEM_MAPPING.md` and
+  `schemas/chimera.password-suppression.v1.schema.json`.
 - SSH decoy, phase 1 (#22), **off by default** (`[ssh]` table): records the client's identification string and
   HASSH fingerprint as the new `ssh.handshake` kind (agreed with the SIEM as rev 1), then closes. No SSH
   cryptography library, no key exchange, no credentials. `session.end` gains `ssh.kexinit_bytes` for SSH
