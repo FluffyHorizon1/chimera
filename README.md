@@ -24,7 +24,9 @@ in the example configuration and is not in a published release.
 - **HTTP admin panel:** serves a static login page and a Basic-auth challenge. It records every request (line,
   headers, bounded body) and every credential submitted through a form, a query string or `Authorization: Basic`.
 - **SSH:** sends an identification string (default `SSH-2.0-sshd`) and records the client's identification string
-  and the HASSH of its key-exchange offer. Every login is refused. Off unless an `[ssh]` table is set.
+  and the HASSH of its key-exchange offer. It completes the key exchange with its own host key and records password
+  and keyboard-interactive attempts, captured like the other decoys' passwords. Every login is refused. Off unless
+  an `[ssh]` table is set.
 
 Events are written to a local JSON Lines spool, with a daily size cap and automatic retention pruning. Per-source
 limits (below) stop one noisy peer from dominating the event queue or the daily spool budget.
