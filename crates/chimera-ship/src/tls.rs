@@ -18,6 +18,12 @@ use sha2::{Digest, Sha256};
 use crate::config::SiemConfig;
 
 /// The crypto provider used for every TLS session (explicit, so no process-wide default is needed).
+///
+/// rustls 0.23.48 marks the *ring* provider deprecated because it has no post-quantum key exchange. It is still
+/// supported and is the provider this crate is built and reviewed with; moving to a provider with hybrid
+/// post-quantum key exchange would add a dependency and needs the SIEM side to offer such a group, so it is a
+/// separate decision.
+#[allow(deprecated)]
 pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

@@ -255,7 +255,8 @@ pub struct MockSiem {
 
 impl MockSiem {
     pub async fn start(pki: &Pki) -> Self {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        // The same provider as the shipper (see `chimera_ship::tls::provider`).
+        let provider = chimera_ship::tls::provider();
         let mut roots = RootCertStore::empty();
         for c in CertificateDer::pem_file_iter(&pki.ca_file).unwrap() {
             roots.add(c.unwrap()).unwrap();
