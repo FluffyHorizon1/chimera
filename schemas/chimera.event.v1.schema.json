@@ -72,6 +72,18 @@
           "maxLength": 1024,
           "type": "string"
         },
+        "line_bytes": {
+          "description": "**Proposed, not yet agreed with the SIEM** (would be field rev 2, #58 phase 1; the sensor writes it only when\nthe operator turns on `telnet.command_digest`, which is off by default). The number of bytes the decoy\nreceived for the line, including those it did not keep. Present only together with [`Self::line_sha256`] and\nonly when [`Self::truncated`] is `true`, and always greater than the length of [`Self::line`]. Omitted\notherwise.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "line_sha256": {
+          "description": "**Proposed, not yet agreed with the SIEM** (see [`Self::line_bytes`]). The SHA-256 of every byte the decoy\nreceived for the line (line terminators and NUL bytes excluded), as 64 lowercase hex digits. A digest only:\nthe bytes that were not kept are never stored. Plain, not keyed, so the same line gives the same digest on every\nsensor.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
         "truncated": {
           "const": true,
           "description": "`true` when the line was cut (by the decoy's line limit or [`MAX_COMMAND_LINE_BYTES`]); omitted otherwise,\nnever `false`.",

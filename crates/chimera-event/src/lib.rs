@@ -1441,6 +1441,21 @@ pub struct CommandAttempt {
     #[serde(default, skip_serializing_if = "is_false")]
     #[schemars(schema_with = "true_or_omitted")]
     pub urls_truncated: bool,
+    /// **Proposed, not yet agreed with the SIEM** (would be field rev 2, #58 phase 1; the sensor writes it only when
+    /// the operator turns on `telnet.command_digest`, which is off by default). The number of bytes the decoy
+    /// received for the line, including those it did not keep. Present only together with [`Self::line_sha256`] and
+    /// only when [`Self::truncated`] is `true`, and always greater than the length of [`Self::line`]. Omitted
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 4_294_967_295u32))]
+    pub line_bytes: Option<u32>,
+    /// **Proposed, not yet agreed with the SIEM** (see [`Self::line_bytes`]). The SHA-256 of every byte the decoy
+    /// received for the line (line terminators and NUL bytes excluded), as 64 lowercase hex digits. A digest only:
+    /// the bytes that were not kept are never stored. Plain, not keyed, so the same line gives the same digest on every
+    /// sensor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub line_sha256: Option<String>,
 }
 
 /// Whether one `urls` entry fits rev 1.
@@ -1467,6 +1482,35 @@ impl CommandAttempt {
             return Err(EnvelopeError::InvalidCommand(
                 "line is longer than 1024 bytes",
             ));
+        }
+        match (self.line_bytes, &self.line_sha256) {
+            (None, None) => {}
+            (Some(bytes), Some(digest)) => {
+                if !self.truncated {
+                    return Err(EnvelopeError::InvalidCommand(
+                        "line_bytes and line_sha256 are only for a truncated line",
+                    ));
+                }
+                if usize::try_from(bytes).map_or(true, |b| b <= self.line.len()) {
+                    return Err(EnvelopeError::InvalidCommand(
+                        "line_bytes must be greater than the length of line",
+                    ));
+                }
+                if digest.len() != 64
+                    || !digest
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                {
+                    return Err(EnvelopeError::InvalidCommand(
+                        "line_sha256 must be 64 lowercase hex digits",
+                    ));
+                }
+            }
+            _ => {
+                return Err(EnvelopeError::InvalidCommand(
+                    "line_bytes and line_sha256 go together",
+                ));
+            }
         }
         if let Some(urls) = &self.urls {
             if urls.is_empty() || urls.len() > MAX_COMMAND_URLS {

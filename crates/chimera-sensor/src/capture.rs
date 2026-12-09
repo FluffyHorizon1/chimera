@@ -85,7 +85,7 @@ pub fn text_within(bytes: &[u8], truncated: bool, max_json: usize) -> CapturedTe
     text(&bytes[..lo], true)
 }
 
-fn lower_hex(bytes: &[u8]) -> String {
+pub(crate) fn lower_hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     bytes
         .iter()

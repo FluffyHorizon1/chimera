@@ -303,6 +303,8 @@ fn built_events() -> Vec<Event> {
         truncated: false,
         urls: Some(vec!["http://192.0.2.44/x".into()]),
         urls_truncated: false,
+        line_bytes: None,
+        line_sha256: None,
     }));
     bodies
         .into_iter()

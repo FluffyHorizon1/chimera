@@ -486,6 +486,8 @@ fn body(truncated: bool, urls_truncated: bool, urls: Option<Vec<String>>) -> Com
         truncated,
         urls,
         urls_truncated,
+        line_bytes: None,
+        line_sha256: None,
     }
 }
 
@@ -590,4 +592,101 @@ fn a_rejected_command_attempt_is_never_partially_parsed() {
     assert!(Event::from_json(&v.to_string()).is_err());
     let ok = Event::from_json(&base().to_string()).unwrap();
     assert!(matches!(ok.body, EventBody::CommandAttempt(_)));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// #58 phase 1 (proposed, not agreed with the SIEM): `line_bytes` and `line_sha256` for a line that was cut
+// ---------------------------------------------------------------------------------------------------------------
+
+const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// The example event as a cut line with both members.
+fn cut_with_digest(bytes: Value, digest: Value) -> Value {
+    let mut v = with_data("truncated", json!(true));
+    v["data"]["line_bytes"] = bytes;
+    v["data"]["line_sha256"] = digest;
+    v
+}
+
+#[test]
+fn the_digest_members_are_optional_and_absent_by_default() {
+    let validator = Validator::new();
+    accepted(&validator, &base());
+    let text = serde_json::to_string(&body(true, false, None)).unwrap();
+    assert!(
+        !text.contains("line_bytes") && !text.contains("line_sha256"),
+        "{text}"
+    );
+    // The agreed rev 1 event is unchanged and the revision constant has not moved.
+    assert_eq!(COMMAND_ATTEMPT_FIELD_REV, 1);
+}
+
+#[test]
+fn a_cut_line_may_carry_its_length_and_digest() {
+    let validator = Validator::new();
+    let line_len = base()["data"]["line"].as_str().unwrap().len();
+    accepted(
+        &validator,
+        &cut_with_digest(json!(line_len + 1), json!(DIGEST)),
+    );
+    accepted(&validator, &cut_with_digest(json!(u32::MAX), json!(DIGEST)));
+    let event = Event::from_json(&cut_with_digest(json!(5000), json!(DIGEST)).to_string()).unwrap();
+    let EventBody::CommandAttempt(c) = event.body else {
+        panic!("not a command attempt")
+    };
+    assert_eq!(
+        (c.line_bytes, c.line_sha256.as_deref()),
+        (Some(5000), Some(DIGEST))
+    );
+    c.check().unwrap();
+}
+
+#[test]
+fn the_digest_members_go_together_and_only_with_a_cut_line() {
+    let line_len = base()["data"]["line"].as_str().unwrap().len();
+    // One without the other.
+    let mut only_bytes = with_data("truncated", json!(true));
+    only_bytes["data"]["line_bytes"] = json!(line_len + 1);
+    let mut only_digest = with_data("truncated", json!(true));
+    only_digest["data"]["line_sha256"] = json!(DIGEST);
+    for v in [only_bytes, only_digest] {
+        reader_rejects(&v);
+    }
+    // Not for a line that was kept whole.
+    let mut whole = base();
+    whole["data"]["line_bytes"] = json!(line_len + 1);
+    whole["data"]["line_sha256"] = json!(DIGEST);
+    // The schema cannot compare two members, so only the reader is asserted for the cross-member rules.
+    reader_rejects(&whole);
+    // The length must exceed what was kept.
+    for bytes in [json!(0), json!(line_len), json!(line_len - 1)] {
+        reader_rejects(&cut_with_digest(bytes, json!(DIGEST)));
+    }
+}
+
+#[test]
+fn the_digest_members_have_exact_types_and_forms() {
+    let validator = Validator::new();
+    for bad in [
+        json!(-1),
+        json!(1.5),
+        json!("100"),
+        json!(null),
+        json!(4_294_967_296u64),
+        json!(true),
+    ] {
+        rejected(&validator, &cut_with_digest(bad, json!(DIGEST)));
+    }
+    for bad in [
+        json!(DIGEST.to_uppercase()),
+        json!(&DIGEST[..63]),
+        json!(format!("{DIGEST}0")),
+        json!(format!("{}g", &DIGEST[..63])),
+        json!(format!("sha256:{DIGEST}")),
+        json!(""),
+        json!(null),
+        json!(5),
+    ] {
+        rejected(&validator, &cut_with_digest(json!(5000), bad));
+    }
 }

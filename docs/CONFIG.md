@@ -98,6 +98,7 @@ shipping-aware retention (`spool.ship_state_dir`), files the shipper has not sen
 | `telnet.max_session_bytes` | 16384 (16 KiB) | 1..=1048576 | Most bytes read from one connection. |
 | `telnet.failure_delay_ms` | 1000 | at most 10000 | Delay before `Login incorrect`, as real systems do. |
 | `telnet.command_events` | `false` | — | Emit a `command.attempt` event for each line typed at the username prompt that looks like a shell command (#103, agreed with the SIEM as field rev 1; ADR 0005). Off by default. |
+| `telnet.command_digest` | `false` | needs `telnet.command_events = true` | **Proposed (#58 phase 1), not yet agreed with the SIEM: leave off.** Also record `line_bytes` and `line_sha256` (the full length and SHA-256 of a command line that was cut) on `command.attempt`. Only the digest covers the bytes that were not kept; they are never stored. A SIEM without support for the two members rejects the record. |
 
 ### `[http]`
 

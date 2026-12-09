@@ -796,6 +796,11 @@ pub struct TelnetConfig {
     /// Emit a `command.attempt` event for each line typed at the username prompt that looks like a shell command
     /// (#103, agreed with the SIEM as field rev 1; ADR 0005). Off by default.
     pub command_events: bool,
+    /// With `command_events`, also record the number of bytes and the SHA-256 of a command line that was cut (#58
+    /// phase 1; **proposed, not yet agreed with the SIEM**, so off by default and not to be turned on until its strict
+    /// parse accepts the two members). Only a digest of the cut line is kept; the bytes that are not kept are never
+    /// stored.
+    pub command_digest: bool,
 }
 
 impl Default for TelnetConfig {
@@ -815,6 +820,7 @@ impl Default for TelnetConfig {
             max_session_bytes: 16 * 1024,
             failure_delay_ms: 1000,
             command_events: false,
+            command_digest: false,
         }
     }
 }
@@ -865,6 +871,10 @@ impl TelnetConfig {
         ensure!(
             (1..=4096).contains(&self.max_line_bytes),
             "telnet.max_line_bytes must be 1..=4096"
+        );
+        ensure!(
+            !self.command_digest || self.command_events,
+            "telnet.command_digest needs telnet.command_events = true"
         );
         ensure!(
             (1..=1024 * 1024).contains(&self.max_session_bytes),
