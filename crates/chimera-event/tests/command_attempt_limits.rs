@@ -103,8 +103,8 @@ fn urls_of(n: usize) -> Value {
 // ---------------------------------------------------------------------------------------------------------------
 
 #[test]
-fn field_rev_is_1_and_the_committed_mapping_agrees() {
-    assert_eq!(COMMAND_ATTEMPT_FIELD_REV, 1);
+fn field_rev_is_2_and_the_committed_mapping_agrees() {
+    assert_eq!(COMMAND_ATTEMPT_FIELD_REV, 2);
     let mapping = read_json(&schemas_dir().join("siem-mapping.v1.json"));
     let entries: Vec<&Value> = mapping["kinds"]
         .as_array()
@@ -486,6 +486,8 @@ fn body(truncated: bool, urls_truncated: bool, urls: Option<Vec<String>>) -> Com
         truncated,
         urls,
         urls_truncated,
+        line_bytes: None,
+        line_hmac: None,
     }
 }
 
@@ -590,4 +592,146 @@ fn a_rejected_command_attempt_is_never_partially_parsed() {
     assert!(Event::from_json(&v.to_string()).is_err());
     let ok = Event::from_json(&base().to_string()).unwrap();
     assert!(matches!(ok.body, EventBody::CommandAttempt(_)));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// #58 phase 1 (field rev 2, proposed): `line_bytes` and `line_hmac` for a line that was cut
+// ---------------------------------------------------------------------------------------------------------------
+
+/// A TEST-ONLY HMAC value (not the output of any real key).
+const MAC: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const KEY_ID: &str = "test-only-k1";
+
+fn mac(hex: Value, key_id: Value) -> Value {
+    json!({"hmac_sha256": hex, "key_id": key_id})
+}
+
+/// The example event as a cut line with both members.
+fn cut_with(bytes: Value, line_hmac: Value) -> Value {
+    let mut v = with_data("truncated", json!(true));
+    v["data"]["line_bytes"] = bytes;
+    v["data"]["line_hmac"] = line_hmac;
+    v
+}
+
+#[test]
+fn the_rev_2_members_are_optional_and_absent_by_default() {
+    let validator = Validator::new();
+    // A rev 1 record (neither member) is unchanged and still valid.
+    accepted(&validator, &base());
+    let text = serde_json::to_string(&body(true, false, None)).unwrap();
+    assert!(
+        !text.contains("line_bytes") && !text.contains("line_hmac"),
+        "{text}"
+    );
+    // No plain digest member exists.
+    assert!(!text.contains("sha256"), "{text}");
+}
+
+#[test]
+fn a_cut_line_may_carry_its_length_and_keyed_hash() {
+    let validator = Validator::new();
+    let line_len = base()["data"]["line"].as_str().unwrap().len();
+    accepted(
+        &validator,
+        &cut_with(json!(line_len + 1), mac(json!(MAC), json!(KEY_ID))),
+    );
+    accepted(
+        &validator,
+        &cut_with(json!(u32::MAX), mac(json!(MAC), json!(KEY_ID))),
+    );
+    let event =
+        Event::from_json(&cut_with(json!(5000), mac(json!(MAC), json!(KEY_ID))).to_string())
+            .unwrap();
+    let EventBody::CommandAttempt(c) = event.body else {
+        panic!("not a command attempt")
+    };
+    assert_eq!(c.line_bytes, Some(5000));
+    let h = c.line_hmac.as_ref().unwrap();
+    assert_eq!((h.hmac_sha256.as_str(), h.key_id.as_str()), (MAC, KEY_ID));
+    c.check().unwrap();
+}
+
+#[test]
+fn the_rev_2_members_go_together_and_only_with_a_cut_line() {
+    let line_len = base()["data"]["line"].as_str().unwrap().len();
+    // One without the other.
+    let mut only_bytes = with_data("truncated", json!(true));
+    only_bytes["data"]["line_bytes"] = json!(line_len + 1);
+    let mut only_hmac = with_data("truncated", json!(true));
+    only_hmac["data"]["line_hmac"] = mac(json!(MAC), json!(KEY_ID));
+    for v in [only_bytes, only_hmac] {
+        reader_rejects(&v);
+    }
+    // Not for a line that was kept whole.
+    let mut whole = base();
+    whole["data"]["line_bytes"] = json!(line_len + 1);
+    whole["data"]["line_hmac"] = mac(json!(MAC), json!(KEY_ID));
+    // The schema cannot compare two members, so only the reader is asserted for the cross-member rules.
+    reader_rejects(&whole);
+    // The length must exceed what was kept.
+    for bytes in [json!(0), json!(line_len), json!(line_len - 1)] {
+        reader_rejects(&cut_with(bytes, mac(json!(MAC), json!(KEY_ID))));
+    }
+}
+
+#[test]
+fn the_rev_2_members_have_exact_types_and_forms() {
+    let validator = Validator::new();
+    for bad in [
+        json!(-1),
+        json!(1.5),
+        json!("100"),
+        json!(null),
+        json!(4_294_967_296u64),
+        json!(true),
+    ] {
+        rejected(&validator, &cut_with(bad, mac(json!(MAC), json!(KEY_ID))));
+    }
+    for bad in [
+        json!(MAC.to_uppercase()),
+        json!(&MAC[..63]),
+        json!(format!("{MAC}0")),
+        json!(format!("{}g", &MAC[..63])),
+        json!(format!("sha256:{MAC}")),
+        json!(""),
+        json!(null),
+        json!(5),
+    ] {
+        rejected(&validator, &cut_with(json!(5000), mac(bad, json!(KEY_ID))));
+    }
+    // The key label: 1-128 of [A-Za-z0-9._:-], required, a string.
+    let long = "k".repeat(129);
+    for bad in [
+        json!(""),
+        json!(long),
+        json!("has space"),
+        json!("slash/x"),
+        json!(null),
+        json!(5),
+    ] {
+        rejected(&validator, &cut_with(json!(5000), mac(json!(MAC), bad)));
+    }
+    accepted(
+        &validator,
+        &cut_with(json!(5000), mac(json!(MAC), json!("k".repeat(128)))),
+    );
+    // The object is closed and needs both members; a plain digest member is not a rev 2 member.
+    for bad in [
+        json!({"hmac_sha256": MAC}),
+        json!({"key_id": KEY_ID}),
+        json!({"sha256": MAC, "key_id": KEY_ID}),
+        json!(MAC),
+        json!(null),
+        json!([]),
+    ] {
+        rejected(&validator, &cut_with(json!(5000), bad));
+    }
+    // The typed reader ignores unknown members by policy (the SIEM's strict parse does not); the schema is closed.
+    let extra = json!({"hmac_sha256": MAC, "key_id": KEY_ID, "extra": 1});
+    assert!(!validator.schema_accepts(&cut_with(json!(5000), extra)));
+    let mut plain = with_data("truncated", json!(true));
+    plain["data"]["line_bytes"] = json!(5000);
+    plain["data"]["line_sha256"] = json!(MAC);
+    reader_rejects(&plain);
 }

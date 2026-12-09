@@ -17,7 +17,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::admission::Admission;
-use crate::capture::{self, PasswordPolicy, RawRecorder};
+use crate::capture::{self, KeyedDigest, LineMac, PasswordPolicy, RawRecorder};
 use crate::command;
 use crate::config::{TelnetConfig, TelnetPersona};
 use crate::server::{self, Common, Decoy, io_end_reason, pause_until, stopped, write_bounded};
@@ -153,6 +153,9 @@ pub struct Line {
     pub bytes: Vec<u8>,
     pub length: u64,
     pub truncated: bool,
+    /// Keyed hash (HMAC-SHA256) of every byte counted in `length` (kept or not), when the assembler was built
+    /// [`LineAssembler::with_digest`].
+    pub digest: Option<KeyedDigest>,
 }
 
 /// Splits decoded data into lines. CR LF, CR NUL, bare CR and bare LF all end a line. Lines longer than the limit are
@@ -163,6 +166,8 @@ pub struct LineAssembler {
     length: u64,
     max: usize,
     after_cr: bool,
+    /// Running keyed hash of the bytes of the current line, when turned on. Only the hash covers bytes past `max`.
+    mac: Option<LineMac>,
 }
 
 impl LineAssembler {
@@ -172,7 +177,15 @@ impl LineAssembler {
             length: 0,
             max,
             after_cr: false,
+            mac: None,
         }
+    }
+
+    /// Also compute the keyed hash (HMAC-SHA256) of every byte of each line, including the bytes that are cut off
+    /// (#58 phase 1). The bytes themselves are still dropped past the limit; only the hash covers them.
+    pub fn with_digest(mut self, mac: LineMac) -> Self {
+        self.mac = Some(mac);
+        self
     }
 
     pub fn push(&mut self, data: &[u8], lines: &mut Vec<Line>) {
@@ -192,6 +205,9 @@ impl LineAssembler {
                 0 => {}
                 _ => {
                     self.length += 1;
+                    if let Some(mac) = &mut self.mac {
+                        mac.update(&[b]);
+                    }
                     if self.current.len() < self.max {
                         self.current.push(b);
                     }
@@ -203,10 +219,12 @@ impl LineAssembler {
     fn take(&mut self) -> Line {
         let length = std::mem::take(&mut self.length);
         let bytes = std::mem::take(&mut self.current);
+        let digest = self.mac.as_mut().map(LineMac::finish_line);
         Line {
             truncated: length > bytes.len() as u64,
             bytes,
             length,
+            digest,
         }
     }
 }
@@ -366,6 +384,12 @@ impl<'a> Session<'a> {
 
         let mut decoder = TelnetDecoder::new();
         let mut assembler = LineAssembler::new(cfg.max_line_bytes);
+        if cfg.command_events
+            && cfg.command_digest
+            && let Some(mac) = decoy.policy.line_mac()
+        {
+            assembler = assembler.with_digest(mac);
+        }
         // The raw input contains every password typed: the policy keeps raw bytes (and an unkeyed hash) only under
         // `plain`.
         let mut raw = decoy.policy.raw_recorder(decoy.raw_input_max_bytes);
@@ -472,6 +496,7 @@ impl<'a> Session<'a> {
                             bytes: Vec::new(),
                             length: 0,
                             truncated: false,
+                            digest: None,
                         });
                         self.record_attempt(&user, &line);
                         pause_until(
@@ -505,7 +530,10 @@ impl<'a> Session<'a> {
         let Some(number) = std::num::NonZeroU32::new(self.commands + 1) else {
             return;
         };
-        if let Some(body) = command::telnet_login(&line.bytes, line.truncated, number) {
+        let digest = line.digest.clone().map(|d| (line.length, d));
+        if let Some(body) =
+            command::telnet_login_with_digest(&line.bytes, line.truncated, number, digest)
+        {
             self.commands += 1;
             tracing::info!(
                 decoy = "telnet", src = %self.src.ip, session_id = %self.id, command = self.commands,
@@ -671,5 +699,42 @@ mod tests {
         assert_eq!(got[0].bytes, b"abcd");
         assert_eq!(got[0].length, 8);
         assert!(got[0].truncated);
+    }
+
+    /// A line hasher under a TEST-ONLY key (bytes 0x00..=0x1f, labelled `test-only-k1`); never a deployment key.
+    fn test_mac() -> (Vec<u8>, LineMac) {
+        let key: Vec<u8> = (0u8..32).collect();
+        let capture_key = capture::CaptureKey::new(
+            "test-only-k1".to_owned(),
+            zeroize::Zeroizing::new(key.clone()),
+        )
+        .unwrap();
+        let policy = PasswordPolicy::HmacSha256(Arc::new(capture_key));
+        (
+            key,
+            policy.line_mac().expect("hmac_sha256 has a line hasher"),
+        )
+    }
+
+    #[test]
+    fn the_keyed_hash_covers_every_byte_of_a_cut_line_but_keeps_only_the_limit() {
+        let (key, mac) = test_mac();
+        let mut a = LineAssembler::new(4).with_digest(mac);
+        let mut out = Vec::new();
+        a.push(b"abcd", &mut out);
+        a.push(b"efgh\0ij\r\nk\n", &mut out);
+        assert_eq!(out[0].bytes, b"abcd");
+        assert_eq!(out[0].length, 10);
+        // HMAC-SHA256 under the key of every counted byte (the NUL and the terminators are not counted); never a plain
+        // SHA-256.
+        let d = out[0].digest.as_ref().unwrap();
+        assert_eq!(d.hmac_sha256, capture::hmac_sha256_hex(&key, b"abcdefghij"));
+        assert_ne!(d.hmac_sha256, capture::sha256_hex(b"abcdefghij"));
+        assert_eq!(d.key_id, "test-only-k1");
+        // The hash restarts for each line.
+        let d = out[1].digest.as_ref().unwrap();
+        assert_eq!(d.hmac_sha256, capture::hmac_sha256_hex(&key, b"k"));
+        // Without `with_digest` nothing is computed.
+        assert!(lines(4, &[b"abcdef\n"])[0].digest.is_none());
     }
 }

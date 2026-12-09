@@ -85,7 +85,7 @@ pub fn text_within(bytes: &[u8], truncated: bool, max_json: usize) -> CapturedTe
     text(&bytes[..lo], true)
 }
 
-fn lower_hex(bytes: &[u8]) -> String {
+pub(crate) fn lower_hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     bytes
         .iter()
@@ -214,6 +214,20 @@ impl PasswordPolicy {
         capture
     }
 
+    /// A keyed hasher for command lines that the decoy cuts (#58 phase 1), under the same key and `key_id` as the
+    /// passwords. Only the `hmac_sha256` mode has a key, so any other mode gives `None` (and `telnet.command_digest` is
+    /// refused at config validation for them).
+    pub fn line_mac(&self) -> Option<LineMac> {
+        match self {
+            Self::HmacSha256(key) => Some(LineMac {
+                fresh: key.mac(),
+                mac: key.mac(),
+                key_id: key.key_id().to_owned(),
+            }),
+            Self::LengthOnly | Self::Plain => None,
+        }
+    }
+
     /// A recorder for a session's raw input. Raw bytes are kept (up to `limit`) only under `plain`.
     pub fn raw_recorder(&self, limit: usize) -> RawRecorder {
         let (limit, hash) = match self {
@@ -269,6 +283,48 @@ pub const PLAIN_WARNING: &str = "PLAINTEXT CREDENTIAL CAPTURE: capture.password 
      password, and the raw session input, in clear text in the spool and in events sent to the SIEM. Captured \
      passwords can be real credentials of third parties (personal data). Use it only for an approved, time-limited \
      lab exercise; the default is \"hmac_sha256\".";
+
+/// A running HMAC-SHA256 of the bytes of one line, under the per-deployment capture key (#58 phase 1). Restarts for
+/// each line ([`LineMac::finish_line`]). Holds key-derived state, so it is never printed: `Debug` shows only the `key_id`.
+#[derive(Clone)]
+pub struct LineMac {
+    fresh: HmacSha256,
+    mac: HmacSha256,
+    key_id: String,
+}
+
+impl LineMac {
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.mac.update(bytes);
+    }
+
+    /// The keyed hash of everything fed since the last call (or since creation), and start over.
+    pub fn finish_line(&mut self) -> KeyedDigest {
+        KeyedDigest {
+            hmac_sha256: lower_hex(
+                &std::mem::replace(&mut self.mac, self.fresh.clone())
+                    .finalize()
+                    .into_bytes(),
+            ),
+            key_id: self.key_id.clone(),
+        }
+    }
+}
+
+impl fmt::Debug for LineMac {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LineMac")
+            .field("key_id", &self.key_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The keyed hash of one line and the label of the key behind it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyedDigest {
+    pub hmac_sha256: String,
+    pub key_id: String,
+}
 
 enum RawHash {
     Sha256(Sha256),

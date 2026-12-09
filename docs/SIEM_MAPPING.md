@@ -211,6 +211,14 @@ SIEM v5.2 strict parse (rev 1):
 - `urls_truncated` is `true` or omitted, never `false`.
 - Fields outside supported revs are rejected and never partially parsed.
 
+**Field rev 2 (#58 phase 1), proposed, not yet agreed with the SIEM.** Rev 2 adds two optional members to `data`; every rev 1 rule above is unchanged, and a rev 1 record is a valid rev 2 record. Strict parse (rev 2):
+
+- `line_bytes`: a JSON integer from 1 to 2^32−1, optional. Anything else (zero, a negative, a float, a string, `null`, out of range) fails parse.
+- `line_hmac`: a closed object with exactly two members, optional. `hmac_sha256` is 64 lowercase hex digits and `key_id` is 1 to 128 characters of `[A-Za-z0-9._:-]` (the `password.key_id` syntax). A missing or extra member, a wrong type or a wrong form fails parse.
+- Both or neither. Only when `truncated` is `true`. `line_bytes` is greater than the byte length of `line`. A record that breaks any of these fails parse.
+- `line_hmac` is a keyed hash (HMAC-SHA256 under the sensor's capture key, the ADR 0007 approach); the SIEM does not hold the key and cannot reverse or recompute it. It may group identical cut lines within one (`tenant`, `key_id`). It is never placed in `detail` or in SIEM log lines, and it does not change category, severity, deduplication or alerting.
+- **Off by default on the sensor** (`telnet.command_digest = false`), and the SIEM's ingest of the two members is off by default until the SIEM side has agreed the revision and shipped support: until then a sensor must not enable `telnet.command_digest`, because a SIEM without the whitelist rejects the whole record (the same rollout rule as `command.attempt` itself).
+
 The SIEM re-applies userinfo, query and fragment stripping to `urls` and to any URL found inside
 `line`. `line` is stored and searchable for analysts, always escaped, and never placed in `detail` or
 in SIEM log lines. `urls` are shown only as defanged text (`hxxp`, `[.]`), never as links. The SIEM

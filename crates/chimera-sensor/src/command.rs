@@ -6,8 +6,11 @@
 use std::num::NonZeroU32;
 
 use chimera_event::{
-    CommandAttempt, CommandContext, MAX_COMMAND_LINE_BYTES, MAX_COMMAND_URL_BYTES, MAX_COMMAND_URLS,
+    CommandAttempt, CommandContext, LineHmac, MAX_COMMAND_LINE_BYTES, MAX_COMMAND_URL_BYTES,
+    MAX_COMMAND_URLS,
 };
+
+use crate::capture::KeyedDigest;
 
 /// Words that make a line a command (see [`is_command`]). Shell names, the words bots send to reach a shell, and
 /// common download, file and recon tools. Matched case-insensitively, after any leading directory path.
@@ -208,10 +211,21 @@ fn clean(url: &str, scheme_len: usize) -> Option<String> {
     has_host.then_some(url)
 }
 
+/// [`telnet_login_with_digest`] without a digest: the agreed rev 1 body.
+pub fn telnet_login(bytes: &[u8], truncated: bool, command: NonZeroU32) -> Option<CommandAttempt> {
+    telnet_login_with_digest(bytes, truncated, command, None)
+}
+
 /// The `command.attempt` body for a line typed at a Telnet login prompt, or `None` when the line is not a command.
 /// `command` is the 1-based number of this command in the session; `truncated` is set when the decoy already cut the
-/// line.
-pub fn telnet_login(bytes: &[u8], truncated: bool, command: NonZeroU32) -> Option<CommandAttempt> {
+/// line. `whole` is the number of bytes received for the line and their keyed hash (`telnet.command_digest`, field rev 2);
+/// it is recorded only when the line ends up truncated, because otherwise the line itself is the whole artifact.
+pub fn telnet_login_with_digest(
+    bytes: &[u8],
+    truncated: bool,
+    command: NonZeroU32,
+    whole: Option<(u64, KeyedDigest)>,
+) -> Option<CommandAttempt> {
     let text = String::from_utf8_lossy(bytes);
     if !is_command(&text) {
         return None;
@@ -219,13 +233,31 @@ pub fn telnet_login(bytes: &[u8], truncated: bool, command: NonZeroU32) -> Optio
     let mut line = strip_urls(&text);
     let cut_here = cut(&mut line, MAX_COMMAND_LINE_BYTES);
     let (urls, urls_truncated) = urls(&text);
+    let truncated = truncated || cut_here;
+    // Only a line that was cut has bytes that are not in the event; the digest stands in for them.
+    let digest = whole
+        .filter(|_| truncated)
+        .and_then(|(bytes, digest)| Some((u32::try_from(bytes).ok()?, digest)))
+        .filter(|(bytes, _)| usize::try_from(*bytes).is_ok_and(|b| b > line.len()));
+    let (line_bytes, line_hmac) = match digest {
+        Some((bytes, d)) => (
+            Some(bytes),
+            Some(LineHmac {
+                hmac_sha256: d.hmac_sha256,
+                key_id: d.key_id,
+            }),
+        ),
+        None => (None, None),
+    };
     Some(CommandAttempt {
         command,
         context: CommandContext::TelnetLogin,
         line,
-        truncated: truncated || cut_here,
+        truncated,
         urls: (!urls.is_empty()).then_some(urls),
         urls_truncated,
+        line_bytes,
+        line_hmac,
     })
 }
 
@@ -338,5 +370,41 @@ mod tests {
             "{json}"
         );
         assert!(!json.bytes().any(|c| c < 0x20), "{json}");
+    }
+
+    #[test]
+    fn the_keyed_hash_is_recorded_only_for_a_cut_line() {
+        let one = NonZeroU32::MIN;
+        // TEST-ONLY values: a label and a 64-digit hex string, not the output of any real key.
+        let digest = || KeyedDigest {
+            hmac_sha256: "ab".repeat(32),
+            key_id: "test-only-k1".to_owned(),
+        };
+        // A line kept whole carries nothing extra even when a digest is offered.
+        let whole =
+            telnet_login_with_digest(b"wget http://192.0.2.1/x", false, one, Some((23, digest())))
+                .unwrap();
+        assert_eq!((whole.line_bytes, whole.line_hmac), (None, None));
+        // A cut line carries the full length and the keyed hash, and passes the reader's check.
+        let cut = telnet_login_with_digest(
+            b"wget http://192.0.2.1/x",
+            true,
+            one,
+            Some((5000, digest())),
+        )
+        .unwrap();
+        assert_eq!(cut.line_bytes, Some(5000));
+        let h = cut.line_hmac.as_ref().unwrap();
+        assert_eq!(h.hmac_sha256, "ab".repeat(32));
+        assert_eq!(h.key_id, "test-only-k1");
+        cut.check().unwrap();
+        // A length that does not exceed the kept line is dropped rather than written.
+        let short =
+            telnet_login_with_digest(b"wget http://192.0.2.1/x", true, one, Some((3, digest())))
+                .unwrap();
+        assert_eq!((short.line_bytes, short.line_hmac), (None, None));
+        // The rev 1 entry point never writes them.
+        let plain = telnet_login(b"wget http://192.0.2.1/x", true, one).unwrap();
+        assert_eq!((plain.line_bytes, plain.line_hmac), (None, None));
     }
 }

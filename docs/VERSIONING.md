@@ -73,7 +73,7 @@ Current markers (all starting at or documented as the revision shown):
 | --- | --- | --- | --- |
 | `SENSOR_HEALTH_FIELD_REV` | `sensor.health` | 1 | No |
 | `SENSOR_HEARTBEAT_FIELD_REV` | `sensor.heartbeat` | 1 | No |
-| `COMMAND_ATTEMPT_FIELD_REV` | `command.attempt` | 1 | No |
+| `COMMAND_ATTEMPT_FIELD_REV` | `command.attempt` | 2 (rev 1 agreed; rev 2, #58 phase 1, proposed) | No |
 | `SSH_HANDSHAKE_FIELD_REV` | `ssh.handshake` | 1 | No |
 | `SSH_SUMMARY_FIELD_REV` | `session.end` `data.ssh` | 2 | No (`ssh/2` is the agreed member set; the event `schema` stays `chimera.event/1`) |
 | `SSH_AUTH_FIELD_REV` | `auth.attempt` SSH methods | 1 | No; internal only |
