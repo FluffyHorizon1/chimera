@@ -1,0 +1,64 @@
+# REFERENCE ONLY (#221). Bumble Bee is lab only: nothing here is deployed, and no node is exposed until the
+# exposure gate is cleared (docs/BUMBLE_BEE_DEPLOY.md). Paths and addresses are placeholders.
+#
+# Forwards a honeypot's memory-backed JSON log to the bridge's loopback intake, line by line, as the honeypot's
+# own account. Uses coreutils and bash only. The bridge drops over-long or
+# partial lines and counts them, so a restart that splits a line loses that line only.
+
+[Unit]
+Description=Bumble Bee log forwarder for opencanary (reference, lab only)
+Documentation=https://github.com/FluffyHorizon1/chimera/blob/main/docs/BUMBLE_BEE_DEPLOY.md
+BindsTo=bumble-bee-opencanary.service
+After=bumble-bee-opencanary.service bumble-bee-bridge.service
+
+[Service]
+Type=exec
+ExecStart=/bin/bash -c 'exec tail -n 0 -F /run/bumble-bee-opencanary/events.json > /dev/tcp/127.0.0.1/9700'
+Restart=always
+RestartSec=5s
+
+User=bumble-bee-opencanary
+Group=bumble-bee-opencanary
+ReadOnlyPaths=-/run/bumble-bee-opencanary
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+DevicePolicy=closed
+RemoveIPC=yes
+KeyringMode=private
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @debug @cpu-emulation @obsolete @raw-io @reboot @swap @clock @module
+SystemCallErrorNumber=EPERM
+MemoryDenyWriteExecute=yes
+
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+TasksMax=8
+MemoryMax=32M
+
+[Install]
+WantedBy=bumble-bee-opencanary.service

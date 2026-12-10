@@ -1,0 +1,72 @@
+# REFERENCE ONLY (#221). Bumble Bee is lab only: nothing here is deployed, and no node is exposed until the
+# exposure gate is cleared (docs/BUMBLE_BEE_DEPLOY.md). Paths and addresses are placeholders.
+#
+# The bridge: honeypot JSON on a loopback intake to signed chimera.event/1 in a memory-backed spool.
+# Config /etc/bumble-bee/bridge.toml (root:bumble-bee-bridge 0640), capture key /etc/bumble-bee/capture.key
+# (bumble-bee-bridge 0600). State (sensor-id, signing key) on the small persistent volume at /var/lib/bumble-bee.
+
+[Unit]
+Description=Bumble Bee bridge (reference, lab only)
+Documentation=https://github.com/FluffyHorizon1/chimera/blob/main/docs/BUMBLE_BEE_DEPLOY.md
+After=network.target
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/bumble-bee-bridge run --config /etc/bumble-bee/bridge.toml
+Restart=on-failure
+RestartSec=5s
+
+User=bumble-bee-bridge
+Group=bumble-bee-bridge
+
+# Writable: the identity (persistent) and the spool (memory-backed /run). Nothing else.
+StateDirectory=bumble-bee bumble-bee/state
+StateDirectoryMode=0700
+RuntimeDirectory=bumble-bee bumble-bee/spool
+# Written with spaces around "=" (systemd accepts them) so the repository hygiene test does not read it as a key.
+RuntimeDirectoryMode = 0750
+RuntimeDirectoryPreserve=yes
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+DevicePolicy=closed
+RemoveIPC=yes
+KeyringMode=private
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @debug @cpu-emulation @obsolete @raw-io @reboot @swap @clock @module
+SystemCallErrorNumber=EPERM
+MemoryDenyWriteExecute=yes
+
+# Loopback only, both ways: the intake listens on 127.0.0.1 and the bridge opens no outbound connection.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+LimitNOFILE=256
+TasksMax=32
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target

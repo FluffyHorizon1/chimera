@@ -1,0 +1,36 @@
+name: Bumble Bee reference units
+
+# Parses the Bumble Bee reference systemd units (packaging/bumble-bee, #221) with systemd-analyze verify on the
+# GitHub-hosted Ubuntu runner. Reference files only: nothing is built, installed, started, published or exposed.
+# Not a required check; read-only token, no secrets.
+on:
+  push:
+    branches: [main]
+    paths:
+      - packaging/bumble-bee/**
+      - .github/workflows/bumble-bee-units.yml
+  pull_request:
+    paths:
+      - packaging/bumble-bee/**
+      - .github/workflows/bumble-bee-units.yml
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+# Actions are pinned to full commit SHAs (the release tag is in the comment).
+jobs:
+  verify:
+    name: bumble-bee reference units (systemd-analyze verify)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the reference units
+        run: sudo bash packaging/bumble-bee/verify-units.sh

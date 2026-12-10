@@ -1,0 +1,72 @@
+# REFERENCE ONLY (#221). Bumble Bee is lab only: nothing here is deployed, and no node is exposed until the
+# exposure gate is cleared (docs/BUMBLE_BEE_DEPLOY.md). Paths and addresses are placeholders.
+#
+# The shipper: reads the bridge's spool and sends it to the collector through the tunnel connector's loopback
+# endpoint. Transport is not built in this phase (ADR 0010); this unit fixes the shape for when it is.
+# Client credentials under /etc/bumble-bee/collector/ (bumble-bee-ship 0600).
+
+[Unit]
+Description=Bumble Bee shipper (reference, lab only)
+Documentation=https://github.com/FluffyHorizon1/chimera/blob/main/docs/BUMBLE_BEE_DEPLOY.md
+After=bumble-bee-bridge.service bumble-bee-tunnel.service
+Wants=bumble-bee-tunnel.service
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/bumble-bee-ship run --config /etc/bumble-bee/ship.toml
+Restart=on-failure
+RestartSec=10s
+
+User=bumble-bee-ship
+Group=bumble-bee-ship
+# Read access to the spool through the bridge's group; the bridge's keys stay unreadable (0600).
+SupplementaryGroups=bumble-bee-bridge
+
+# Writable: the cursor only.
+StateDirectory=bumble-bee-ship
+StateDirectoryMode=0700
+ReadOnlyPaths=-/run/bumble-bee/spool
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+DevicePolicy=closed
+RemoveIPC=yes
+KeyringMode=private
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @debug @cpu-emulation @obsolete @raw-io @reboot @swap @clock @module
+SystemCallErrorNumber=EPERM
+MemoryDenyWriteExecute=yes
+
+# Outbound only to the tunnel connector on loopback; never to the collector's own address.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+LimitNOFILE=256
+TasksMax=32
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target

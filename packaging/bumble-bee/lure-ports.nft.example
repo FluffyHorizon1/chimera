@@ -1,0 +1,23 @@
+#!/usr/sbin/nft -f
+# REFERENCE ONLY (#221/#222). Host firewall sketch for a Bumble Bee node. Placeholders throughout: 192.0.2.10 is
+# the tunnel edge and 192.0.2.20 the time source (documentation addresses); the real values are kept privately.
+# Lure ports are redirected to high ports so no honeypot needs a capability.
+
+table inet bumble_bee {
+  chain prerouting {
+    type nat hook prerouting priority dstnat; policy accept;
+    tcp dport 22 redirect to :2222   # Cowrie SSH
+    tcp dport 23 redirect to :2223   # Cowrie Telnet
+    # Heralding and OpenCanary ports: one owner per port, listed privately per node.
+  }
+
+  chain output {
+    type filter hook output priority filter; policy drop;
+    oif "lo" accept
+    ct state established,related accept   # replies to inbound lure and admin connections
+    meta skuid "bumble-bee-tunnel" ip daddr 192.0.2.10 tcp dport 443 accept
+    meta skuid "systemd-timesync" ip daddr 192.0.2.20 udp dport 123 accept
+    log prefix "bumble-bee egress drop " level info
+    drop
+  }
+}
