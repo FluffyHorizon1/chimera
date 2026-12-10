@@ -135,6 +135,10 @@ shipping-aware retention (`spool.ship_state_dir`), files the shipper has not sen
 | `ssh.max_session_bytes` | 65536 (64 KiB) | 256..=1048576 | Most bytes read from one connection (everything the client sends, encrypted or not). |
 | `ssh.max_attempts` | 3 | 1..=10 | Credential attempts per connection (password requests and keyboard-interactive rounds together), 1..=10; then the session ends with `max_attempts` (#22 phase 2). |
 | `ssh.failure_delay_ms` | 1000 | 0..=10000 | Every refused authentication request takes this long, in milliseconds (at most 10000). |
+| `ssh.handshake_slots` | 8 | 1..=256 | Sessions that may be in the key exchange at the same moment, across the whole decoy; the rest wait their turn. A slot is taken only once the client's identification line, key exchange offer and complete key exchange message are in. |
+| `ssh.handshake_slots_per_source` | 2 | 1..=`ssh.handshake_slots` | Handshake slots one source may hold at once. A source is one IPv4 address, or one IPv6 prefix of `ssh.handshake_ipv6_prefix` bits. |
+| `ssh.handshake_slot_ms` | 1000 | 100..=5000 | A session gives its handshake slot back this long after it was granted (sooner once the key exchange is over or the session ends), in milliseconds. The session itself goes on. |
+| `ssh.handshake_ipv6_prefix` | 64 | 32..=128 | IPv6 sources sharing this many leading bits count as one source for `ssh.handshake_slots_per_source`. |
 
 ### `[metrics]`
 
