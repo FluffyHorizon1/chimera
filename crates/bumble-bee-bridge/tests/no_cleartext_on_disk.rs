@@ -36,6 +36,7 @@ impl std::io::Write for LogBuffer {
     }
 }
 
+// TEST-ONLY capture key: synthetic, used only by this test.
 const KEY_HEX: &str = "8f2a6c1d9e0b4f37a5c8d2e61b9f0a3c7d4e5f60718293a4b5c6d7e8f9011223";
 
 fn canaries() -> Vec<String> {
