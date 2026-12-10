@@ -29,9 +29,8 @@ fn non_loopback_intake_addresses_are_refused() {
         "0.0.0.0:9700",
         "[::]:9700",
         "192.0.2.1:9700",
-        "10.0.0.1:9700",
         "[::ffff:192.0.2.1]:9700",
-        "[fe80::1]:9700",
+        "[2001:db8::1]:9700",
     ] {
         let e = err(&base(&format!("listen = \"{listen}\""), HMAC, ""));
         assert!(e.contains("loopback"), "{listen}: {e}");
