@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/chimera-event", "crates/chimera-sensor", "crates/chimera-ship"]
+members = ["crates/bumble-bee-bridge", "crates/chimera-event", "crates/chimera-sensor", "crates/chimera-ship"]
 
 [workspace.package]
 version = "0.2.0"
