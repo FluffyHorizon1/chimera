@@ -6,6 +6,8 @@
 //!   everything created in it. Existing entries are reset to inherit that list. It uses the system's own `icacls`
 //!   and `whoami` tools (by absolute path under `%SystemRoot%\System32`), because the workspace forbids `unsafe`
 //!   code and so cannot call the Win32 security API directly.
+//! - **New private files** ([`create_private_file`]) are private from the moment they exist on both: mode `0600` at
+//!   creation on Unix; on Windows, created and restricted inside a private staging directory, then linked into place.
 
 use std::io;
 use std::path::Path;
@@ -55,18 +57,90 @@ pub fn restrict_file(path: &Path) -> io::Result<()> {
     }
 }
 
-/// The trustees of the allow entries in an SDDL string's DACL that are not `owner_sid`, `SYSTEM` or `Administrators`.
-pub fn sddl_foreign_trustees(sddl: &str, owner_sid: &str) -> Vec<String> {
-    sddl_allow_trustees(sddl)
-        .1
-        .into_iter()
-        .filter(|t| {
-            !(is_owner(t, owner_sid)
-                || ["SY", "S-1-5-18", "BA", "S-1-5-32-544"].contains(&t.as_str()))
-        })
-        .collect()
+/// Create `path` (which must not exist) holding `bytes`, readable and writable by the current account only from the
+/// moment it exists: the bytes are never in a file that anyone else could open.
+///
+/// - **Unix:** `O_CREAT | O_EXCL` with mode `0600`, then the write and `fsync`.
+/// - **Windows:** the file is created, restricted ([`restrict_file`]: a protected list for this account, `SYSTEM` and
+///   `Administrators`) and written inside a new private staging directory next to `path` ([`restrict_dir`] runs
+///   before the file exists, so the file inherits the private list as it is created). It is then hard-linked to
+///   `path`, which fails if `path` exists, so nothing is ever replaced; the security descriptor travels with the
+///   file. The staging directory is always removed, and `path` is removed again if the final check fails.
+///
+/// An existing `path` is an [`io::ErrorKind::AlreadyExists`] error.
+pub fn create_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        windows::create_private_file(path, bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        if written.is_err() {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+        }
+        written
+    }
 }
 
+/// The name of the private staging directory [`create_private_file`] uses next to `path` on Windows: hidden-style,
+/// unique per process and call, and never a name the program reads.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn staging_dir_name(path: &Path) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or_default();
+    format!(".{name}.new-{}-{n}-{nanos}", std::process::id())
+}
+
+/// The trustees of the allow entries in an SDDL string's DACL that are not `owner_sid`, `SYSTEM` or `Administrators`,
+/// followed by the file's owner when the SDDL names one that is none of those (an owner can always change the list).
+pub fn sddl_foreign_trustees(sddl: &str, owner_sid: &str) -> Vec<String> {
+    let trusted = |t: &str| is_owner(t, owner_sid) || TRUSTED.contains(&t);
+    let mut foreign: Vec<String> = sddl_allow_trustees(sddl)
+        .1
+        .into_iter()
+        .filter(|t| !trusted(t))
+        .collect();
+    if let Some(owner) = sddl_owner(sddl)
+        && !trusted(owner)
+        && !foreign.iter().any(|t| t == owner)
+    {
+        foreign.push(owner.to_owned());
+    }
+    foreign
+}
+
+/// `SYSTEM` and `Administrators`, as SDDL aliases and SIDs: trusted besides the running account.
+const TRUSTED: [&str; 4] = ["SY", "S-1-5-18", "BA", "S-1-5-32-544"];
+
+/// The owner (`O:`) of an SDDL string, if it names one.
+pub fn sddl_owner(sddl: &str) -> Option<&str> {
+    let rest = sddl.strip_prefix("O:")?;
+    let end = rest
+        .find([':', '('])
+        .map_or(rest.len(), |i| i.saturating_sub(1));
+    let owner = &rest[..end];
+    (!owner.is_empty()).then_some(owner)
+}
 /// A readable name for an SDDL trustee in an error message.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn trustee_name(trustee: &str) -> String {
@@ -88,20 +162,72 @@ fn trustee_name(trustee: &str) -> String {
 
 /// The trustees (SIDs or SDDL aliases) of the allow entries in an SDDL string's DACL, and whether the DACL is
 /// protected (`D:P...`). Exposed for tests on every platform.
+///
+/// Every allow type counts: plain (`A`), object (`OA`), callback (`XA`) and callback object (`ZA`) entries. Entries
+/// are split on balanced parentheses, so a conditional expression (which has its own parentheses) stays inside its
+/// entry. The DACL ends where a SACL (`S:`) starts.
 pub fn sddl_allow_trustees(sddl: &str) -> (bool, Vec<String>) {
     let Some(dacl) = sddl.split_once("D:").map(|(_, d)| d) else {
         return (false, Vec::new());
     };
     let flags_end = dacl.find('(').unwrap_or(dacl.len());
     let protected = dacl[..flags_end].contains('P');
-    let trustees = dacl
-        .split('(')
-        .skip(1)
-        .filter_map(|ace| ace.split_once(')').map(|(a, _)| a))
-        .filter(|ace| ace.starts_with("A;"))
-        .filter_map(|ace| ace.rsplit(';').next().map(str::to_owned))
+    let trustees = sddl_aces(&dacl[flags_end..])
+        .into_iter()
+        .filter_map(|ace| {
+            let fields = split_top_level(ace, ';');
+            let allow = matches!(fields.first().copied(), Some("A" | "OA" | "XA" | "ZA"));
+            allow.then(|| fields.get(5).map(|t| t.trim().to_owned()))?
+        })
         .collect();
     (protected, trustees)
+}
+
+/// The entries (without their outer parentheses) at the start of `aces`, up to the first text outside an entry.
+fn sddl_aces(aces: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (i, c) in aces.char_indices() {
+        match c {
+            '(' => {
+                if depth == 0 {
+                    start = i + 1;
+                }
+                depth += 1;
+            }
+            ')' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    out.push(&aces[start..i]);
+                }
+            }
+            // Text between entries (for example `S:` starting the SACL) ends the DACL.
+            _ if depth == 0 => break,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `text` split on `sep` outside parentheses.
+fn split_top_level(text: &str, sep: char) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (i, c) in text.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            c if c == sep && depth == 0 => {
+                out.push(&text[start..i]);
+                start = i + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    out.push(&text[start..]);
+    out
 }
 
 /// Whether an SDDL DACL grants access to nobody but `owner_sid`, `SYSTEM` and `Administrators`, and is protected
@@ -115,9 +241,9 @@ pub fn sddl_is_owner_only(sddl: &str, owner_sid: &str) -> bool {
 pub fn sddl_grants_only_owner(sddl: &str, owner_sid: &str) -> bool {
     let (_, trustees) = sddl_allow_trustees(sddl);
     !trustees.is_empty()
-        && trustees.iter().all(|t| {
-            is_owner(t, owner_sid) || ["SY", "S-1-5-18", "BA", "S-1-5-32-544"].contains(&t.as_str())
-        })
+        && trustees
+            .iter()
+            .all(|t| is_owner(t, owner_sid) || TRUSTED.contains(&t.as_str()))
 }
 
 /// Whether an SDDL trustee is `owner_sid`. SDDL writes some account SIDs as aliases: `LA` is the machine's built-in
@@ -277,6 +403,59 @@ pub mod windows {
         check_private_file(path)
     }
 
+    /// See [`super::create_private_file`].
+    pub fn create_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+        if std::fs::symlink_metadata(path).is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} already exists", path.display()),
+            ));
+        }
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("path has no file name"))?;
+        let staging = parent.join(super::staging_dir_name(path));
+        // `create_dir` fails if the name exists, so a planted directory or link is never used.
+        std::fs::create_dir(&staging).map_err(|e| {
+            super::step_error(
+                &format!("creating the staging directory {}", staging.display()),
+                e,
+            )
+        })?;
+        let staged = staging.join(name);
+        let result = stage_and_link(&staging, &staged, path, bytes);
+        let _ = std::fs::remove_dir_all(&staging);
+        result?;
+        if let Err(e) = check_private_file(path) {
+            let _ = std::fs::remove_file(path);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Restrict `staging`, create `staged` in it, restrict and write it, then hard-link it to `path`.
+    fn stage_and_link(staging: &Path, staged: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+        restrict_dir(staging)?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(staged)
+            .map_err(|e| super::step_error(&format!("creating {}", staged.display()), e))?;
+        // Explicit and protected, so the list stays private wherever the file is linked to.
+        restrict_file(staged)?;
+        file.write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| super::step_error(&format!("writing {}", staged.display()), e))?;
+        drop(file);
+        std::fs::hard_link(staged, path)
+            .map_err(|e| super::step_error(&format!("linking {} into place", path.display()), e))
+    }
+
     /// See [`super::check_private_file`].
     pub fn check_private_file(path: &Path) -> io::Result<()> {
         let sid = current_user_sid()
@@ -373,6 +552,87 @@ mod tests {
             &format!("D:P(D;;FA;;;WD)(A;;FA;;;{me})"),
             me
         ));
+    }
+
+    #[test]
+    fn every_allow_entry_type_counts_and_conditions_do_not_split_entries() {
+        let me = "S-1-5-21-1-2-3-1001";
+        // Object allow and callback allow entries grant access like plain ones.
+        let object = format!(
+            "D:P(A;;FA;;;{me})(OA;;FR;bf967aba-0de6-11d0-a285-00aa003049e2;;BU)(ZA;;FR;;;S-1-5-21-9-9-9-1002)"
+        );
+        assert_eq!(
+            sddl_foreign_trustees(&object, me),
+            ["BU", "S-1-5-21-9-9-9-1002"]
+        );
+        // A conditional (callback) entry with nested parentheses in its condition.
+        let conditional = format!(
+            "D:P(A;;FA;;;{me})(XA;;FR;;;WD;(Member_of {{SID(BA)}} || (@User.dept == \"x\")))(A;;FA;;;SY)"
+        );
+        let (_, trustees) = sddl_allow_trustees(&conditional);
+        assert_eq!(trustees, [me, "WD", "SY"]);
+        assert!(!sddl_grants_only_owner(&conditional, me));
+        // A SACL after the DACL is not read as part of it.
+        let with_sacl = format!("D:P(A;;FA;;;{me})S:(AU;SA;FA;;;WD)");
+        assert_eq!(sddl_allow_trustees(&with_sacl).1, [me]);
+        // Deny and audit entries still name nobody.
+        assert!(sddl_foreign_trustees(&format!("D:P(D;;FA;;;WD)(A;;FA;;;{me})"), me).is_empty());
+    }
+
+    #[test]
+    fn an_untrusted_owner_is_foreign() {
+        let me = "S-1-5-21-1-2-3-1001";
+        let clean = format!("D:P(A;;FA;;;{me})(A;;FA;;;SY)");
+        // Owned by this account, by Administrators or by SYSTEM: fine.
+        for owner in [me, "BA", "SY", "S-1-5-32-544"] {
+            let sddl = format!("O:{owner}G:SY{clean}");
+            assert_eq!(sddl_owner(&sddl), Some(owner));
+            assert!(sddl_foreign_trustees(&sddl, me).is_empty(), "{sddl}");
+        }
+        // Owned by another account: it can rewrite the list, so it is named.
+        let other = "S-1-5-21-9-9-9-1002";
+        let sddl = format!("O:{other}G:SY{clean}");
+        assert_eq!(sddl_foreign_trustees(&sddl, me), [other]);
+        let sddl = format!("O:{other}{clean}");
+        assert_eq!(sddl_owner(&sddl), Some(other));
+        // Named once even when it is also granted access.
+        let sddl = format!("O:{other}D:P(A;;FA;;;{me})(A;;FR;;;{other})");
+        assert_eq!(sddl_foreign_trustees(&sddl, me), [other]);
+        // No owner in the dump: only the list is checked.
+        assert_eq!(sddl_owner(&clean), None);
+    }
+
+    #[test]
+    fn creates_a_private_file_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private.key");
+        create_private_file(&path, b"test-only\n").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"test-only\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // Never replaced.
+        let err = create_private_file(&path, b"other\n").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"test-only\n");
+        // Nothing else is left in the directory (no staging directory on Windows).
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [std::ffi::OsString::from("private.key")]);
+    }
+
+    #[test]
+    fn staging_names_are_unique_and_hidden() {
+        let p = Path::new("dir/capture.key");
+        let a = staging_dir_name(p);
+        let b = staging_dir_name(p);
+        assert_ne!(a, b);
+        assert!(a.starts_with(".capture.key.new-"), "{a}");
     }
 
     #[test]
