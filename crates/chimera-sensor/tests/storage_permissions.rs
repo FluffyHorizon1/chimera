@@ -141,3 +141,93 @@ fn windows_capture_key_acl_is_checked() {
     fs_perm::restrict_file(&inherited).unwrap();
     key::load_key_file(&inherited, KEY_ID).unwrap();
 }
+
+/// `gen-key` on Windows: the key file is private from the moment it exists, even in a folder that grants others read
+/// access, its list is explicit and protected (not inherited from the folder), no staging directory is left behind,
+/// and an existing file is never replaced.
+#[cfg(windows)]
+#[test]
+fn windows_generated_key_is_private_from_creation() {
+    use chimera_event::fs_perm::{self, windows};
+    use chimera_sensor::key;
+    let sid = windows::current_user_sid().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let wide = root.path().join("wide");
+    std::fs::create_dir(&wide).unwrap();
+    let status = std::process::Command::new("icacls")
+        .arg(&wide)
+        .args([
+            "/grant",
+            "*S-1-1-0:(OI)(CI)R",
+            "*S-1-5-32-545:(OI)(CI)R",
+            "/Q",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let path = wide.join("capture.key");
+    key::generate_key_file(&path).unwrap();
+    let sddl = windows::sddl(&path).unwrap();
+    assert!(fs_perm::sddl_is_owner_only(&sddl, &sid), "{sddl}");
+    key::load_key_file(&path, "test-only-gen").unwrap();
+    let names: Vec<_> = std::fs::read_dir(&wide)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["capture.key"], "staging directory left behind");
+
+    // Never replaced; nothing left behind either.
+    let before = std::fs::read(&path).unwrap();
+    assert!(key::generate_key_file(&path).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(std::fs::read_dir(&wide).unwrap().count(), 1);
+}
+
+/// The signing key and the SSH host key are checked on Windows like the capture and TLS client keys: a list that
+/// grants anyone besides the running account, `SYSTEM` and `Administrators` is refused, naming who.
+#[cfg(windows)]
+#[test]
+fn windows_signing_and_ssh_host_key_acls_are_checked() {
+    use chimera_event::fs_perm;
+    use chimera_sensor::ssh_host_key;
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let id = identity::load_or_create(&state).unwrap();
+    signing::load_or_create(&state, id.sensor_id).unwrap();
+    ssh_host_key::load_or_create(&state).unwrap();
+
+    let grant = |path: &std::path::Path, trustee: &str| {
+        let status = std::process::Command::new("icacls")
+            .arg(path)
+            .args(["/grant", trustee, "/Q"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+
+    let key = signing::key_path(&state);
+    for (trustee, name) in [("*S-1-5-32-545:R", "Users"), ("*S-1-1-0:R", "Everyone")] {
+        grant(&key, trustee);
+        let msg = format!(
+            "{:#}",
+            signing::load(&state, id.sensor_id).err().expect("refused")
+        );
+        assert!(msg.contains("other accounts"), "{msg}");
+        assert!(msg.contains(name), "{msg}");
+        fs_perm::restrict_file(&key).unwrap();
+        signing::load(&state, id.sensor_id).unwrap().unwrap();
+    }
+
+    let host = ssh_host_key::path(&state);
+    grant(&host, "*S-1-5-32-545:R");
+    let msg = format!(
+        "{:#}",
+        ssh_host_key::load_or_create(&state).err().expect("refused")
+    );
+    assert!(msg.contains("other accounts"), "{msg}");
+    assert!(msg.contains("Users"), "{msg}");
+    fs_perm::restrict_file(&host).unwrap();
+    let (_, created) = ssh_host_key::load_or_create(&state).unwrap();
+    assert!(!created);
+}
