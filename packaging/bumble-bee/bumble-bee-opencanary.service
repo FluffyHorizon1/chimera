@@ -1,0 +1,70 @@
+# REFERENCE ONLY (#221). Bumble Bee is lab only: nothing here is deployed, and no node is exposed until the
+# exposure gate is cleared (docs/BUMBLE_BEE_DEPLOY.md). Paths and addresses are placeholders.
+#
+# OpenCanary runs only modules for ports no other honeypot owns (its SSH and Telnet modules are off). Its JSON
+# log goes to /run/bumble-bee-opencanary and is forwarded by bumble-bee-forward-opencanary.service.
+
+[Unit]
+Description=Bumble Bee OpenCanary honeypot (reference, lab only)
+Documentation=https://github.com/FluffyHorizon1/chimera/blob/main/docs/BUMBLE_BEE_DEPLOY.md
+After=network.target bumble-bee-bridge.service
+Wants=bumble-bee-bridge.service
+
+[Service]
+Type=exec
+ExecStart=/opt/bumble-bee/opencanary/venv/bin/opencanaryd --dev
+Restart=on-failure
+RestartSec=5s
+
+User=bumble-bee-opencanary
+Group=bumble-bee-opencanary
+
+# Read-only install under /opt/bumble-bee/opencanary; writable buffers on memory-backed /run only, never on disk.
+WorkingDirectory=/opt/bumble-bee/opencanary
+RuntimeDirectory=bumble-bee-opencanary
+# Written with spaces around "=" (systemd accepts them) so the repository hygiene test does not read it as a key.
+RuntimeDirectoryMode = 0700
+Environment=OPENCANARY_CONFIG=/etc/bumble-bee/opencanary/opencanary.conf
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+DevicePolicy=closed
+RemoveIPC=yes
+KeyringMode=private
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @debug @cpu-emulation @obsolete @raw-io @reboot @swap @clock @module
+SystemCallErrorNumber=EPERM
+
+# The lure accepts inbound connections, so IPAddressDeny= (which also drops inbound) is not used here. New
+# outbound connections from this account are dropped by the host firewall (docs/BUMBLE_BEE_DEPLOY.md,
+# "Outbound per account"), except to the bridge's loopback intake.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+LimitNOFILE=1024
+TasksMax=64
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

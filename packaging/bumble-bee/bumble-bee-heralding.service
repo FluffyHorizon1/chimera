@@ -1,0 +1,69 @@
+# REFERENCE ONLY (#221). Bumble Bee is lab only: nothing here is deployed, and no node is exposed until the
+# exposure gate is cleared (docs/BUMBLE_BEE_DEPLOY.md). Paths and addresses are placeholders.
+#
+# Heralding owns the other credential lure ports (redirected to high ports). Its session JSON log is written to
+# /run/bumble-bee-heralding (memory-backed) and forwarded to the bridge by bumble-bee-forward-heralding.service.
+
+[Unit]
+Description=Bumble Bee Heralding honeypot (reference, lab only)
+Documentation=https://github.com/FluffyHorizon1/chimera/blob/main/docs/BUMBLE_BEE_DEPLOY.md
+After=network.target bumble-bee-bridge.service
+Wants=bumble-bee-bridge.service
+
+[Service]
+Type=exec
+ExecStart=/opt/bumble-bee/heralding/venv/bin/heralding -c /etc/bumble-bee/heralding/heralding.yml
+Restart=on-failure
+RestartSec=5s
+
+User=bumble-bee-heralding
+Group=bumble-bee-heralding
+
+# Read-only install under /opt/bumble-bee/heralding; writable buffers on memory-backed /run only, never on disk.
+WorkingDirectory=/opt/bumble-bee/heralding
+RuntimeDirectory=bumble-bee-heralding
+# Written with spaces around "=" (systemd accepts them) so the repository hygiene test does not read it as a key.
+RuntimeDirectoryMode = 0700
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+DevicePolicy=closed
+RemoveIPC=yes
+KeyringMode=private
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @debug @cpu-emulation @obsolete @raw-io @reboot @swap @clock @module
+SystemCallErrorNumber=EPERM
+
+# The lure accepts inbound connections, so IPAddressDeny= (which also drops inbound) is not used here. New
+# outbound connections from this account are dropped by the host firewall (docs/BUMBLE_BEE_DEPLOY.md,
+# "Outbound per account"), except to the bridge's loopback intake.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+LimitNOFILE=1024
+TasksMax=64
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

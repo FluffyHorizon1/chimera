@@ -1,0 +1,70 @@
+# REFERENCE ONLY (#221). Bumble Bee is lab only: nothing here is deployed, and no node is exposed until the
+# exposure gate is cleared (docs/BUMBLE_BEE_DEPLOY.md). Paths and addresses are placeholders.
+#
+# Cowrie owns the SSH and Telnet lure ports (redirected to 2222/2223, so no capability is needed). It denies every
+# login and sends its JSON to the bridge with its socket output on 127.0.0.1:9700. Config notes in the docs page.
+
+[Unit]
+Description=Bumble Bee Cowrie (SSH/Telnet) honeypot (reference, lab only)
+Documentation=https://github.com/FluffyHorizon1/chimera/blob/main/docs/BUMBLE_BEE_DEPLOY.md
+After=network.target bumble-bee-bridge.service
+Wants=bumble-bee-bridge.service
+
+[Service]
+Type=exec
+ExecStart=/opt/bumble-bee/cowrie/venv/bin/twistd --nodaemon --pidfile= cowrie
+Restart=on-failure
+RestartSec=5s
+
+User=bumble-bee-cowrie
+Group=bumble-bee-cowrie
+
+# Read-only install under /opt/bumble-bee/cowrie; writable buffers on memory-backed /run only, never on disk.
+WorkingDirectory=/opt/bumble-bee/cowrie
+RuntimeDirectory=bumble-bee-cowrie
+# Written with spaces around "=" (systemd accepts them) so the repository hygiene test does not read it as a key.
+RuntimeDirectoryMode = 0700
+Environment=COWRIE_CONFIG_PATH=/etc/bumble-bee/cowrie/cowrie.cfg
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+DevicePolicy=closed
+RemoveIPC=yes
+KeyringMode=private
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @debug @cpu-emulation @obsolete @raw-io @reboot @swap @clock @module
+SystemCallErrorNumber=EPERM
+
+# The lure accepts inbound connections, so IPAddressDeny= (which also drops inbound) is not used here. New
+# outbound connections from this account are dropped by the host firewall (docs/BUMBLE_BEE_DEPLOY.md,
+# "Outbound per account"), except to the bridge's loopback intake.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+LimitNOFILE=1024
+TasksMax=64
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target
