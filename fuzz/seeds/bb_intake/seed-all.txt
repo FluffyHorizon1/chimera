@@ -1,0 +1,21 @@
+{"eventid":"cowrie.session.connect","session":"c0ffee01","protocol":"ssh","src_ip":"198.51.100.20","src_port":50122,"dst_ip":"203.0.113.10","dst_port":22,"timestamp":"2026-12-10T00:00:00.000000Z","sensor":"lab"}
+{"eventid":"cowrie.client.version","session":"c0ffee01","version":"SSH-2.0-OpenSSH_9.6","src_ip":"198.51.100.20"}
+{"eventid":"cowrie.client.kex","session":"c0ffee01","hassh":"ec7378c1a92f5a8dde7e8b7a1ddf33d1","hasshAlgorithms":"curve25519-sha256,ecdh-sha2-nistp256;aes128-ctr,aes256-ctr;hmac-sha2-256;none","src_ip":"198.51.100.20"}
+{"eventid":"cowrie.login.failed","session":"c0ffee01","username":"root","password":"fixture-pw-1","src_ip":"198.51.100.20"}
+{"eventid":"cowrie.login.failed","session":"c0ffee01","username":"admin","password":"fixture-pw-2","src_ip":"198.51.100.20"}
+{"eventid":"cowrie.session.connect","session":"c0ffee02","protocol":"telnet","src_ip":"2001:db8::7","src_port":40001,"dst_ip":"2001:db8::1","dst_port":23}
+{"eventid":"cowrie.login.failed","session":"c0ffee02","username":"user","password":"","src_ip":"2001:db8::7"}
+{"eventid":"cowrie.command.input","session":"c0ffee02","input":"uname -a"}
+{"eventid":"cowrie.session.closed","session":"c0ffee01","duration":2.5}
+{"eventid":"cowrie.session.connect","session":"c0ffee03","protocol":"ssh","src_ip":"198.51.100.21","src_port":50200,"dst_ip":"203.0.113.10","dst_port":22}
+{"eventid":"cowrie.client.version","session":"c0ffee03","version":"SSH-2.0-libssh2_1.11.0"}
+{"eventid":"cowrie.session.closed","session":"c0ffee03","duration":"0.25"}
+{"eventid":"cowrie.session.closed","session":"c0ffee02","duration":1}
+{"timestamp":"2026-12-10 00:00:00.000000","duration":3,"session_id":"7d7e2a40-0b57-4b8e-9f3a-4e1d2c3b4a51","source_ip":"198.51.100.30","source_port":51234,"destination_ip":"203.0.113.11","destination_port":80,"protocol":"http","num_auth_attempts":2,"auth_attempts":[{"timestamp":"2026-12-10 00:00:01.000000","username":"admin","password":"fixture-pw-3"},{"timestamp":"2026-12-10 00:00:02.000000","username":"admin","password":"fixture-pw-4"}],"session_ended":true,"auxiliary_data":{}}
+{"timestamp":"2026-12-10 00:00:05.000000","duration":1,"session_id":"8e8f3b51-1c68-4c9f-8a4b-5f2e3d4c5b62","source_ip":"198.51.100.31","source_port":51300,"destination_ip":"203.0.113.11","destination_port":21,"protocol":"ftp","num_auth_attempts":1,"auth_attempts":[{"timestamp":"2026-12-10 00:00:05.500000","username":"anonymous","password":"fixture-pw-5"}],"session_ended":true,"auxiliary_data":{}}
+{"timestamp":"2026-12-10 00:00:07.000000","duration":0.5,"session_id":"9f904c62-2d79-4da0-9b5c-6a3f4e5d6c73","source_ip":"198.51.100.32","source_port":51400,"destination_ip":"203.0.113.11","destination_port":23,"protocol":"telnet","num_auth_attempts":0,"auth_attempts":[],"session_ended":true,"auxiliary_data":{}}
+{"dst_host":"203.0.113.12","dst_port":22,"local_time":"2026-12-10 00:00:00.000000","logdata":{"LOCALVERSION":"SSH-2.0-OpenSSH_8.9","PASSWORD":"fixture-pw-6","REMOTEVERSION":"SSH-2.0-Go","USERNAME":"pi"},"logtype":4002,"node_id":"lab-node","src_host":"198.51.100.40","src_port":52000,"utc_time":"2026-12-10 00:00:00.000000"}
+{"dst_host":"203.0.113.12","dst_port":8080,"local_time":"2026-12-10 00:00:01.000000","logdata":{"HOSTNAME":"lab","PASSWORD":"fixture-pw-7","PATH":"/index.html","USERAGENT":"curl/8.0","USERNAME":"admin"},"logtype":3001,"node_id":"lab-node","src_host":"198.51.100.41","src_port":52100,"utc_time":"2026-12-10 00:00:01.000000"}
+{"dst_host":"203.0.113.12","dst_port":3389,"local_time":"2026-12-10 00:00:02.000000","logdata":{"USERNAME":"administrator"},"logtype":14001,"node_id":"lab-node","src_host":"198.51.100.42","src_port":52200,"utc_time":"2026-12-10 00:00:02.000000"}
+{"dst_host":"","dst_port":-1,"local_time":"2026-12-10 00:00:03.000000","logdata":{"msg":{"logdata":"Canary running!!!"}},"logtype":1001,"node_id":"lab-node","src_host":"","src_port":-1,"utc_time":"2026-12-10 00:00:03.000000"}
+{"dst_host":"203.0.113.12","dst_port":23,"local_time":"2026-12-10 00:00:04.000000","logdata":{"PASSWORD":"fixture-pw-8","USERNAME":"support"},"logtype":6001,"node_id":"lab-node","src_host":"198.51.100.43","src_port":52300,"utc_time":"2026-12-10 00:00:04.000000"}

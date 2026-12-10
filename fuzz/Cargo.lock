@@ -211,6 +211,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "bumble-bee-bridge"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "chimera-event",
+ "clap",
+ "getrandom 0.4.3",
+ "hmac",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -292,6 +312,7 @@ dependencies = [
 name = "chimera-fuzz"
 version = "0.0.0"
 dependencies = [
+ "bumble-bee-bridge",
  "chimera-event",
  "chimera-sensor",
  "chimera-ship",

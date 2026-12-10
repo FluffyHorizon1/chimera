@@ -1,0 +1,3 @@
+{"eventid":"cowrie.login.failed"
+[]
+not json

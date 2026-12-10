@@ -1,0 +1,3 @@
+{"eventid":"cowrie.session.connect","session":"c0ffee01","protocol":"ssh","src_ip":"198.51.100.20","src_port":50122,"dst_ip":"203.0.113.10","dst_port":22,"timestamp":"2026-12-10T00:00:00.000000Z","sensor":"lab"}
+{"eventid":"cowrie.client.version","session":"c0ffee01","version":"SSH-2.0-OpenSSH_9.6","src_ip":"198.51.100.20"}
+{"eventid":"cowrie.client.kex","session":"c0ffee01","hassh":"ec7378c1a92f5a8dde7e8b7a1ddf33d1","hasshAlgorithms":"curve25519-sha256,ecdh-sha2-nistp256;aes128-ctr,aes256-ctr;hmac-sha2-256;none","src_ip":"198.51.100.20"}

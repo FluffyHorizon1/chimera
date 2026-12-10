@@ -20,6 +20,7 @@ zeroize = "1"
 chimera-event = { path = "../crates/chimera-event" }
 chimera-sensor = { path = "../crates/chimera-sensor" }
 chimera-ship = { path = "../crates/chimera-ship" }
+bumble-bee-bridge = { path = "../crates/bumble-bee-bridge" }
 
 [profile.release]
 debug = 1
@@ -111,6 +112,34 @@ bench = false
 [[bin]]
 name = "heartbeat_ssh_summary"
 path = "fuzz_targets/heartbeat_ssh_summary.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bb_intake"
+path = "fuzz_targets/bb_intake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bb_cowrie"
+path = "fuzz_targets/bb_cowrie.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bb_heralding"
+path = "fuzz_targets/bb_heralding.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bb_opencanary"
+path = "fuzz_targets/bb_opencanary.rs"
 test = false
 doc = false
 bench = false

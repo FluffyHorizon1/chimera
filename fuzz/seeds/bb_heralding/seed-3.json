@@ -1,0 +1,1 @@
+{"timestamp":"2026-12-10 00:00:07.000000","duration":0.5,"session_id":"9f904c62-2d79-4da0-9b5c-6a3f4e5d6c73","source_ip":"198.51.100.32","source_port":51400,"destination_ip":"203.0.113.11","destination_port":23,"protocol":"telnet","num_auth_attempts":0,"auth_attempts":[],"session_ended":true,"auxiliary_data":{}}
