@@ -50,3 +50,57 @@ Nodes are rebuilt from a golden image on a schedule. Options (ADR 0010; the choi
 2. A new identity and key per rebuild, with automated enrolment at the collector and retirement of old identities.
 3. Not recommended: re-provisioning the same key from outside the node, because the signing key would then exist off
    the node.
+
+## Intake and Cowrie mapping (#218)
+
+`bumble-bee-bridge run --config <file>` listens on a **loopback-only** TCP intake for newline-delimited JSON, maps
+each line and appends signed `chimera.event/1` records to its spool (`events-YYYY-MM-DD.jsonl`, owner-only, daily size
+cap). `check-config` validates a file and prints a summary with no secrets; `enrolment` prints the enrolment record.
+
+```toml
+[node]
+tenant = "scs"
+deployment_id = "bumble-bee"
+environment = "lab"                  # only "lab" is accepted
+state_dir = "/var/lib/bumble-bee/state"
+
+[intake]
+listen = "127.0.0.1:9700"            # loopback only; there is no expose opt-in
+max_line_bytes = 65536               # 1024..=1048576; longer lines are dropped and counted
+max_connections = 8                  # 1..=64
+
+[capture]
+password = "hmac_sha256"             # or "none" (length only); "plain" and "sha256" are refused
+key_file = "/etc/bumble-bee/capture.key"   # hex, owner-only
+key_id = "bb-capture-1"
+
+[spool]
+dir = "/run/bumble-bee/spool"        # memory-backed storage on a node
+max_daily_bytes = 67108864
+
+[health]
+heartbeat_secs = 3600                # 0 (off) or 300..=86400
+```
+
+Unknown keys are rejected. Lines that are not JSON objects, lack required members, belong to no open session, or
+have an event type the bridge does not map are dropped and counted, never guessed. The bridge opens no outbound
+connection (refused in this crate by `clippy.toml`).
+
+| Cowrie `eventid` | Event |
+| --- | --- |
+| `cowrie.session.connect` | `session.start` (`sensor.decoy` `ssh` or `telnet`, `sensor.profile` `cowrie`) |
+| `cowrie.login.failed` | `auth.attempt` (`ssh_password` or `telnet_login`; `success` is always `false`) |
+| `cowrie.session.closed` | `session.end` (`duration_ms`) |
+| `cowrie.login.success` | nothing; counted and warned about (Cowrie must deny every login) |
+
+`ts` is the time the bridge mapped the event. Heralding and OpenCanary, and the remaining Cowrie events, follow in #219.
+
+## No cleartext password is ever written (release blocker)
+
+A password exists only in memory while its line is mapped. It is recorded as HMAC-SHA256 plus length with a
+`key_id` (or length only), and the buffers the bridge holds it in are zeroized. `plain` is refused by the
+configuration. `tests/no_cleartext_on_disk.rs` runs the real intake on loopback with canary passwords in every
+shape the bridge handles (mapped attempts, an attempt outside a session, a reported successful login, an unknown
+event type, malformed, over-long and incomplete lines), then scans every file the bridge wrote and its complete log
+output for each canary in raw, hex and base64 forms. Any hit fails the required test jobs. The same check must pass
+on a node's image before it is used and after every rebuild (#224).

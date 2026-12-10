@@ -14,10 +14,20 @@ workspace = true
 [dependencies]
 chimera-event = { workspace = true }
 anyhow = { workspace = true }
+clap = { workspace = true }
 getrandom = { workspace = true }
+hmac = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+base64 = { workspace = true }
+boon = { workspace = true }
 tempfile = { workspace = true }

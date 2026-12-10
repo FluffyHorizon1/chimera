@@ -309,10 +309,20 @@ name = "bumble-bee-bridge"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
+ "boon",
  "chimera-event",
+ "clap",
  "getrandom 0.4.3",
+ "hmac",
+ "serde",
  "serde_json",
+ "sha2",
  "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
  "zeroize",
 ]

@@ -1,0 +1,22 @@
+# Clippy settings for bumble-bee-bridge. Clippy reads the nearest clippy.toml only, so this repeats the workspace
+# settings (../../clippy.toml) and adds the bridge's own rule.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+# The bridge never opens an outbound connection and never resolves a name (ADR 0010, as #18 for the sensor).
+# It only accepts loopback connections from the honeypots. These calls are refused in the bridge code; test code
+# that plays a honeypot's side opts out with #![allow(clippy::disallowed_methods)].
+disallowed-methods = [
+    { path = "std::net::TcpStream::connect", reason = "the bridge makes no outbound connections (ADR 0010)" },
+    { path = "std::net::TcpStream::connect_timeout", reason = "the bridge makes no outbound connections (ADR 0010)" },
+    { path = "std::net::UdpSocket::bind", reason = "the bridge uses no UDP (ADR 0010)" },
+    { path = "std::net::UdpSocket::connect", reason = "the bridge makes no outbound connections (ADR 0010)" },
+    { path = "std::net::UdpSocket::send_to", reason = "the bridge makes no outbound connections (ADR 0010)" },
+    { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "the bridge never resolves names (ADR 0010)" },
+    { path = "tokio::net::TcpStream::connect", reason = "the bridge makes no outbound connections (ADR 0010)" },
+    { path = "tokio::net::TcpSocket::connect", reason = "the bridge makes no outbound connections (ADR 0010)" },
+    { path = "tokio::net::UdpSocket::bind", reason = "the bridge uses no UDP (ADR 0010)" },
+    { path = "tokio::net::UdpSocket::connect", reason = "the bridge makes no outbound connections (ADR 0010)" },
+    { path = "tokio::net::UdpSocket::send_to", reason = "the bridge makes no outbound connections (ADR 0010)" },
+    { path = "tokio::net::lookup_host", reason = "the bridge never resolves names (ADR 0010)" },
+]
