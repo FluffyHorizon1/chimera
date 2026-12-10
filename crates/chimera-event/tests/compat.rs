@@ -237,6 +237,8 @@ fn cases() -> Vec<(&'static str, Event)> {
         truncated: false,
         urls: None,
         urls_truncated: false,
+        line_bytes: None,
+        line_sha256: None,
     }));
     bodies.push(EventBody::CommandAttempt(CommandAttempt {
         command: std::num::NonZeroU32::MAX,
@@ -245,6 +247,11 @@ fn cases() -> Vec<(&'static str, Event)> {
         truncated: true,
         urls: Some(vec!["http://192.0.2.44/a".into()]),
         urls_truncated: true,
+        // #58 phase 1 (proposed, not yet agreed): a cut line's full length and digest.
+        line_bytes: Some(4096),
+        line_sha256: Some(
+            "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08".into(),
+        ),
     }));
     // #22 phase 1 (agreed, rev 1): SSH handshakes at both stages, every optional field and flag, and the SSH
     // session summary. These records come from the SSH decoy (sensor.decoy "ssh").

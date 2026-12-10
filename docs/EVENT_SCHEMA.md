@@ -478,6 +478,8 @@ is still recorded as the username of the `auth.attempt` that follows.
 | `truncated` | `true`, optional | The line was cut: it exceeded 1024 bytes, or the decoy's line limit (`telnet.max_line_bytes`). `true` or omitted, never `false`. |
 | `urls` | array of strings, optional | Absolute URLs taken from the command, 1 to 8 entries, omitted when empty, never `null` (the reader and the schema reject `null`). Each entry is at most 256 bytes, has no userinfo, query or fragment, and is an absolute URL whose scheme is lowercase and one of `http`, `https`, `ftp` or `tftp`. |
 | `urls_truncated` | `true`, optional | More URLs were present than the 8-entry cap. `true` or omitted, never `false`. |
+| `line_bytes` | integer 1..=4294967295, optional | **Proposed (#58 phase 1, would be field rev 2), not yet agreed with the SIEM.** Bytes received for the line, including those not kept (line terminators and NUL excluded). Only with `line_sha256`, only when `truncated` is `true`, and greater than the length of `line`. Written only with `telnet.command_digest`. |
+| `line_sha256` | string, 64 lowercase hex, optional | **Proposed, as `line_bytes`.** SHA-256 of the bytes counted in `line_bytes`. A digest only; the bytes not kept are never stored. |
 
 Anything over a limit fails SIEM v5.2 strict parse; the SIEM does not truncate or coerce it. The Chimera reader
 (`Event::from_json`, through `CommandAttempt::check`) and the JSON Schema reject it too; the schema's `maxLength`

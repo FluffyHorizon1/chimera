@@ -208,10 +208,21 @@ fn clean(url: &str, scheme_len: usize) -> Option<String> {
     has_host.then_some(url)
 }
 
+/// [`telnet_login_with_digest`] without a digest: the agreed rev 1 body.
+pub fn telnet_login(bytes: &[u8], truncated: bool, command: NonZeroU32) -> Option<CommandAttempt> {
+    telnet_login_with_digest(bytes, truncated, command, None)
+}
+
 /// The `command.attempt` body for a line typed at a Telnet login prompt, or `None` when the line is not a command.
 /// `command` is the 1-based number of this command in the session; `truncated` is set when the decoy already cut the
-/// line.
-pub fn telnet_login(bytes: &[u8], truncated: bool, command: NonZeroU32) -> Option<CommandAttempt> {
+/// line. `whole` is the number of bytes received for the line and their SHA-256 (`telnet.command_digest`); it is
+/// recorded only when the line ends up truncated, because otherwise the line itself is the whole artifact.
+pub fn telnet_login_with_digest(
+    bytes: &[u8],
+    truncated: bool,
+    command: NonZeroU32,
+    whole: Option<(u64, [u8; 32])>,
+) -> Option<CommandAttempt> {
     let text = String::from_utf8_lossy(bytes);
     if !is_command(&text) {
         return None;
@@ -219,13 +230,21 @@ pub fn telnet_login(bytes: &[u8], truncated: bool, command: NonZeroU32) -> Optio
     let mut line = strip_urls(&text);
     let cut_here = cut(&mut line, MAX_COMMAND_LINE_BYTES);
     let (urls, urls_truncated) = urls(&text);
+    let truncated = truncated || cut_here;
+    // Only a line that was cut has bytes that are not in the event; the digest stands in for them.
+    let digest = whole
+        .filter(|_| truncated)
+        .and_then(|(bytes, digest)| Some((u32::try_from(bytes).ok()?, digest)))
+        .filter(|(bytes, _)| usize::try_from(*bytes).is_ok_and(|b| b > line.len()));
     Some(CommandAttempt {
         command,
         context: CommandContext::TelnetLogin,
         line,
-        truncated: truncated || cut_here,
+        truncated,
         urls: (!urls.is_empty()).then_some(urls),
         urls_truncated,
+        line_bytes: digest.map(|(bytes, _)| bytes),
+        line_sha256: digest.map(|(_, digest)| crate::capture::lower_hex(&digest)),
     })
 }
 
@@ -338,5 +357,31 @@ mod tests {
             "{json}"
         );
         assert!(!json.bytes().any(|c| c < 0x20), "{json}");
+    }
+
+    #[test]
+    fn the_digest_is_recorded_only_for_a_cut_line() {
+        let one = NonZeroU32::MIN;
+        let digest = [0xab; 32];
+        // A line kept whole carries no digest even when one is offered.
+        let whole =
+            telnet_login_with_digest(b"wget http://192.0.2.1/x", false, one, Some((23, digest)))
+                .unwrap();
+        assert_eq!((whole.line_bytes, whole.line_sha256), (None, None));
+        // A cut line carries the full length and the digest, and passes the reader's check.
+        let cut =
+            telnet_login_with_digest(b"wget http://192.0.2.1/x", true, one, Some((5000, digest)))
+                .unwrap();
+        assert_eq!(cut.line_bytes, Some(5000));
+        assert_eq!(cut.line_sha256.as_deref(), Some("ab".repeat(32).as_str()));
+        cut.check().unwrap();
+        // A length that does not exceed the kept line is dropped rather than written.
+        let short =
+            telnet_login_with_digest(b"wget http://192.0.2.1/x", true, one, Some((3, digest)))
+                .unwrap();
+        assert_eq!((short.line_bytes, short.line_sha256), (None, None));
+        // The rev 1 entry point never writes them.
+        let plain = telnet_login(b"wget http://192.0.2.1/x", true, one).unwrap();
+        assert_eq!((plain.line_bytes, plain.line_sha256), (None, None));
     }
 }
