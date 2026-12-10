@@ -2,7 +2,17 @@
 
 `.github/workflows/release.yml` builds the assets for a release tag and attaches them to the release for that tag
 once it exists. It never creates, edits or publishes a release, never pushes a tag and never publishes to a registry.
-A maintainer pushes the tag and publishes the release; the workflow only builds and uploads assets.
+A maintainer pushes the tag and creates the release; the workflow only builds, attests and uploads assets.
+
+Create the release as a **pre-release that is not marked latest** (v0.x releases are pre-releases):
+
+```sh
+gh release create vX.Y.Z --repo FluffyHorizon1/chimera --verify-tag --prerelease --latest=false \
+  --title vX.Y.Z --notes-file <notes>
+```
+
+`--verify-tag` refuses to create a tag that was not pushed first. Promoting a release to latest is a separate, manual
+decision for the owner.
 
 ## Draft artefacts (every push to `main`)
 
@@ -37,10 +47,12 @@ or a pull request:
 - A pushed tag `vX.Y.Z` or `vX.Y.Z-pre`: builds the binaries, SBOMs and checksums. If a release for the tag already
   exists, the upload job attaches them (after approval, see below); otherwise they stay as workflow artefacts (7 days)
   and nothing is uploaded.
-- `workflow_dispatch` with a `tag` input: rebuilds and uploads (`--clobber`) the assets for an existing release. Use
-  this after publishing a release whose tag was pushed earlier.
+- `workflow_dispatch` with a `tag` input: builds and uploads the assets for an existing release. Use this after
+  creating a release whose tag was pushed earlier.
 
-The run fails if the tag isn't `vX.Y.Z[-pre]`, or, when run by hand, if no release exists for it.
+The run fails if the tag isn't `vX.Y.Z[-pre]`, or, when run by hand, if no release exists for it. The upload never
+replaces assets (there is no `--clobber`): if any asset name is already attached to the release, the job fails before
+attesting or uploading anything. To rebuild, the owner deletes the old assets first and approves the re-run.
 
 ## Approval
 
@@ -59,10 +71,21 @@ For each tag `vX.Y.Z`:
 | `<binary>-vX.Y.Z-<target>.cdx.json` | CycloneDX 1.5 JSON SBOM per binary and target (`cargo-cyclonedx`, pinned, installed with `--locked`) |
 | `SHA256SUMS` | SHA-256 of every other asset |
 
-To check a download, run `sha256sum -c SHA256SUMS --ignore-missing` in the download directory.
+The Windows binaries carry a version resource (file and product version, product name, description, and the build
+commit in Comments), embedded by `tools/build-version.rs` with the `winresource` build-dependency on Windows hosts.
+Release and draft-artefact builds set `CHIMERA_REQUIRE_VERSION_RESOURCE=1`, so a missing resource compiler fails the
+build instead of shipping a binary without it.
 
-Signing and build provenance for release assets are planned in [ADR 0006](adr/0006-release-signing-provenance.md)
-(proposed). Until they are implemented, `SHA256SUMS` is the only check.
+To check a download, run `sha256sum -c SHA256SUMS --ignore-missing` in the download directory, then check its build
+provenance. The approved upload job attests every binary, SBOM and `SHA256SUMS` with `actions/attest-build-provenance`
+(GitHub artifact attestation, SLSA v1 provenance):
+
+```sh
+gh attestation verify chimera-sensor-vX.Y.Z-x86_64-unknown-linux-gnu --repo FluffyHorizon1/chimera
+```
+
+Releases before this change (v0.1.x, v0.2.0) have no attestations. Signing `SHA256SUMS` is still planned in
+[ADR 0006](adr/0006-release-signing-provenance.md).
 
 ## SBOM on every push to `main`
 
@@ -76,7 +99,8 @@ workflow as planned in ADR 0006, keyless and only in the owner-approved upload j
 ## Permissions
 
 The workflow's token is `contents: read` everywhere except the final upload job, which gets `contents: write` to
-attach the assets and runs only after the `release` Environment approval. It uses only `GITHUB_TOKEN`; there are no other secrets. Actions are pinned by commit SHA and
+attach the assets, plus `id-token: write` and `attestations: write` for build provenance, and runs only after the
+`release` Environment approval. It uses only `GITHUB_TOKEN`; there are no other secrets. Actions are pinned by commit SHA and
 checkouts don't persist credentials. Builds don't use a cache.
 
 ## Dry run

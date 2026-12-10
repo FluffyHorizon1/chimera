@@ -25,6 +25,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
+  # Windows builds must embed the version resource (tools/build-version.rs); a missing resource compiler fails.
+  CHIMERA_REQUIRE_VERSION_RESOURCE: "1"
   # Pinned cosign release, checked against its SHA-256 before use; bump deliberately.
   COSIGN_VERSION: v3.1.6
   COSIGN_SHA256: 318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6
@@ -72,6 +74,19 @@ jobs:
           "dist/chimera-sensor-$short-$TARGET$EXT" --version
           "dist/chimera-ship-$short-$TARGET$EXT" --version
           (cd dist && sha256sum -- * > "SHA256SUMS-$TARGET" && cat "SHA256SUMS-$TARGET")
+      - name: Check the Windows version resource
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          foreach ($bin in 'chimera-sensor', 'chimera-ship') {
+            $info = (Get-Item "target/$env:TARGET/release/$bin.exe").VersionInfo
+            "$bin : ProductName='$($info.ProductName)' FileVersion='$($info.FileVersion)' InternalName='$($info.InternalName)'"
+            if ($info.ProductName -ne 'Chimera' -or $info.InternalName -ne $bin -or -not $info.FileVersion) {
+              throw "$bin.exe has no or an unexpected version resource"
+            }
+          }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: draft-${{ matrix.target }}
