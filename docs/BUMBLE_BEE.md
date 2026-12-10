@@ -92,7 +92,6 @@ connection (refused in this crate by `clippy.toml`).
 | `cowrie.login.failed` | `auth.attempt` (`ssh_password` or `telnet_login`; `success` is always `false`) |
 | `cowrie.session.closed` | `session.end` (`duration_ms`) |
 | `cowrie.login.success` | nothing; counted and warned about (Cowrie must deny every login) |
-
 | `cowrie.client.version` / `cowrie.client.kex` | one `ssh.handshake` per session: stage `kexinit` with `hassh`, or stage `version` at the end of a session without a key exchange offer |
 
 `ts` is the time the bridge mapped the event.
