@@ -18,6 +18,7 @@ one from [TEMPLATE.md](TEMPLATE.md). Status is one of:
 | [0007](0007-password-capture-mode.md) | Password and raw-input capture mode | accepted (#24) |
 | [0008](0008-sensor-identity.md) | Sensor identity | accepted (#13, #75) |
 | [0009](0009-loopback-default-and-exposure.md) | Loopback-only listeners, the expose opt-in and the exposure gate | accepted (#15; the gate is #49) |
+| [0010](0010-bumble-bee-companion.md) | Bumble Bee as a companion of Chimera | proposed (#217); acceptance is the owner's call. No Bumble Bee node is exposed before the #49 gate. |
 
 0001 also records the shipping **transport** choice: a separate `chimera-ship` process, agent-protocol v2 framing
 and mTLS to one configured endpoint, with a `transport::Connector` seam for a later collector. 0004 is the
