@@ -16,7 +16,7 @@
 //! process listings and crash reports. Container deployments mount the key as a secret file instead.
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -136,22 +136,13 @@ pub fn generate_key_file(path: &Path) -> Result<()> {
     }
     text.push('\n');
 
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path).with_context(|| {
-        format!("creating {shown} (an existing key file is never overwritten; choose a new path to rotate)")
+    // Owner-only from the moment the file exists (mode 0600 on Unix; on Windows a private list set before the key is
+    // written), never replacing an existing file.
+    chimera_event::fs_perm::create_private_file(path, text.as_bytes()).with_context(|| {
+        format!(
+            "creating {shown} (an existing key file is never overwritten; choose a new path to rotate)"
+        )
     })?;
-    file.write_all(text.as_bytes())
-        .and_then(|()| file.sync_all())
-        .with_context(|| format!("writing {shown}"))?;
-    // Windows: the counterpart of mode 0600, so the file is accepted by `load_key_file` (a no-op elsewhere).
-    chimera_event::fs_perm::restrict_file(path)
-        .with_context(|| format!("restricting access to {shown}"))?;
     Ok(())
 }
 

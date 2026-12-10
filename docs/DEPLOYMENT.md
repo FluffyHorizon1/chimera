@@ -276,8 +276,9 @@ CI, but the controls below that exist on Linux do not all have a Windows counter
   account gets Modify on its state and spool folders; the shipper account gets Read on the spool folder and on
   `sensor-id` only (not `signing-key`), and Modify on its own state folder; the sensor account gets Read on the
   shipper's cursor. Disable inheritance and remove access for `Users`.
-- Keep the capture key and the TLS client key readable only by the account that uses them. Both programs refuse a key whose
-  ACL grants anyone else access, and say how to fix it (`icacls <file> /inheritance:r /grant:r "*<your SID>:R"`).
+- Keep the capture key, the TLS client key, the signing key and the SSH host key readable only by the account that
+  uses them. Both programs refuse a key whose ACL grants anyone else access, and say how to fix it
+  (`icacls <file> /inheritance:r /grant:r "*<your SID>:R"`).
 
 ### Windows: what is not covered yet
 
@@ -286,7 +287,7 @@ CI, but the controls below that exist on Linux do not all have a Windows counter
 | In-process confinement | Landlock (files, TCP ports, and more) | None. The service account, file permissions and the firewall rules below are the controls. Real confinement is deferred ([#207](https://github.com/FluffyHorizon1/chimera/issues/207)). |
 | Outbound traffic from the sensor | Refused in-process, and by the unit's restrictions | Only the Windows Firewall rule in [Egress control](#windows-firewall) when you apply it. |
 | Elevation check | Effective UID | Whether the process can open the first physical disk; some hosts read as unprivileged when elevated. Use a virtual service account. |
-| Capture key and TLS client key permissions | Checked at start; a key readable by others is refused | Checked at start: a key whose access control list grants access to any account besides the running one, `SYSTEM` and `Administrators` (inherited entries included) is refused. `gen-key` restricts the file it creates. |
+| Key file permissions (capture, TLS client, signing and SSH host keys) | Checked at start; a key readable by others is refused | Checked at start: a key whose access control list grants access to any account besides the running one, `SYSTEM` and `Administrators` (inherited entries and every allow entry type included), or that another account owns, is refused. New key files (`gen-key`, the signing key, the SSH host key) get a protected owner-only list before the key is written. |
 | Stopping the service | `SIGTERM` and `SIGINT` end sessions, write the final statistics and commit the cursor | Ctrl-C, Ctrl-Break, closing the console and system shutdown end sessions, write the final statistics and commit the cursor, so a service wrapper that sends Ctrl+C or Ctrl-Break on stop works. The programs have no service-control integration of their own: ending the process without a console event (for example `taskkill /f`) skips the clean stop. |
 | Service definition and installer | systemd units, Debian/Ubuntu package | A reference only: WinSW definitions and an install script in [`packaging/windows`](../packaging/windows/README.md) (not tested on a host by CI beyond parsing). No installer or package. |
 | Container | Linux image | Not applicable (Linux containers only). |

@@ -42,7 +42,7 @@
 //! error messages name the file, never its content.
 
 use std::fs::File;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -425,20 +425,11 @@ fn create_key_file(
     Ok(published)
 }
 
+/// Write the temporary key file: owner-only from the moment it exists (mode 0600 on Unix; on Windows a private,
+/// protected list set before the key is written, whatever the state directory's own list is).
 fn write_tmp(tmp: &Path, bytes: &[u8]) -> Result<()> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(tmp)
-        .with_context(|| format!("creating {}", tmp.display()))?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .with_context(|| format!("writing {}", tmp.display()))
+    chimera_event::fs_perm::create_private_file(tmp, bytes)
+        .with_context(|| format!("creating {}", tmp.display()))
 }
 
 fn read_key_file(path: &Path, sensor_id: Uuid) -> Result<Option<EventSigner>> {
@@ -578,9 +569,15 @@ fn check_permissions(path: &Path, meta: &std::fs::Metadata) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn check_permissions(_path: &Path, _meta: &std::fs::Metadata) -> Result<()> {
-    // No POSIX mode bits; see the module documentation (restrict the ACL).
-    Ok(())
+fn check_permissions(path: &Path, _meta: &std::fs::Metadata) -> Result<()> {
+    // No POSIX mode bits: the access control list must grant nobody but this account, SYSTEM and Administrators
+    // (inherited entries included), as for the capture and TLS client keys.
+    chimera_event::fs_perm::check_private_file(path).map_err(|e| {
+        anyhow::anyhow!(
+            "signing key file {} is accessible to other accounts: {e}",
+            path.display()
+        )
+    })
 }
 
 const HEX: &[u8; 16] = b"0123456789abcdef";

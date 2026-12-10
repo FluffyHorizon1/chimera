@@ -4,7 +4,7 @@
 //!
 //! Format (text): `chimera-ssh-host-key/1`, then `ed25519_seed=<64 lowercase hex>`, one per line.
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -52,20 +52,10 @@ pub fn load_or_create(state_dir: &Path) -> Result<(PrivateKey, bool)> {
         text.push_str(&format!("{b:02x}"));
     }
     text.push('\n');
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    match options.open(&file) {
-        Ok(mut f) => {
-            f.write_all(text.as_bytes())
-                .and_then(|()| f.sync_all())
-                .with_context(|| format!("writing the SSH host key {}", file.display()))?;
-            identity::sync_dir(state_dir)?;
-        }
+    // Owner-only from the moment it exists (mode 0600 on Unix; on Windows a private, protected list set before the
+    // key is written), never replacing an existing file.
+    match chimera_event::fs_perm::create_private_file(&file, text.as_bytes()) {
+        Ok(()) => identity::sync_dir(state_dir)?,
         // Created concurrently: use that one.
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
         Err(e) => {
@@ -105,6 +95,11 @@ fn read(file: &Path) -> Result<Option<PrivateKey>> {
              `chmod 600 {shown}`"
         );
     }
+    // Windows: the access control list must grant nobody but this account, SYSTEM and Administrators (inherited
+    // entries included), as for the other private keys. A no-op elsewhere.
+    chimera_event::fs_perm::check_private_file(file).map_err(|e| {
+        anyhow::anyhow!("the SSH host key {shown} is accessible to other accounts: {e}")
+    })?;
     let mut text = Zeroizing::new(Vec::new());
     Read::by_ref(&mut f)
         .take(MAX_FILE_BYTES + 1)
