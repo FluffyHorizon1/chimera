@@ -808,15 +808,15 @@ async fn a_client_offering_only_a_dh_group_gets_no_key_exchange() {
     h.stop().await;
 }
 
-/// A decoy that admits many sessions, for the slot tests.
+/// A decoy that admits many sessions, for the slot tests, with `ssh` for the handshake settings.
 #[cfg(target_os = "linux")]
-async fn start_wide() -> Harness {
+async fn start_wide_with(ssh: SshConfig) -> Harness {
     start_with(
         SshConfig {
             max_sessions: 128,
             max_sessions_per_source: 64,
             idle_timeout_secs: 30,
-            ..fast()
+            ..ssh
         },
         LimitsConfig {
             max_sessions_per_source: 64,
@@ -825,6 +825,12 @@ async fn start_wide() -> Harness {
         },
     )
     .await
+}
+
+/// [`start_wide_with`] and the default handshake settings.
+#[cfg(target_os = "linux")]
+async fn start_wide() -> Harness {
+    start_wide_with(fast()).await
 }
 
 /// A connection from the loopback address `src` (127.0.0.0/8 is all local on Linux), so that several sources can be
@@ -836,14 +842,13 @@ async fn connect_from(addr: std::net::SocketAddr, src: [u8; 4]) -> TcpStream {
     timeout(T, socket.connect(addr)).await.unwrap().unwrap()
 }
 
-/// Connect from `src`, send an identification line and a complete key exchange offer, then the first bytes of the
-/// next packet, and stall: the point at which the decoy needs a handshake slot.
+/// Connect from `src` and send an identification line and a complete key exchange offer the decoy can agree to
+/// (curve25519-sha256, ssh-ed25519).
 #[cfg(target_os = "linux")]
-async fn stall_in_key_exchange(addr: std::net::SocketAddr, src: [u8; 4]) -> TcpStream {
+async fn send_offer(addr: std::net::SocketAddr, src: [u8; 4]) -> TcpStream {
     let mut s = connect_from(addr, src).await;
     let _ = read_server_hello(&mut s).await;
     s.write_all(b"SSH-2.0-Synthetic_1.0\r\n").await.unwrap();
-    // An offer the decoy can agree to: the exchange goes ahead once a slot is held.
     let lists = [
         "curve25519-sha256",
         "ssh-ed25519",
@@ -857,8 +862,40 @@ async fn stall_in_key_exchange(addr: std::net::SocketAddr, src: [u8; 4]) -> TcpS
         "",
     ];
     s.write_all(&kexinit_packet(lists)).await.unwrap();
+    s
+}
+
+/// Send the offer, then only the header of the next packet, and stall: no handshake slot is needed yet.
+#[cfg(target_os = "linux")]
+async fn stall_before_kex_message(addr: std::net::SocketAddr, src: [u8; 4]) -> TcpStream {
+    let mut s = send_offer(addr, src).await;
     // The header of a packet that never completes.
     s.write_all(&[0, 0, 1, 0]).await.unwrap();
+    s
+}
+
+/// A client `SSH_MSG_KEX_ECDH_INIT` packet (RFC 5656, RFC 8731) with a synthetic X25519 public key.
+#[cfg(target_os = "linux")]
+fn kex_ecdh_init_packet() -> Vec<u8> {
+    let mut payload = vec![30u8];
+    payload.extend_from_slice(&32u32.to_be_bytes());
+    payload.extend_from_slice(&[0x42u8; 32]);
+    let padding = 4 + (8 - (5 + payload.len() + 4) % 8) % 8;
+    let mut p = ((1 + payload.len() + padding) as u32)
+        .to_be_bytes()
+        .to_vec();
+    p.push(padding as u8);
+    p.extend_from_slice(&payload);
+    p.extend(std::iter::repeat_n(0u8, padding));
+    p
+}
+
+/// Send the offer and a complete key exchange message, then stall without answering: the point at which the decoy
+/// grants a handshake slot and holds it until `ssh.handshake_slot_ms` passes.
+#[cfg(target_os = "linux")]
+async fn stall_after_kex_message(addr: std::net::SocketAddr, src: [u8; 4]) -> TcpStream {
+    let mut s = send_offer(addr, src).await;
+    s.write_all(&kex_ecdh_init_packet()).await.unwrap();
     s
 }
 
@@ -899,11 +936,16 @@ async fn silent_connections_from_many_sources_hold_no_handshake_slot() {
 #[tokio::test]
 async fn one_source_cannot_hold_more_than_its_share_of_slots() {
     use chimera_sensor::ssh::MAX_CONCURRENT_HANDSHAKES;
-    let h = start_wide().await;
+    // Slots held for long enough that a wait for one would show.
+    let h = start_wide_with(SshConfig {
+        handshake_slot_ms: 5000,
+        ..fast()
+    })
+    .await;
     // More stalled key exchanges from one address than there are slots in all.
     let mut stalled = Vec::new();
     for _ in 0..(MAX_CONCURRENT_HANDSHAKES + 4) {
-        stalled.push(stall_in_key_exchange(h.addr, [127, 0, 2, 1]).await);
+        stalled.push(stall_after_kex_message(h.addr, [127, 0, 2, 1]).await);
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
     // Another source is served at once, well inside the time a held slot lasts.
@@ -915,22 +957,139 @@ async fn one_source_cannot_hold_more_than_its_share_of_slots() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn stalls_from_several_sources_delay_others_for_a_bounded_time() {
+async fn stalls_before_the_key_exchange_message_hold_no_slot() {
+    use chimera_sensor::ssh::MAX_CONCURRENT_HANDSHAKES;
+    let h = start_wide_with(SshConfig {
+        handshake_slot_ms: 5000,
+        ..fast()
+    })
+    .await;
+    // Far more sources than slots, each sending a complete offer and the start of the next packet.
+    let mut stalled = Vec::new();
+    for n in 0..(2 * MAX_CONCURRENT_HANDSHAKES) {
+        for _ in 0..2 {
+            stalled.push(stall_before_kex_message(h.addr, [127, 0, 3, n as u8 + 1]).await);
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let took = legitimate_attempt(h.addr).await;
+    assert!(took < Duration::from_secs(3), "waited {took:?}");
+    drop(stalled);
+    h.stop().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stalls_after_the_key_exchange_message_delay_others_for_a_bounded_time() {
     use chimera_sensor::ssh::{MAX_CONCURRENT_HANDSHAKES, MAX_HANDSHAKES_PER_SOURCE};
-    let h = start_wide().await;
+    // A hold long enough to measure, inside the allowed range.
+    let h = start_wide_with(SshConfig {
+        handshake_slot_ms: 3000,
+        ..fast()
+    })
+    .await;
     // Enough sources, each at its own limit, to hold every slot.
     let sources = MAX_CONCURRENT_HANDSHAKES / MAX_HANDSHAKES_PER_SOURCE;
     let mut stalled = Vec::new();
     for n in 0..sources {
         for _ in 0..MAX_HANDSHAKES_PER_SOURCE {
-            stalled.push(stall_in_key_exchange(h.addr, [127, 0, 3, n as u8 + 1]).await);
+            stalled.push(stall_after_kex_message(h.addr, [127, 0, 4, n as u8 + 1]).await);
         }
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    // A further source waits for a slot, and is served once the stalled ones give theirs back (a few seconds).
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // A further source waits for a slot, and is served once the stalled ones give theirs back (handshake_slot_ms).
     let took = legitimate_attempt(h.addr).await;
     assert!(took > Duration::from_secs(1), "served at once: {took:?}");
-    assert!(took < Duration::from_secs(9), "waited {took:?}");
+    assert!(took < Duration::from_secs(7), "waited {took:?}");
     drop(stalled);
     h.stop().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_default_slot_hold_is_short() {
+    use chimera_sensor::ssh::{MAX_CONCURRENT_HANDSHAKES, MAX_HANDSHAKES_PER_SOURCE};
+    let h = start_wide().await;
+    assert_eq!(SshConfig::default().handshake_slot_ms, 1000);
+    let sources = MAX_CONCURRENT_HANDSHAKES / MAX_HANDSHAKES_PER_SOURCE;
+    let mut stalled = Vec::new();
+    for n in 0..sources {
+        for _ in 0..MAX_HANDSHAKES_PER_SOURCE {
+            stalled.push(stall_after_kex_message(h.addr, [127, 0, 5, n as u8 + 1]).await);
+        }
+    }
+    // Every slot held: another source waits at most about one second for one.
+    let took = legitimate_attempt(h.addr).await;
+    assert!(took < Duration::from_secs(4), "waited {took:?}");
+    drop(stalled);
+    h.stop().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn handshake_slot_limits_are_configurable() {
+    // Two slots, one per source, held for a measurable time.
+    let h = start_wide_with(SshConfig {
+        handshake_slots: 2,
+        handshake_slots_per_source: 1,
+        handshake_slot_ms: 3000,
+        ..fast()
+    })
+    .await;
+    // One source stalls four times but holds one slot: the other is free.
+    let mut stalled = Vec::new();
+    for _ in 0..4 {
+        stalled.push(stall_after_kex_message(h.addr, [127, 0, 6, 1]).await);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let took = legitimate_attempt(h.addr).await;
+    assert!(took < Duration::from_secs(2), "waited {took:?}");
+    // A second source takes the other slot: now another source has to wait.
+    stalled.push(stall_after_kex_message(h.addr, [127, 0, 6, 2]).await);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let took = legitimate_attempt(h.addr).await;
+    assert!(took > Duration::from_secs(1), "served at once: {took:?}");
+    assert!(took < Duration::from_secs(7), "waited {took:?}");
+    drop(stalled);
+    h.stop().await;
+}
+
+#[test]
+fn handshake_settings_are_validated() {
+    let base = "[sensor]\nname = \"lab-01\"\ndeployment_id = \"scs-lab\"\ntenant = \"scs\"\n\
+                [capture]\npassword = \"none\"\n[ssh]\n";
+    let parse = |extra: &str| chimera_sensor::config::Config::parse(&format!("{base}{extra}"));
+    let ssh = parse("").unwrap().ssh.unwrap();
+    assert_eq!(ssh.handshake_slots, 8);
+    assert_eq!(ssh.handshake_slots_per_source, 2);
+    assert_eq!(ssh.handshake_slot_ms, 1000);
+    assert_eq!(ssh.handshake_ipv6_prefix, 64);
+    let ok = parse(
+        "handshake_slots = 16\nhandshake_slots_per_source = 1\nhandshake_slot_ms = 500\n\
+         handshake_ipv6_prefix = 56\n",
+    )
+    .unwrap()
+    .ssh
+    .unwrap();
+    assert_eq!(
+        (
+            ok.handshake_slots,
+            ok.handshake_slots_per_source,
+            ok.handshake_slot_ms,
+            ok.handshake_ipv6_prefix
+        ),
+        (16, 1, 500, 56)
+    );
+    for bad in [
+        "handshake_slots = 0\n",
+        "handshake_slots = 257\n",
+        "handshake_slots_per_source = 0\n",
+        "handshake_slots = 4\nhandshake_slots_per_source = 5\n",
+        "handshake_slot_ms = 99\n",
+        "handshake_slot_ms = 5001\n",
+        "handshake_ipv6_prefix = 31\n",
+        "handshake_ipv6_prefix = 129\n",
+    ] {
+        assert!(parse(bad).is_err(), "{bad}");
+    }
 }

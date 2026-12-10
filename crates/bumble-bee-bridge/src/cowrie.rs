@@ -6,9 +6,14 @@
 //! | Cowrie `eventid` | Mapped to |
 //! | --- | --- |
 //! | `cowrie.session.connect` | `session.start` (opens the session: addresses and `protocol`) |
+//! | `cowrie.client.version` | kept, then `ssh.handshake` (stage `version`, or `kexinit` with the next row) |
+//! | `cowrie.client.kex` | `ssh.handshake` stage `kexinit` (`hassh`, `hassh_algorithms`) |
 //! | `cowrie.login.failed` | `auth.attempt` (`ssh_password` for SSH, `telnet_login` for Telnet) |
 //! | `cowrie.session.closed` | `session.end` (`duration_ms`) |
 //! | `cowrie.login.success` | nothing: counted (Cowrie is configured to deny every login; `success` is always `false`) |
+//!
+//! Other Cowrie types (commands, downloads, public keys, and so on) are counted and skipped: commands do not arise
+//! with deny-all, and downloads are off on a node.
 
 use std::net::{IpAddr, SocketAddr};
 
@@ -41,6 +46,7 @@ pub fn map(obj: &Map<String, Value>, password: Option<Zeroizing<String>>) -> Res
                 src,
                 dst,
                 decoy: decoy.name(),
+                profile: "cowrie",
             })
         }
         "cowrie.login.failed" => {
@@ -52,6 +58,7 @@ pub fn map(obj: &Map<String, Value>, password: Option<Zeroizing<String>>) -> Res
             let password = password.ok_or(Skip::Malformed)?;
             Ok(Mapped::Auth {
                 session,
+                method: None,
                 username,
                 password,
             })
@@ -76,6 +83,36 @@ pub fn map(obj: &Map<String, Value>, password: Option<Zeroizing<String>>) -> Res
             Ok(Mapped::End {
                 session,
                 duration_ms,
+            })
+        }
+        "cowrie.client.version" => {
+            let version = obj
+                .get("version")
+                .and_then(Value::as_str)
+                .filter(|v| v.starts_with("SSH-"))
+                .ok_or(Skip::Malformed)?
+                .to_owned();
+            Ok(Mapped::SshVersion { session, version })
+        }
+        "cowrie.client.kex" => {
+            let hassh = obj
+                .get("hassh")
+                .and_then(Value::as_str)
+                .filter(|h| {
+                    h.len() == 32 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                })
+                .ok_or(Skip::Malformed)?
+                .to_owned();
+            let algorithms = obj
+                .get("hasshAlgorithms")
+                .and_then(Value::as_str)
+                .filter(|a| !a.is_empty() && a.bytes().all(|b| (b'!'..=b'~').contains(&b)))
+                .ok_or(Skip::Malformed)?
+                .to_owned();
+            Ok(Mapped::SshKex {
+                session,
+                hassh,
+                algorithms,
             })
         }
         "cowrie.login.success" => Err(Skip::LoginSuccess),
