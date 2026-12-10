@@ -156,6 +156,12 @@ failure_delay_ms = 500
 # max_session_bytes = 65536
 # max_attempts = 3
 # failure_delay_ms = 1000
+# Key exchange slots (the decoy's only CPU-heavy step): in use at once, per source (IPv4 address or IPv6 /64), and
+# the longest a session holds one.
+# handshake_slots = 8
+# handshake_slots_per_source = 2
+# handshake_slot_ms = 1000
+# handshake_ipv6_prefix = 64
 
 # Local runtime metrics (#25, docs/METRICS.md). Off by default. Counters only: no event content or addresses.
 [metrics]

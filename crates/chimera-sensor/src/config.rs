@@ -672,6 +672,17 @@ pub struct SshConfig {
     pub max_attempts: u32,
     /// Every refused authentication request takes this long, in milliseconds (at most 10000).
     pub failure_delay_ms: u64,
+    /// Sessions that may be in the key exchange at the same moment, across the whole decoy, 1..=256. A slot is taken
+    /// only once the client's identification line, its key exchange offer and its complete next packet are in.
+    pub handshake_slots: usize,
+    /// Handshake slots one source may hold at once, 1..=`handshake_slots`. A source is one IPv4 address, or one IPv6
+    /// prefix of `handshake_ipv6_prefix` bits.
+    pub handshake_slots_per_source: usize,
+    /// A session gives its handshake slot back this long after it was granted (or sooner, once the key exchange is
+    /// over or the session ends), in milliseconds, 100..=5000. The session itself goes on.
+    pub handshake_slot_ms: u64,
+    /// IPv6 sources sharing this many leading bits count as one source for `handshake_slots_per_source`, 32..=128.
+    pub handshake_ipv6_prefix: u8,
 }
 
 impl Default for SshConfig {
@@ -688,6 +699,10 @@ impl Default for SshConfig {
             max_session_bytes: 64 * 1024,
             max_attempts: 3,
             failure_delay_ms: 1000,
+            handshake_slots: crate::ssh::MAX_CONCURRENT_HANDSHAKES,
+            handshake_slots_per_source: crate::ssh::MAX_HANDSHAKES_PER_SOURCE,
+            handshake_slot_ms: crate::ssh::HANDSHAKE_SLOT_MS,
+            handshake_ipv6_prefix: crate::ssh::HANDSHAKE_IPV6_PREFIX_LEN,
         }
     }
 }
@@ -708,6 +723,10 @@ impl SshConfig {
 
     pub fn session_timeout(&self) -> Duration {
         Duration::from_secs(self.session_timeout_secs)
+    }
+
+    pub fn handshake_slot_max(&self) -> Duration {
+        Duration::from_millis(self.handshake_slot_ms)
     }
 
     pub fn failure_delay(&self) -> Duration {
@@ -744,6 +763,22 @@ impl SshConfig {
         ensure!(
             (1..=3600).contains(&self.session_timeout_secs),
             "ssh.session_timeout_secs must be 1..=3600"
+        );
+        ensure!(
+            (1..=256).contains(&self.handshake_slots),
+            "ssh.handshake_slots must be 1..=256"
+        );
+        ensure!(
+            (1..=self.handshake_slots).contains(&self.handshake_slots_per_source),
+            "ssh.handshake_slots_per_source must be 1..=ssh.handshake_slots"
+        );
+        ensure!(
+            (100..=5000).contains(&self.handshake_slot_ms),
+            "ssh.handshake_slot_ms must be 100..=5000"
+        );
+        ensure!(
+            (32..=128).contains(&self.handshake_ipv6_prefix),
+            "ssh.handshake_ipv6_prefix must be 32..=128"
         );
         let version = self.server_version();
         // RFC 4253 section 4.2: `SSH-2.0-softwareversion SP comments`, at most 255 bytes with CR LF; the software
