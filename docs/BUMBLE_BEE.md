@@ -92,8 +92,31 @@ connection (refused in this crate by `clippy.toml`).
 | `cowrie.login.failed` | `auth.attempt` (`ssh_password` or `telnet_login`; `success` is always `false`) |
 | `cowrie.session.closed` | `session.end` (`duration_ms`) |
 | `cowrie.login.success` | nothing; counted and warned about (Cowrie must deny every login) |
+| `cowrie.client.version` / `cowrie.client.kex` | one `ssh.handshake` per session: stage `kexinit` with `hassh`, or stage `version` at the end of a session without a key exchange offer |
 
-`ts` is the time the bridge mapped the event. Heralding and OpenCanary, and the remaining Cowrie events, follow in #219.
+`ts` is the time the bridge mapped the event.
+
+## Heralding and OpenCanary (#219)
+
+The bridge recognises each source by the shape of its lines (Cowrie: `eventid` `cowrie.*`; Heralding: a session
+record with `session_id`, `protocol` and `auth_attempts`; OpenCanary: an integer `logtype` and `node_id`). Only
+existing `chimera.event/1` kinds and values are produced.
+
+| Source | Input | Events |
+| --- | --- | --- |
+| Heralding | session record, `protocol` `ssh` / `telnet` / `http` / `https` | `session.start`, one `auth.attempt` per entry (`ssh_password`, `telnet_login`, `http_basic`), `session.end` |
+| OpenCanary | `logtype` 4002 (SSH), 6001 (Telnet), 3001 (HTTP login form) | a one-attempt session: `session.start`, `auth.attempt` (`ssh_password`, `telnet_login`, `http_form`), `session.end` |
+
+`sensor.profile` names the honeypot (`cowrie`, `heralding`, `opencanary`). OpenCanary reports single events without a
+session, so each login attempt is its own session.
+
+**Gaps (proposals for #226, not implemented):** Heralding records for FTP, POP3, IMAP, SMTP, VNC, PostgreSQL, MySQL
+and SOCKS5, and OpenCanary FTP (2000), RDP (14001), SMB (5000) and port-scan (5001-5005) events, need new additive
+`sensor.decoy` and `auth.attempt` `method` values or new kinds. They are skipped whole and counted
+(`lines_unmapped_protocol`). Passwords in skipped records are taken out and dropped like any other.
+
+Fixtures and golden output: `crates/bumble-bee-bridge/tests/fixtures/` and `tests/golden/` (synthetic data only;
+`BLESS=1` regenerates the golden files).
 
 ## No cleartext password is ever written (release blocker)
 

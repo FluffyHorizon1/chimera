@@ -6,7 +6,7 @@ use std::num::NonZeroU32;
 
 use chimera_event::{
     AuthAttempt, EndReason, Endpoint, Environment, Event, EventBody, MAX_EVENT_BYTES, RawCapture,
-    SensorHealth, SensorInfo, SessionEnd, SessionStart, Transport,
+    SensorHealth, SensorInfo, SessionEnd, SessionStart, SshHandshake, SshStage, Transport,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -20,22 +20,37 @@ use crate::state::NodeSigner;
 pub const MAX_SESSIONS: usize = 4096;
 /// Most `auth.attempt` events per source session.
 pub const MAX_ATTEMPTS_PER_SESSION: u32 = 64;
-/// `sensor.profile` for events mapped from Cowrie.
-const COWRIE_PROFILE: &str = "cowrie";
 
-/// What a mapper made of one source event.
+/// What a mapper made of one source event. One source event can give several (a Heralding session record gives a
+/// start, its attempts and an end).
 #[derive(Debug)]
 pub enum Mapped {
     Start {
         session: String,
         src: SocketAddr,
         dst: SocketAddr,
+        /// `sensor.decoy`: an existing value only (`ssh`, `telnet`, `http`).
         decoy: &'static str,
+        /// `sensor.profile`: the honeypot (`cowrie`, `heralding`, `opencanary`).
+        profile: &'static str,
     },
     Auth {
         session: String,
+        /// An existing `auth.attempt` method; `None` for the decoy's default (`ssh_password` or `telnet_login`).
+        method: Option<&'static str>,
         username: String,
         password: Zeroizing<String>,
+    },
+    /// The client's SSH identification string (kept until the key exchange offer or the end of the session).
+    SshVersion {
+        session: String,
+        version: String,
+    },
+    /// The client's key exchange offer: HASSH and the algorithm list it is computed from.
+    SshKex {
+        session: String,
+        hassh: String,
+        algorithms: String,
     },
     End {
         session: String,
@@ -50,6 +65,8 @@ pub enum Skip {
     Malformed,
     /// A source or event type the bridge does not map (counted, never guessed).
     Unknown,
+    /// A protocol with no agreed `sensor.decoy` or `auth.attempt` method value yet (proposals in #226).
+    UnmappedProtocol,
     /// A successful login reported by the honeypot (should not happen with deny-all; never recorded as success).
     LoginSuccess,
 }
@@ -61,6 +78,8 @@ pub struct Counters {
     pub lines_too_long: u64,
     pub lines_malformed: u64,
     pub lines_unknown: u64,
+    /// Source events of a protocol with no agreed `chimera.event/1` value yet (listed for #226), skipped whole.
+    pub lines_unmapped_protocol: u64,
     pub logins_success_ignored: u64,
     pub events_orphan: u64,
     pub events_over_session_limit: u64,
@@ -78,7 +97,11 @@ struct Session {
     src: Endpoint,
     dst: Endpoint,
     decoy: &'static str,
+    profile: &'static str,
     attempts: u32,
+    /// The SSH identification string, until an `ssh.handshake` is written (at most one per session).
+    ssh_version: Option<String>,
+    handshake_written: bool,
 }
 
 pub struct Bridge {
@@ -141,19 +164,19 @@ impl Bridge {
                     Some(_) => None,
                     None => None,
                 };
-                let source = obj.get("eventid").and_then(Value::as_str).unwrap_or("");
-                if source.starts_with("cowrie.") {
-                    crate::cowrie::map(&obj, password)
-                } else {
-                    Err(Skip::Unknown)
-                }
+                crate::sources::map(&mut obj, password)
             }
             _ => Err(Skip::Malformed),
         };
         match mapped {
-            Ok(m) => self.apply(m),
+            Ok(all) => {
+                for m in all {
+                    self.apply(m);
+                }
+            }
             Err(Skip::Malformed) => self.counters.lines_malformed += 1,
             Err(Skip::Unknown) => self.counters.lines_unknown += 1,
+            Err(Skip::UnmappedProtocol) => self.counters.lines_unmapped_protocol += 1,
             Err(Skip::LoginSuccess) => {
                 self.counters.logins_success_ignored += 1;
                 tracing::warn!(
@@ -170,6 +193,7 @@ impl Bridge {
                 src,
                 dst,
                 decoy,
+                profile,
             } => {
                 if self.sessions.contains_key(&session) {
                     self.counters.lines_malformed += 1;
@@ -193,7 +217,10 @@ impl Bridge {
                         src: Endpoint::from(src),
                         dst: Endpoint::from(dst),
                         decoy,
+                        profile,
                         attempts: 0,
+                        ssh_version: None,
+                        handshake_written: false,
                     },
                 );
                 self.emit_session(
@@ -205,6 +232,7 @@ impl Bridge {
             }
             Mapped::Auth {
                 session,
+                method,
                 username,
                 password,
             } => {
@@ -217,11 +245,11 @@ impl Bridge {
                     return;
                 }
                 s.attempts += 1;
-                let method = if s.decoy == "ssh" {
+                let method = method.unwrap_or(if s.decoy == "ssh" {
                     chimera_event::SSH_PASSWORD_METHOD
                 } else {
                     "telnet_login"
-                };
+                });
                 let body = EventBody::AuthAttempt(AuthAttempt {
                     attempt: s.attempts,
                     method: method.to_owned(),
@@ -232,14 +260,50 @@ impl Bridge {
                 drop(password);
                 self.emit_session(&session, body);
             }
+            Mapped::SshVersion { session, version } => {
+                let Some(s) = self.sessions.get_mut(&session) else {
+                    self.counters.events_orphan += 1;
+                    return;
+                };
+                if s.decoy != "ssh" || s.handshake_written || s.ssh_version.is_some() {
+                    self.counters.lines_malformed += 1;
+                    return;
+                }
+                s.ssh_version = Some(version);
+            }
+            Mapped::SshKex {
+                session,
+                hassh,
+                algorithms,
+            } => {
+                let Some(s) = self.sessions.get_mut(&session) else {
+                    self.counters.events_orphan += 1;
+                    return;
+                };
+                if s.handshake_written {
+                    return;
+                }
+                let Some(version) = s.ssh_version.take() else {
+                    // ssh.handshake needs the identification string, which Cowrie sends first.
+                    self.counters.lines_malformed += 1;
+                    return;
+                };
+                s.handshake_written = true;
+                self.emit_handshake(&session, version, Some((hassh, algorithms)));
+            }
             Mapped::End {
                 session,
                 duration_ms,
             } => {
-                let Some(attempts) = self.sessions.get(&session).map(|s| s.attempts) else {
+                let Some(s) = self.sessions.get_mut(&session) else {
                     self.counters.events_orphan += 1;
                     return;
                 };
+                let attempts = s.attempts;
+                if let Some(version) = s.ssh_version.take() {
+                    s.handshake_written = true;
+                    self.emit_handshake(&session, version, None);
+                }
                 self.emit_session(
                     &session,
                     EventBody::SessionEnd(SessionEnd {
@@ -274,7 +338,7 @@ impl Bridge {
         };
         let mut sensor = self.sensor.clone();
         s.decoy.clone_into(&mut sensor.decoy);
-        COWRIE_PROFILE.clone_into(&mut sensor.profile);
+        s.profile.clone_into(&mut sensor.profile);
         let seq = s.next_seq;
         s.next_seq = s.next_seq.saturating_add(1);
         let (id, src, dst) = (s.id, s.src, s.dst);
@@ -282,6 +346,41 @@ impl Bridge {
             Ok(event) => self.write(&event),
             Err(_) => self.counters.events_dropped_error += 1,
         }
+    }
+
+    fn emit_handshake(&mut self, key: &str, version: String, kex: Option<(String, String)>) {
+        let (stage, hassh, algorithms, truncated) = match kex {
+            Some((hassh, mut algorithms)) => {
+                let truncated = algorithms.len() > chimera_event::MAX_SSH_HASSH_ALGORITHMS_BYTES;
+                algorithms.truncate(chimera_event::MAX_SSH_HASSH_ALGORITHMS_BYTES);
+                (SshStage::Kexinit, Some(hassh), Some(algorithms), truncated)
+            }
+            None => (SshStage::Version, None, None, false),
+        };
+        let mut client_version = version;
+        let version_truncated = client_version.len() > chimera_event::MAX_SSH_CLIENT_VERSION_BYTES;
+        let mut end = client_version
+            .len()
+            .min(chimera_event::MAX_SSH_CLIENT_VERSION_BYTES);
+        while !client_version.is_char_boundary(end) {
+            end -= 1;
+        }
+        client_version.truncate(end);
+        let body = SshHandshake {
+            stage,
+            client_version,
+            client_version_truncated: version_truncated,
+            hassh,
+            hassh_algorithms: algorithms,
+            hassh_algorithms_truncated: truncated,
+            server_host_key_algorithms: None,
+            server_host_key_algorithms_truncated: false,
+        };
+        if body.check().is_err() {
+            self.counters.lines_malformed += 1;
+            return;
+        }
+        self.emit_session(key, EventBody::SshHandshake(body));
     }
 
     /// Write a `sensor.heartbeat` with the configured period.

@@ -8,6 +8,9 @@ spool/
 *.jsonl
 # ...except the committed compatibility golden files (#11).
 !crates/chimera-event/tests/golden/*.jsonl
+# ...and the Bumble Bee bridge's synthetic fixtures and golden output (#219).
+!crates/bumble-bee-bridge/tests/fixtures/*.jsonl
+!crates/bumble-bee-bridge/tests/golden/*.jsonl
 chimera.toml
 !chimera.example.toml
 chimera-ship.toml
