@@ -315,6 +315,7 @@ dependencies = [
  "clap",
  "getrandom 0.4.3",
  "hmac",
+ "proptest",
  "serde",
  "serde_json",
  "sha2",

@@ -1,0 +1,1 @@
+{"dst_host":"203.0.113.12","dst_port":8080,"local_time":"2026-12-10 00:00:01.000000","logdata":{"HOSTNAME":"lab","PASSWORD":"fixture-pw-7","PATH":"/index.html","USERAGENT":"curl/8.0","USERNAME":"admin"},"logtype":3001,"node_id":"lab-node","src_host":"198.51.100.41","src_port":52100,"utc_time":"2026-12-10 00:00:01.000000"}

@@ -19,6 +19,8 @@ needs a nightly toolchain and `libfuzzer-sys`. The workspace builds, checks and 
 | `ssh_kexinit` | `client_version` and `parse_kexinit` directly, from structured input, and the incremental `ClientDecoder` fed in chunks (#22) | A recorded version line fits 255 bytes with no control characters; a parsed key exchange offer holds only ASCII graphic names; chunked decoding equals one-shot decoding |
 | `password_suppression` | The password-suppression list reader (`suppression::build_at`): byte-order mark, LF and CRLF lines, blank and over-long lines, in arbitrary bytes (#24) | The result matches an independent model of the documented line rules; entries are sorted and distinct; the counters add up |
 | `heartbeat_ssh_summary` | Parsing and validating `sensor.heartbeat` and the `ssh` members of `session.end` through `Event::from_json`, plus the SIEM mapping (#27, #22) | Accepted events stay within the agreed bounds, re-serialise stably and map to a sensor-wide `CorrEvent` where required |
+| `bb_intake` | Whole Bumble Bee bridge lines through `Bridge::handle_line`: parsing, source detection, mapping, password capture, signing and the spool (#225) | Never panics; no record fails signing or envelope checks |
+| `bb_cowrie`, `bb_heralding`, `bb_opencanary` | Each Bumble Bee source mapper on arbitrary JSON objects (#225) | Never panics; when an attempt is mapped, its password is no longer in the parsed object |
 
 Seed inputs are in `fuzz/seeds/<target>/`. They are synthetic only: the published examples, golden records and
 signature test vectors, the example configurations, and hand-written protocol samples. Inputs that once crashed a

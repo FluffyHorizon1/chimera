@@ -1,0 +1,1 @@
+{"dst_host":"203.0.113.12","dst_port":22,"local_time":"2026-12-10 00:00:00.000000","logdata":{"LOCALVERSION":"SSH-2.0-OpenSSH_8.9","PASSWORD":"fixture-pw-6","REMOTEVERSION":"SSH-2.0-Go","USERNAME":"pi"},"logtype":4002,"node_id":"lab-node","src_host":"198.51.100.40","src_port":52000,"utc_time":"2026-12-10 00:00:00.000000"}

@@ -30,4 +30,5 @@ zeroize = { workspace = true }
 [dev-dependencies]
 base64 = { workspace = true }
 boon = { workspace = true }
+proptest = { workspace = true }
 tempfile = { workspace = true }
