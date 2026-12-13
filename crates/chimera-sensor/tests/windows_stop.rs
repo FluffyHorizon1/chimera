@@ -1,6 +1,11 @@
-//! A console stop (Ctrl-C or Ctrl-Break, which is what a service wrapper sends) stops the sensor on Windows the way
-//! SIGTERM does on Unix: open sessions are ended and spooled with `sensor_shutdown`, and the final statistics are
-//! logged. Windows only. All traffic is synthetic and on loopback.
+//! A console stop (Ctrl-C or Ctrl-Break, which is what a service wrapper sends, or closing the console window) stops
+//! the sensor on Windows the way SIGTERM does on Unix: open sessions are ended and spooled with `sensor_shutdown`, the
+//! final statistics are logged, the spool is left readable, the listener is released, no process is left behind and a
+//! new sensor can start on the same spool and port. Windows only. All traffic is synthetic and on loopback.
+//!
+//! Not covered here (a hosted runner cannot do it, or the program has no code for it): a real system shutdown or
+//! logoff event, and a service-control stop (the programs have no service-control integration; a service wrapper
+//! sends Ctrl-C, which is the first case). See docs/DEPLOYMENT.md.
 #![cfg(windows)]
 #![allow(clippy::unwrap_used)]
 // Test code plays the attacker's side and connects to the decoys (#18 forbids that in the sensor itself).
@@ -19,6 +24,8 @@ const WAIT: Duration = Duration::from_secs(60);
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 const CTRL_C_EVENT: u32 = 0;
 const CTRL_BREAK_EVENT: u32 = 1;
+/// Not sent as a control event: closing the console window makes the console host deliver `CTRL_CLOSE_EVENT` (2).
+const CTRL_CLOSE_EVENT: u32 = 2;
 
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
@@ -82,6 +89,87 @@ exit [ConsoleEvents]::Send({pid}, {event})
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// Close the console window of process `pid` (`WM_CLOSE` to its console window), which makes the console host send
+/// `CTRL_CLOSE_EVENT` to the processes attached to it. Returns `false` when this session has no console window to
+/// close (the helper exits with 5), which a hosted runner may not have; the caller then reports "not feasible".
+fn send_console_close(pid: u32) -> bool {
+    let script = format!(
+        r#"
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class ConsoleClose {{
+    public delegate bool Handler(uint type);
+    [DllImport("kernel32.dll")] static extern bool FreeConsole();
+    [DllImport("kernel32.dll")] static extern bool AttachConsole(uint pid);
+    [DllImport("kernel32.dll")] static extern IntPtr GetConsoleWindow();
+    [DllImport("kernel32.dll")] static extern bool SetConsoleCtrlHandler(Handler h, bool add);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+    static Handler keep;
+    public static int Close(uint pid) {{
+        FreeConsole();
+        if (!AttachConsole(pid)) return 2;
+        keep = t => true;
+        SetConsoleCtrlHandler(keep, true);
+        IntPtr w = GetConsoleWindow();
+        if (w == IntPtr.Zero) return 5;
+        bool posted = PostMessage(w, 0x0010, IntPtr.Zero, IntPtr.Zero);
+        FreeConsole();
+        if (!posted) return 6;
+        System.Threading.Thread.Sleep(3000);
+        return 0;
+    }}
+}}
+'@
+exit [ConsoleClose]::Close({pid})
+"#
+    );
+    let file = std::env::temp_dir().join(format!("chimera-send-close-{pid}.ps1"));
+    std::fs::write(&file, script).unwrap();
+    let shell = Path::new(&std::env::var("SystemRoot").unwrap())
+        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let out = Command::new(shell)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(&file)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&file);
+    match out.status.code() {
+        Some(0) => true,
+        Some(5 | 6) => false,
+        other => panic!(
+            "closing the console failed: {other:?}\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    }
+}
+
+/// Command lines of the processes whose command line mentions `needle` (an orphaned sensor would show up here).
+fn processes_mentioning(needle: &str) -> Vec<String> {
+    let shell = Path::new(&std::env::var("SystemRoot").unwrap())
+        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let script = format!(
+        "Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -and $_.CommandLine.Contains('{}') -and $_.Name -ne 'powershell.exe' }} | ForEach-Object {{ $_.CommandLine }}",
+        needle.replace('\'', "''")
+    );
+    let out = Command::new(shell)
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 fn stop_with_console_event(event: u32, name: &str) {
@@ -150,11 +238,23 @@ fn stop_with_console_event(event: u32, name: &str) {
     s.write_all(b"root\r\n").unwrap();
     std::thread::sleep(Duration::from_millis(500));
 
-    send_console_event(child.id(), event);
+    if event == CTRL_CLOSE_EVENT {
+        if !send_console_close(child.id()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            eprintln!("NOT FEASIBLE on this runner: the sensor's console has no window to close");
+            return;
+        }
+    } else {
+        send_console_event(child.id(), event);
+    }
     let deadline = Instant::now() + WAIT;
     loop {
         if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success(), "{status}\n{}", read_log());
+            // After a console close Windows may end the process with its own exit code; what matters is below.
+            if event != CTRL_CLOSE_EVENT {
+                assert!(status.success(), "{status}\n{}", read_log());
+            }
             break;
         }
         if Instant::now() >= deadline {
@@ -178,6 +278,60 @@ fn stop_with_console_event(event: u32, name: &str) {
         .find(|v| v["kind"] == "session.end")
         .unwrap_or_else(|| panic!("no session.end was written\n{log}\n{text}"));
     assert_eq!(ended["data"]["reason"], "sensor_shutdown", "{ended}");
+    // The spool was closed cleanly: whole lines only.
+    assert!(text.ends_with('\n'), "the spool ends in a partial line");
+    drop(s);
+
+    // The listener is released: nothing answers on the port any more, and it can be bound again.
+    assert!(
+        TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            Duration::from_secs(2)
+        )
+        .is_err(),
+        "the port still answers after the stop"
+    );
+    drop(TcpListener::bind(("127.0.0.1", port)).expect("the port was not released"));
+    // No process of this run is left (the sensor itself, or anything it started).
+    let left = processes_mentioning(&dir.path().display().to_string());
+    assert!(left.is_empty(), "left running after {name}: {left:?}");
+
+    // A new sensor starts on the same spool, state and port, and stops cleanly again.
+    let log2 = dir.path().join("sensor2.log");
+    let log_file = std::fs::File::create(&log2).unwrap();
+    let mut again = Command::new(BIN)
+        .arg("run")
+        .arg("--config")
+        .arg(&config)
+        .arg("--allow-root")
+        .current_dir(dir.path())
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .stdin(Stdio::null())
+        .stdout(log_file.try_clone().unwrap())
+        .stderr(log_file)
+        .spawn()
+        .unwrap();
+    let read_log2 = || std::fs::read_to_string(&log2).unwrap_or_default();
+    let deadline = Instant::now() + WAIT;
+    while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(Instant::now() < deadline, "no restart\n{}", read_log2());
+        assert!(again.try_wait().unwrap().is_none(), "{}", read_log2());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    send_console_event(again.id(), CTRL_C_EVENT);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Some(status) = again.try_wait().unwrap() {
+            assert!(status.success(), "{status}\n{}", read_log2());
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = again.kill();
+            panic!("the restarted sensor did not stop\n{}", read_log2());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(read_log2().contains("stopped"), "{}", read_log2());
 }
 
 #[test]
@@ -188,4 +342,9 @@ fn ctrl_break_ends_open_sessions_and_logs_the_final_statistics() {
 #[test]
 fn ctrl_c_still_does_the_same() {
     stop_with_console_event(CTRL_C_EVENT, "Ctrl-C");
+}
+
+#[test]
+fn closing_the_console_ends_open_sessions_and_leaves_a_usable_spool() {
+    stop_with_console_event(CTRL_CLOSE_EVENT, "console close");
 }
