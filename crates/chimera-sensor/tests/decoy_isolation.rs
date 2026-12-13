@@ -253,7 +253,9 @@ fn tokio_is_built_without_process_support() {
 }
 
 /// russh stays server-only in practice: default features off, so no agent, compression or extra transports, and
-/// no feature that adds a client of its own.
+/// no feature that adds a client of its own. From russh 0.66 the key exchange, cipher and key algorithms are cargo
+/// features, so the ones the decoy offers (hybrid post-quantum exchange, AES-CTR and AES-GCM, ECDSA client keys)
+/// are listed here by name. Any change to this list needs review.
 #[test]
 fn russh_is_built_with_default_features_off() {
     let sensor: toml::Value =
@@ -266,7 +268,16 @@ fn russh_is_built_with_default_features_off() {
         .iter()
         .map(|f| f.as_str().unwrap())
         .collect();
-    assert_eq!(features, ["ring"]);
+    assert_eq!(
+        features,
+        [
+            "ring",
+            "kex-mlkem",
+            "cipher-aes-ctr",
+            "cipher-aes-gcm",
+            "key-ecdsa"
+        ]
+    );
 }
 
 /// `unsafe` is forbidden by the workspace lints and every crate inherits them.
