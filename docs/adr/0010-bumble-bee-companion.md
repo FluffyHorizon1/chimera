@@ -1,6 +1,6 @@
 # ADR 0010: Bumble Bee as a companion of Chimera
 
-- Status: proposed (issue #217); acceptance is the project owner's call
+- Status: accepted (issue #217, accepted by the project owner)
 - Scope: how Bumble Bee honeypot nodes relate to Chimera, where the bridge code lives, how credentials and
   identity are handled on a node, and which gate applies before any node is exposed
 
@@ -28,7 +28,7 @@ The nodes are disposable and rebuilt on a schedule from a golden image.
 Code location: (a) a new workspace crate `crates/bumble-bee-bridge` in this repository, which keeps the schema and
 signing code in step and reuses the seven required checks; or (b) a separate repository.
 
-## Decision (proposed)
+## Decision
 
 - **Companion (option 2)**, with the code in a new workspace crate (option a). The crate depends on `chimera-event`
   and does not depend on `chimera-sensor` or `chimera-ship`.
@@ -58,6 +58,19 @@ signing code in step and reuses the seven required checks; or (b) a separate rep
   separate small shipper is the fallback if that seam does not fit.
 - **Event contract:** sources are mapped to existing `chimera.event/1` kinds only. Gaps (new `method` or
   `sensor.decoy` values, new kinds) are proposals for agreement with the SIEM (#226) and are not added before then.
+
+## Decided points
+
+The project owner accepted this ADR with these points, which settle the open questions above. Where a point
+differs from a recommendation in the Decision section, the point applies.
+
+- **Identity per rebuild:** every rebuild creates a new Ed25519 signing key and a new UUID v4 `sensor_id`. The
+  state directory is not kept across rebuilds and keys are not re-provisioned from outside the node.
+- **Memory-only spool:** the node-side spool stays on memory-backed storage, so unshipped events are lost on a
+  rebuild.
+- **Lab use only:** Bumble Bee is built and tested in the lab, with no SMB service.
+- **Exposure:** any exposure or production use needs the separate
+  [#49](https://github.com/FluffyHorizon1/chimera/issues/49) sign-off. This ADR does not give it.
 
 ## Consequences
 
