@@ -4,7 +4,7 @@ use bumble_bee_bridge::config::Config;
 
 fn base(intake: &str, capture: &str, extra: &str) -> String {
     format!(
-        "[node]\ntenant = \"scs\"\ndeployment_id = \"bumble-bee\"\nstate_dir = \"/tmp/bb-state\"\n{extra}\n\
+        "[node]\ntenant = \"test-tenant\"\ndeployment_id = \"bumble-bee\"\nstate_dir = \"/tmp/bb-state\"\n{extra}\n\
          [intake]\n{intake}\n[capture]\n{capture}\n[spool]\ndir = \"/tmp/bb-spool\"\n"
     )
 }
@@ -68,6 +68,9 @@ fn unknown_keys_and_out_of_range_values_are_refused() {
     let text = format!("{}[health]\nheartbeat_secs = 10\n", base("", HMAC, ""));
     assert!(Config::parse(&text).is_err());
     assert!(
-        Config::parse(&base("", HMAC, "").replace("tenant = \"scs\"", "tenant = \"SCS\"")).is_err()
+        Config::parse(
+            &base("", HMAC, "").replace("tenant = \"test-tenant\"", "tenant = \"TEST-TENANT\"")
+        )
+        .is_err()
     );
 }

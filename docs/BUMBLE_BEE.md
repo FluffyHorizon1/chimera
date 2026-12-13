@@ -59,7 +59,7 @@ cap). `check-config` validates a file and prints a summary with no secrets; `enr
 
 ```toml
 [node]
-tenant = "scs"
+tenant = "example-tenant"                # placeholder; the real slug is kept privately
 deployment_id = "bumble-bee"
 environment = "lab"                  # only "lab" is accepted
 state_dir = "/var/lib/bumble-bee/state"

@@ -113,7 +113,7 @@ async fn no_cleartext_password_reaches_disk_or_logs() {
     chimera_event::fs_perm::restrict_file(&key_file).unwrap();
     let toml_path = |p: &Path| p.display().to_string().replace('\\', "/");
     let config = Config::parse(&format!(
-        "[node]\ntenant = \"scs\"\ndeployment_id = \"bumble-bee\"\nstate_dir = \"{}\"\n\
+        "[node]\ntenant = \"test-tenant\"\ndeployment_id = \"bumble-bee\"\nstate_dir = \"{}\"\n\
          [intake]\nlisten = \"127.0.0.1:0\"\nmax_line_bytes = 1024\n\
          [capture]\npassword = \"hmac_sha256\"\nkey_file = \"{}\"\nkey_id = \"bb-test-1\"\n\
          [spool]\ndir = \"{}\"\n",
@@ -204,7 +204,7 @@ async fn no_cleartext_password_reaches_disk_or_logs() {
     let state = bumble_bee_bridge::state::load(&root.path().join("state"))
         .unwrap()
         .unwrap();
-    let enrolment = state.enrolment("scs");
+    let enrolment = state.enrolment("test-tenant");
     let public = decode_public_key(enrolment["public_key"].as_str().unwrap()).unwrap();
     let schema = Validator::new();
     let mut kinds = Vec::new();
@@ -214,7 +214,7 @@ async fn no_cleartext_password_reaches_disk_or_logs() {
             (key_id == state.key_id()).then(|| EnrolledKey {
                 public_key: public,
                 sensor_id: state.sensor_id().hyphenated().to_string(),
-                tenant: "scs".to_owned(),
+                tenant: "test-tenant".to_owned(),
             })
         })
         .unwrap();
