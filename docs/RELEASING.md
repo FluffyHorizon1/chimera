@@ -132,9 +132,9 @@ Both binaries embed the git commit they were built from (`tools/build-version.rs
 
 ```text
 $ chimera-sensor --version
-chimera-sensor 0.2.0 (commit 0123456789abcdef0123456789abcdef01234567)
+chimera-sensor 0.2.1 (commit 0123456789abcdef0123456789abcdef01234567)
 $ chimera-sensor -V
-chimera-sensor 0.2.0
+chimera-sensor 0.2.1
 ```
 
 The commit comes from the `CHIMERA_BUILD_COMMIT` environment variable when set (40 hex characters; anything else
