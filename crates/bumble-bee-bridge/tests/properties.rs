@@ -21,7 +21,7 @@ fn bridge(dir: &Path) -> (Bridge, chimera_event::signing::VerifyingKey) {
     let spool = Spool::open(&dir.join("spool"), 1 << 24).unwrap();
     (
         Bridge::new(
-            "scs".into(),
+            "test-tenant".into(),
             "bumble-bee".into(),
             None,
             PasswordPolicy::Hmac(key),

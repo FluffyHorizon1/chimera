@@ -11,7 +11,7 @@ fn event(sensor_id: Uuid) -> Event {
     let src: SocketAddr = "192.0.2.10:40000".parse().expect("addr");
     let dst: SocketAddr = "127.0.0.1:2222".parse().expect("addr");
     Event::new(
-        "scs".to_owned(),
+        "test-tenant".to_owned(),
         SensorInfo {
             sensor_id: sensor_id.hyphenated().to_string(),
             display_name: None,
@@ -148,7 +148,7 @@ fn a_key_readable_by_others_is_refused() {
 fn the_enrolment_record_holds_public_data_only() {
     let dir = tempfile::tempdir().expect("tempdir");
     let signer = state::load_or_create(dir.path()).expect("create").signer;
-    let record = signer.enrolment("scs");
+    let record = signer.enrolment("test-tenant");
     let obj = record.as_object().expect("object");
     let mut keys: Vec<_> = obj.keys().map(String::as_str).collect();
     keys.sort_unstable();

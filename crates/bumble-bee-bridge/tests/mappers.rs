@@ -28,7 +28,7 @@ fn run(fixture: &str) -> (Vec<Value>, Counters) {
     .unwrap();
     let spool = Spool::open(&root.path().join("spool"), 1 << 24).unwrap();
     let mut bridge = Bridge::new(
-        "scs".to_owned(),
+        "test-tenant".to_owned(),
         "bumble-bee".to_owned(),
         None,
         PasswordPolicy::Hmac(key),
@@ -182,7 +182,7 @@ fn unknown_sources_and_types_are_counted_never_guessed() {
     let signer = state::load_or_create(root.path()).unwrap().signer;
     let spool = Spool::open(&root.path().join("spool"), 1 << 24).unwrap();
     let mut bridge = Bridge::new(
-        "scs".into(),
+        "test-tenant".into(),
         "bumble-bee".into(),
         None,
         PasswordPolicy::LengthOnly,
