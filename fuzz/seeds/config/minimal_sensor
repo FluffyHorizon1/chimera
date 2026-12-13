@@ -1,7 +1,7 @@
 [sensor]
 name = "lab-sensor-01"
 deployment_id = "scs-lab"
-tenant = "scs"
+tenant = "example-tenant"
 environment = "lab"
 [capture]
 password = "none"

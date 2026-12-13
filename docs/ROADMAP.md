@@ -129,7 +129,7 @@ Example (synthetic, RFC 5737 addresses). `sig` is required when `sensor.environm
 on this lab example. The sensor now signs every event (#57, PR #76).
 
 ```json
-{"schema":"chimera.event/1","event_id":"01a22379-f97e-70d0-aba1-66dd2431755d","ts":"2026-11-28T18:45:26.014Z","tenant":"scs","sensor":{"sensor_id":"3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93","display_name":"lab-sensor-01","deployment_id":"scs-lab","environment":"lab","decoy":"telnet","profile":"generic-router","software":"chimera-sensor 0.1.0"},"session_id":"01a22379-f95c-710a-8918-45bbf10579c0","seq":1,"src":{"ip":"203.0.113.7","port":51234},"dst":{"ip":"198.51.100.2","port":2323},"kind":"auth.attempt","data":{"attempt":1,"method":"telnet_login","username":{"text":"root"},"password":{"mode":"hmac_sha256","length":6,"hmac_sha256":"57db291199c4e313bca414cdfbb22811c73a327564693b183431bfd40897af63","key_id":"test-only-k1"},"success":false}}
+{"schema":"chimera.event/1","event_id":"01a22379-f97e-70d0-aba1-66dd2431755d","ts":"2026-11-28T18:45:26.014Z","tenant":"example-tenant","sensor":{"sensor_id":"3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93","display_name":"lab-sensor-01","deployment_id":"scs-lab","environment":"lab","decoy":"telnet","profile":"generic-router","software":"chimera-sensor 0.1.0"},"session_id":"01a22379-f95c-710a-8918-45bbf10579c0","seq":1,"src":{"ip":"203.0.113.7","port":51234},"dst":{"ip":"198.51.100.2","port":2323},"kind":"auth.attempt","data":{"attempt":1,"method":"telnet_login","username":{"text":"root"},"password":{"mode":"hmac_sha256","length":6,"hmac_sha256":"57db291199c4e313bca414cdfbb22811c73a327564693b183431bfd40897af63","key_id":"test-only-k1"},"success":false}}
 ```
 
 ## 5. Safe isolation of decoys

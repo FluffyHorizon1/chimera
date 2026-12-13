@@ -97,7 +97,7 @@ object per line, UTF-8.
   "schema": "chimera.event/1",
   "event_id": "0193f1c2-…",          // UUIDv7, time-ordered
   "ts": "2026-11-28T18:40:12.345Z",  // UTC, RFC 3339, ms
-  "tenant": "scs",                   // required lowercase slug, 1–63
+  "tenant": "example-tenant",        // required lowercase slug, 1–63
   "sensor": { "sensor_id": "3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93",  // persisted v4 UUID
               "display_name": "lab-sensor-01", "deployment_id": "…",
               "environment": "production|lab",
