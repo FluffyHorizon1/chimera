@@ -4,6 +4,19 @@ All notable changes to this project are recorded here. Crate semver and how sche
 
 ## Unreleased
 
+## 0.2.1 — 2026-12-13 (pre-release)
+
+GitHub pre-release; the tag and the release are created separately, after this heading is merged. Nothing is
+published to crates.io or other registries. The workspace crate version is `0.2.1`.
+
+### Upgrade note
+
+**Behaviour change in a patch release (Windows).** `chimera-sensor` now refuses to start if its signing key or SSH
+host key file is readable by other accounts (an access control list granting anyone besides the running account,
+`SYSTEM` and `Administrators`, including a grant inherited from a shared state folder). The error message gives the
+`icacls` command that fixes the file's permissions. Before upgrading a Windows host, run `check-config` and fix any
+key it refuses. Linux and other Unix hosts are unaffected by this change.
+
 ### Added
 
 - `bumble-bee-bridge` (lab only): spool retention with `spool.max_total_bytes` (256 MiB) and `spool.max_age_days` (7), which removes expired day files at start and when the day changes, removes the oldest day files first to stay under the total, and counts what it removes. A day file that cannot be removed stays counted, is logged once, and does not block pruning of newer day files. An intake read timeout, `intake.read_timeout_secs` (300), closes and counts idle connections. New day files are owner-only from creation on Windows too, and a symbolic link at a day-file path is refused (`docs/BUMBLE_BEE.md`).

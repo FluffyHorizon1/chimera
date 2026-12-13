@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "bumble-bee-bridge"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "chimera-event",
@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-event"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -254,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-sensor"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -281,7 +281,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-ship"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "chimera-event",
