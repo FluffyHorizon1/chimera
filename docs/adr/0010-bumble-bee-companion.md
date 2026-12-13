@@ -4,6 +4,8 @@
 - Scope: how Bumble Bee honeypot nodes relate to Chimera, where the bridge code lives, how credentials and
   identity are handled on a node, and which gate applies before any node is exposed
 
+No node is exposed before the #49 gate and the separate Bumble Bee sign-off in #224.
+
 Bumble Bee is a planned network of honeypot nodes. This ADR does not authorise any deployment, purchase or internet
 exposure. Every Bumble Bee node falls under the [#49](https://github.com/FluffyHorizon1/chimera/issues/49)
 exposure gate ([ADR 0009](0009-loopback-default-and-exposure.md)), and the work is subject to legal conditions.
