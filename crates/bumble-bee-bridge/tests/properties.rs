@@ -7,7 +7,7 @@ use std::path::Path;
 
 use bumble_bee_bridge::bridge::Bridge;
 use bumble_bee_bridge::capture::{CaptureKey, PasswordPolicy};
-use bumble_bee_bridge::spool::Spool;
+use bumble_bee_bridge::spool::{Limits, Spool};
 use bumble_bee_bridge::state::{self, NodeSigner};
 use chimera_event::signing::verify_record_with_key;
 use proptest::prelude::*;
@@ -18,7 +18,7 @@ fn bridge(dir: &Path) -> (Bridge, chimera_event::signing::VerifyingKey) {
     let signer: NodeSigner = state::load_or_create(&dir.join("state")).unwrap().signer;
     let public = signer.verifying_key();
     let key = CaptureKey::new("bb-prop-1".into(), Zeroizing::new((1u8..=32).collect())).unwrap();
-    let spool = Spool::open(&dir.join("spool"), 1 << 24).unwrap();
+    let spool = Spool::open(&dir.join("spool"), Limits::daily_only(1 << 24)).unwrap();
     (
         Bridge::new(
             "test-tenant".into(),

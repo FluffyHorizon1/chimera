@@ -6,6 +6,7 @@ All notable changes to this project are recorded here. Crate semver and how sche
 
 ### Added
 
+- `bumble-bee-bridge` (lab only): spool retention with `spool.max_total_bytes` (256 MiB) and `spool.max_age_days` (7), which remove the oldest day files first and count what they remove; an intake read timeout, `intake.read_timeout_secs` (300), that closes and counts idle connections; new day files are owner-only from creation on Windows too, and a symbolic link at a day-file path is refused (`docs/BUMBLE_BEE.md`).
 - Release assets get build provenance: the owner-approved upload job in `release.yml` attests every binary, SBOM and `SHA256SUMS` with `actions/attest-build-provenance` (pinned by commit SHA). Check a download with `gh attestation verify <file> --repo FluffyHorizon1/chimera` (`docs/RELEASING.md`). Earlier releases have no attestations.
 - Windows binaries carry a version resource (product name, file and product version, description, build commit), embedded at build time with the `winresource` build-dependency (MIT; Windows hosts only). Release and draft-artefact builds fail without it, and the `Draft artefacts` workflow checks it.
 - SSH decoy settings `ssh.handshake_slots` (8), `ssh.handshake_slots_per_source` (2), `ssh.handshake_slot_ms` (1000) and `ssh.handshake_ipv6_prefix` (64), documented in `docs/CONFIG.md`.

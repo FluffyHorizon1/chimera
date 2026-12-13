@@ -74,3 +74,28 @@ fn unknown_keys_and_out_of_range_values_are_refused() {
         .is_err()
     );
 }
+
+#[test]
+fn spool_retention_and_intake_timeout_have_defaults_and_bounds() {
+    let c = Config::parse(&base("", HMAC, "")).expect("valid");
+    assert_eq!(c.spool.max_total_bytes, 256 * 1024 * 1024);
+    assert_eq!(c.spool.max_age_days, 7);
+    assert_eq!(c.intake.read_timeout_secs, 300);
+
+    let with_spool = |extra: &str| {
+        base("", HMAC, "").replace(
+            "[spool]\ndir = \"/tmp/bb-spool\"\n",
+            &format!("[spool]\ndir = \"/tmp/bb-spool\"\n{extra}\n"),
+        )
+    };
+    Config::parse(&with_spool("max_total_bytes = 67108864\nmax_age_days = 90")).expect("valid");
+    assert!(err(&with_spool("max_total_bytes = 1048576")).contains("spool.max_total_bytes"));
+    assert!(err(&with_spool("max_total_bytes = 17179869185")).contains("spool.max_total_bytes"));
+    assert!(err(&with_spool("max_age_days = 0")).contains("spool.max_age_days"));
+    assert!(err(&with_spool("max_age_days = 91")).contains("spool.max_age_days"));
+
+    Config::parse(&base("read_timeout_secs = 1", HMAC, "")).expect("valid");
+    Config::parse(&base("read_timeout_secs = 86400", HMAC, "")).expect("valid");
+    assert!(err(&base("read_timeout_secs = 0", HMAC, "")).contains("intake.read_timeout_secs"));
+    assert!(err(&base("read_timeout_secs = 86401", HMAC, "")).contains("intake.read_timeout_secs"));
+}

@@ -1,4 +1,5 @@
-//! The loopback-only intake: newline-delimited JSON from the honeypots, with a line-size cap and a connection cap.
+//! The loopback-only intake: newline-delimited JSON from the honeypots, with a line-size cap, a connection cap and a
+//! read timeout (a connection that sends nothing for `intake.read_timeout_secs` is closed and counted).
 //!
 //! Lines longer than the cap are dropped and counted; an incomplete last line is dropped. The read buffers are
 //! zeroized after use, because they can hold a cleartext password until the line is mapped.
@@ -59,7 +60,7 @@ pub async fn start(config: &Config, mut stop: watch::Receiver<bool>) -> Result<R
         PasswordSetting::None => PasswordPolicy::LengthOnly,
         PasswordSetting::Plain | PasswordSetting::Sha256 => unreachable!("refused by validation"),
     };
-    let spool = Spool::open(&config.spool.dir, config.spool.max_daily_bytes)?;
+    let spool = Spool::open(&config.spool.dir, config.spool.limits())?;
     let listen = config.intake.listen;
     ensure!(
         listen.ip().to_canonical().is_loopback(),
@@ -82,6 +83,7 @@ pub async fn start(config: &Config, mut stop: watch::Receiver<bool>) -> Result<R
         spool,
     )));
     let max_line = config.intake.max_line_bytes;
+    let read_timeout = Duration::from_secs(u64::from(config.intake.read_timeout_secs));
     let slots = Arc::new(Semaphore::new(config.intake.max_connections));
     let heartbeat_secs = config.health.heartbeat_secs;
     tracing::info!(%addr, "intake listening (loopback only)");
@@ -109,7 +111,7 @@ pub async fn start(config: &Config, mut stop: watch::Receiver<bool>) -> Result<R
                     let bridge = Arc::clone(&bridge);
                     let stop = stop.clone();
                     connections.spawn(async move {
-                        connection(stream, &bridge, max_line, stop).await;
+                        connection(stream, &bridge, max_line, read_timeout, stop).await;
                         drop(permit);
                     });
                 }
@@ -144,6 +146,7 @@ async fn connection(
     mut stream: TcpStream,
     bridge: &Mutex<Bridge>,
     max_line: usize,
+    read_timeout: Duration,
     mut stop: watch::Receiver<bool>,
 ) {
     let mut buf = Zeroizing::new(vec![0u8; READ_CHUNK]);
@@ -152,9 +155,13 @@ async fn connection(
     let mut discarding = false;
     loop {
         let n = tokio::select! {
-            r = stream.read(&mut buf[..]) => match r {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
+            r = tokio::time::timeout(read_timeout, stream.read(&mut buf[..])) => match r {
+                Ok(Ok(0) | Err(_)) => break,
+                Ok(Ok(n)) => n,
+                Err(_) => {
+                    lock(bridge).counters.connections_timed_out += 1;
+                    break;
+                }
             },
             _ = stop.changed() => break,
         };

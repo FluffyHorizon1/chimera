@@ -9,7 +9,7 @@ use std::path::Path;
 
 use bumble_bee_bridge::bridge::{Bridge, Counters};
 use bumble_bee_bridge::capture::{CaptureKey, PasswordPolicy};
-use bumble_bee_bridge::spool::Spool;
+use bumble_bee_bridge::spool::{Limits, Spool};
 use bumble_bee_bridge::state;
 use chimera_event::signing::verify_record_with_key;
 use serde_json::Value;
@@ -26,7 +26,7 @@ fn run(fixture: &str) -> (Vec<Value>, Counters) {
         Zeroizing::new((1u8..=32).collect()),
     )
     .unwrap();
-    let spool = Spool::open(&root.path().join("spool"), 1 << 24).unwrap();
+    let spool = Spool::open(&root.path().join("spool"), Limits::daily_only(1 << 24)).unwrap();
     let mut bridge = Bridge::new(
         "test-tenant".to_owned(),
         "bumble-bee".to_owned(),
@@ -180,7 +180,7 @@ fn opencanary_logins_become_one_attempt_sessions() {
 fn unknown_sources_and_types_are_counted_never_guessed() {
     let root = tempfile::tempdir().unwrap();
     let signer = state::load_or_create(root.path()).unwrap().signer;
-    let spool = Spool::open(&root.path().join("spool"), 1 << 24).unwrap();
+    let spool = Spool::open(&root.path().join("spool"), Limits::daily_only(1 << 24)).unwrap();
     let mut bridge = Bridge::new(
         "test-tenant".into(),
         "bumble-bee".into(),

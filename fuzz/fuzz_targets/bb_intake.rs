@@ -6,7 +6,7 @@ use std::sync::{Mutex, OnceLock};
 
 use bumble_bee_bridge::bridge::Bridge;
 use bumble_bee_bridge::capture::{CaptureKey, PasswordPolicy};
-use bumble_bee_bridge::spool::Spool;
+use bumble_bee_bridge::spool::{Limits, Spool};
 use bumble_bee_bridge::state;
 use libfuzzer_sys::fuzz_target;
 use zeroize::Zeroizing;
@@ -23,7 +23,7 @@ fn rig() -> &'static Mutex<Rig> {
         let signer = state::load_or_create(&dir.join("state")).expect("state").signer;
         let key = CaptureKey::new("fuzz".into(), Zeroizing::new((1u8..=32).collect())).expect("key");
         // The smallest daily cap: once reached, records are dropped and counted, so the disk use stays bounded.
-        let spool = Spool::open(&dir.join("spool"), 1024 * 1024).expect("spool");
+        let spool = Spool::open(&dir.join("spool"), Limits::daily_only(1024 * 1024)).expect("spool");
         let bridge = Bridge::new("fuzz".into(), "fuzz".into(), None, PasswordPolicy::Hmac(key), signer, spool);
         Mutex::new(Rig { bridge })
     })

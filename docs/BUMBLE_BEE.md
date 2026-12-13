@@ -68,6 +68,7 @@ state_dir = "/var/lib/bumble-bee/state"
 listen = "127.0.0.1:9700"            # loopback only; there is no expose opt-in
 max_line_bytes = 65536               # 1024..=1048576; longer lines are dropped and counted
 max_connections = 8                  # 1..=64
+read_timeout_secs = 300              # 1..=86400; a connection idle this long is closed and counted
 
 [capture]
 password = "hmac_sha256"             # or "none" (length only); "plain" and "sha256" are refused
@@ -76,11 +77,21 @@ key_id = "bb-capture-1"
 
 [spool]
 dir = "/run/bumble-bee/spool"        # memory-backed storage on a node
-max_daily_bytes = 67108864
+max_daily_bytes = 67108864           # 1 MiB..=4 GiB per day file; further events that day are dropped and counted
+max_total_bytes = 268435456          # max_daily_bytes..=16 GiB in total; oldest day files are removed first
+max_age_days = 7                     # 1..=90; older day files are removed
 
 [health]
 heartbeat_secs = 3600                # 0 (off) or 300..=86400
 ```
+
+Spool retention: day files dated more than `max_age_days` before today are removed when the day changes and at
+start. When a write would take the spool past `max_total_bytes`, the oldest earlier day files are removed first;
+today's events are dropped only when no earlier file is left. Removed files and their events, and events dropped by
+either cap, are counted and logged. A new day file is owner-only from creation (on Windows it is created and
+restricted in a private staging folder, then linked into place), and a day-file path that is a symbolic link or
+another non-regular entry is refused. Intake connections that send nothing for `read_timeout_secs` are closed and
+counted, so idle connections cannot hold the connection slots; forwarders should reconnect.
 
 Unknown keys are rejected. Lines that are not JSON objects, lack required members, belong to no open session, or
 have an event type the bridge does not map are dropped and counted, never guessed. The bridge opens no outbound
