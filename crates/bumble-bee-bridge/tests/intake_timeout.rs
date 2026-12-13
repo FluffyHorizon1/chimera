@@ -1,6 +1,9 @@
 //! The intake closes a connection that sends nothing for `intake.read_timeout_secs` and counts it, so idle
 //! connections cannot hold the connection slots.
 
+// The test connects to the bridge's own loopback intake; the crate-wide outbound ban does not apply here.
+#![allow(clippy::disallowed_methods)]
+
 use std::path::Path;
 use std::time::Duration;
 

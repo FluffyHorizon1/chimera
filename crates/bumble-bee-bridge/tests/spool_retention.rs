@@ -13,14 +13,14 @@ fn day_file(dir: &Path, date: CalendarDate) -> std::path::PathBuf {
 fn days_ago(n: u32) -> CalendarDate {
     let mut d = today_utc();
     for _ in 0..n {
-        d = d.previous_day().unwrap();
+        d = d.previous_day().expect("a previous day");
     }
     d
 }
 
 fn write_lines(path: &Path, lines: usize, width: usize) {
     let line = format!("{}\n", "x".repeat(width - 1));
-    std::fs::write(path, line.repeat(lines)).unwrap();
+    std::fs::write(path, line.repeat(lines)).expect("writing a fixture day file");
 }
 
 #[test]
