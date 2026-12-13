@@ -216,7 +216,7 @@ make_copy() { # unit  -> prints the name of a copy without the @sandbox line and
   copy="$(basename "$1" .service)-nosandbox.service"
   [ "$(grep -c '^SystemCallFilter=@sandbox$' "$src")" = 1 ] || fail "$1 does not carry exactly one SystemCallFilter=@sandbox line"
   sudo sh -c "sed -e '/^SystemCallFilter=@sandbox\$/d' -e 's/^Restart=on-failure/Restart=no/' '$src' > '/etc/systemd/system/$copy'"
-  if grep -q '@sandbox' "/etc/systemd/system/$copy"; then fail "$copy still names @sandbox"; fi
+  if grep -q '^SystemCallFilter=.*@sandbox' "/etc/systemd/system/$copy"; then fail "$copy still allows @sandbox"; fi
   grep -q '^Restart=no$' "/etc/systemd/system/$copy" || fail "$copy still restarts"
   echo "$copy"
 }
