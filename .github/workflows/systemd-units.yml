@@ -3,7 +3,8 @@ name: Systemd units
 # Installs the Debian/Ubuntu package (packaging/deb/build-deb.sh) on the GitHub-hosted Ubuntu runner, which runs systemd,
 # and starts the hardened units for real (packaging/deb/test-systemd.sh): the sensor runs as its own account with no
 # capabilities, a seccomp filter and no privilege gain, serves one loopback Telnet login into its spool, and the
-# shipper (shipping disabled) starts and exits cleanly. Loopback only; nothing is published, uploaded or attached to a
+# shipper (shipping disabled) starts and exits cleanly. It also checks that `[sandbox] landlock = "required"` starts and
+# confines under the shipped units and refuses to start under a test copy without SystemCallFilter=@sandbox. Loopback only; nothing is published, uploaded or attached to a
 # release. Not a required check; read-only token, no secrets.
 on:
   push:
