@@ -135,6 +135,27 @@ fn seccomp_mode(status: &str) -> Option<u8> {
         .and_then(|v| v.trim().parse().ok())
 }
 
+/// Context for a failed Landlock ruleset setup. A seccomp filter that omits `SystemCallFilter=@sandbox` makes the
+/// `landlock_*` calls fail, and the crate reports that as incompatible access rights rather than as a missing
+/// syscall. Name the filter so the refusal says why (`required` under the real units, #254).
+fn landlock_failure_note(what: &str, proc_status: Option<&str>) -> String {
+    if proc_status.and_then(seccomp_mode) == Some(2) {
+        format!(
+            "{what}: the seccomp filter on this process refuses the landlock_* system calls \
+             (with systemd, allow `SystemCallFilter=@sandbox`)"
+        )
+    } else {
+        what.to_string()
+    }
+}
+
+/// [`landlock_failure_note`] for this process.
+#[cfg(target_os = "linux")]
+fn landlock_failure_context(what: &str) -> String {
+    let status = std::fs::read_to_string("/proc/self/status").ok();
+    landlock_failure_note(what, status.as_deref())
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use anyhow::{Context, Result};
@@ -169,9 +190,11 @@ mod imp {
         let mut ruleset = Ruleset::default()
             .set_compatibility(level)
             .handle_access(all_fs)
-            .context("handling file system access")?
+            .with_context(|| super::landlock_failure_context("handling file system access"))?
             .handle_access(AccessNet::from_all(TARGET))
-            .context("handling TCP connect and bind access")?
+            .with_context(|| {
+                super::landlock_failure_context("handling TCP connect and bind access")
+            })?
             // The newer layers are best effort even for `required`: device ioctls (ABI v5), then abstract UNIX
             // sockets and signals outside the sandbox (ABI v6). A kernel without them simply goes without.
             .set_compatibility(CompatLevel::BestEffort)
@@ -180,7 +203,7 @@ mod imp {
             .scope(Scope::from_all(ABI::V6))
             .context("scoping UNIX sockets and signals")?
             .create()
-            .context("creating the ruleset")?;
+            .with_context(|| super::landlock_failure_context("creating the ruleset"))?;
         for (paths, access) in [(&plan.read_write, write), (&plan.read_only, read)] {
             for path in paths {
                 let fd = PathFd::new(path)
@@ -275,6 +298,23 @@ mod tests {
         );
         assert_eq!(seccomp_mode("Seccomp:\t0\n"), Some(0));
         assert_eq!(seccomp_mode("Name:\tx\n"), None);
+    }
+
+    #[test]
+    fn a_seccomp_filter_is_named_when_landlock_setup_fails() {
+        let filtered = "Name:\tx\nSeccomp:\t2\n";
+        let note = landlock_failure_note("handling file system access", Some(filtered));
+        assert!(note.contains("handling file system access"), "{note}");
+        assert!(note.contains("seccomp filter"), "{note}");
+        assert!(note.contains("SystemCallFilter=@sandbox"), "{note}");
+        assert_eq!(
+            landlock_failure_note("handling file system access", Some("Seccomp:\t0\n")),
+            "handling file system access"
+        );
+        assert_eq!(
+            landlock_failure_note("creating the ruleset", None),
+            "creating the ruleset"
+        );
     }
 
     #[test]
