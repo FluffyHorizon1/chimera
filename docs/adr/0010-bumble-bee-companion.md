@@ -51,10 +51,9 @@ signing code in step and reuses the seven required checks; or (b) a separate rep
   the [ADR 0008](0008-sensor-identity.md) rules and used with [ADR 0002](0002-event-signing.md) signing. Never
   derived from a hostname or address, and never copied between nodes. The capture (HMAC) key is separate from the
   signing key. Revoking one node does not affect the others.
-- **Identity across scheduled rebuilds:** recommended, keep the state directory on a small persistent volume that the
-  rebuild does not wipe and that is excluded from provider backups; otherwise, a new identity per rebuild with
-  automated enrolment. Re-provisioning the same key from outside the node is not recommended, because the signing
-  key would then exist off the node.
+- **Identity across scheduled rebuilds:** every rebuild creates a new Ed25519 signing key and a new UUID v4
+  `sensor_id`. The state directory is not kept across rebuilds, and there is no persistent state volume. Keys are
+  not re-provisioned from outside the node, because the signing key would then exist off the node.
 - **Transport to the collector:** not built in this phase. When it is, the preferred route is the
   `transport::Connector` seam in [ADR 0001](0001-crate-layout.md) with the existing spool reader and cursor; a
   separate small shipper is the fallback if that seam does not fit.
