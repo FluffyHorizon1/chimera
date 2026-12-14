@@ -26,6 +26,10 @@ const CTRL_C_EVENT: u32 = 0;
 const CTRL_BREAK_EVENT: u32 = 1;
 /// Not sent as a control event: closing the console window makes the console host deliver `CTRL_CLOSE_EVENT` (2).
 const CTRL_CLOSE_EVENT: u32 = 2;
+/// How long a delivered console close has to log `shutting down`. Windows ends a process that does not handle
+/// `CTRL_CLOSE_EVENT` in about five seconds, so a process still running after this, with no shutdown log, never
+/// received the event.
+const CLOSE_DELIVERY: Duration = Duration::from_secs(15);
 
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
@@ -93,7 +97,9 @@ exit [ConsoleEvents]::Send({pid}, {event})
 
 /// Close the console window of process `pid` (`WM_CLOSE` to its console window), which makes the console host send
 /// `CTRL_CLOSE_EVENT` to the processes attached to it. Returns `false` when this session has no console window to
-/// close (the helper exits with 5), which a hosted runner may not have; the caller then reports "not feasible".
+/// close (the helper exits with 5 or 6), which a hosted runner may not have; the caller then reports "not feasible".
+/// A window that accepts the message but never dispatches it (a non-interactive session) is also not feasible: the
+/// caller treats a process that is still running, with no shutdown log, after [`CLOSE_DELIVERY`] as that case.
 fn send_console_close(pid: u32) -> bool {
     let script = format!(
         r#"
@@ -248,6 +254,7 @@ fn stop_with_console_event(event: u32, name: &str) {
     } else {
         send_console_event(child.id(), event);
     }
+    let close_sent = Instant::now();
     let deadline = Instant::now() + WAIT;
     loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -256,6 +263,18 @@ fn stop_with_console_event(event: u32, name: &str) {
                 assert!(status.success(), "{status}\n{}", read_log());
             }
             break;
+        }
+        if event == CTRL_CLOSE_EVENT
+            && close_sent.elapsed() >= CLOSE_DELIVERY
+            && !read_log().contains("shutting down")
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            eprintln!(
+                "NOT FEASIBLE on this runner: WM_CLOSE was posted to the sensor's console window but \
+                 CTRL_CLOSE_EVENT was not delivered"
+            );
+            return;
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
