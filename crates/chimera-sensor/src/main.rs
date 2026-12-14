@@ -130,6 +130,14 @@ enum SigningKeyAction {
         #[arg(short, long, default_value = "chimera.toml")]
         config: PathBuf,
     },
+    /// Print the active public key as 64 lowercase hex characters, the form the SIEM key store takes.
+    /// Standard output is that one line. The enrolment JSON from `show` stays unpadded base64url.
+    /// Generates the identity and the key on first run; never replaces an existing one. Never prints
+    /// private key material.
+    Hex {
+        #[arg(short, long, default_value = "chimera.toml")]
+        config: PathBuf,
+    },
 }
 
 fn hmac_passwords(
@@ -223,6 +231,24 @@ fn signing_key(action: SigningKeyAction) -> Result<()> {
                 }
                 print_json(&pending.signer.enrolment(&config.sensor.tenant, "pending"))?;
             }
+            Ok(())
+        }
+        SigningKeyAction::Hex { config } => {
+            let config = Config::load(&config)?;
+            let dir = &config.sensor.state_dir;
+            let identity = identity::load_or_create(dir)?;
+            let key = signing::load_or_create(dir, identity.sensor_id)?;
+            if key.created {
+                eprintln!(
+                    "generated a new signing key in {} (owner-only; never shown). Enrol it in the SIEM and back up \
+                     the state directory",
+                    signing::key_path(dir).display()
+                );
+            }
+            println!(
+                "{}",
+                chimera_event::signing::encode_public_key_hex(&key.signer.verifying_key())
+            );
             Ok(())
         }
         SigningKeyAction::Rotate { config } => {

@@ -231,6 +231,27 @@ fn a_key_file_from_another_sensor_stops_the_sensor() {
     assert_eq!(std::fs::read(signing::key_path(&b)).unwrap(), copied);
 }
 
+/// `signing-key hex` prints the active public key as 64 lowercase hex characters, matching the enrolment record,
+/// and never prints the private seed.
+#[test]
+fn signing_key_hex_prints_the_siem_form() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let config = dir.path().join("chimera.toml");
+    std::fs::write(&config, config_text(&state, "lab")).unwrap();
+
+    let shown = records(&ok(&sensor(&["signing-key", "show"], &config)));
+    let enrolled = decode_public_key(shown[0]["public_key"].as_str().unwrap()).unwrap();
+    let expected = chimera_event::signing::encode_public_key_hex(&enrolled);
+
+    let out = sensor(&["signing-key", "hex"], &config);
+    let hex = ok(&out);
+    assert_eq!(hex, format!("{expected}\n"));
+    let seed = seed_of(&signing::key_path(&state));
+    assert!(!hex.contains(&seed), "the private seed was printed");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(&seed));
+}
+
 /// A base64url public key can start with `-` (1 in 64 keys); the CLI must take it as the value, not as a flag.
 #[test]
 fn verify_accepts_a_public_key_starting_with_a_hyphen() {
