@@ -138,6 +138,9 @@ fn seccomp_mode(status: &str) -> Option<u8> {
 /// Context for a failed Landlock ruleset setup. A seccomp filter that omits `SystemCallFilter=@sandbox` makes the
 /// `landlock_*` calls fail, and the crate reports that as incompatible access rights rather than as a missing
 /// syscall. Name the filter so the refusal says why (`required` under the real units, #254).
+///
+/// Used from the Linux ruleset path and from unit tests. A non-test Windows build of the library does not call it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn landlock_failure_note(what: &str, proc_status: Option<&str>) -> String {
     if proc_status.and_then(seccomp_mode) == Some(2) {
         format!(
