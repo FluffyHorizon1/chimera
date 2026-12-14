@@ -19,7 +19,7 @@ state_dir = "state"
 deployment_id = "scs-lab"
 # Required. SIEM tenant written into every event: 1-63 characters of a-z, 0-9 and "-",
 # starting and ending with a letter or digit (docs/EVENT_SCHEMA.md).
-tenant = "scs"
+tenant = "example-tenant"
 # "lab" (default) or "production". Only production events are eligible as training data,
 # so leave this as "lab" for development, tests and demonstrations. The SIEM ingests production
 # events only when their signature verifies against the key enrolled for this sensor and tenant,

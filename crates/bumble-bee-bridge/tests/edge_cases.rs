@@ -18,7 +18,7 @@ fn feed(lines: &[Vec<u8>]) -> (Counters, Vec<String>) {
     let key = CaptureKey::new("bb-edge-1".into(), Zeroizing::new((1u8..=32).collect())).unwrap();
     let spool = Spool::open(&dir.path().join("spool"), 1 << 24).unwrap();
     let mut b = Bridge::new(
-        "scs".into(),
+        "test-tenant".into(),
         "bumble-bee".into(),
         None,
         PasswordPolicy::Hmac(key),
