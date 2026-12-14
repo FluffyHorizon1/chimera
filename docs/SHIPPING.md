@@ -57,6 +57,14 @@ and derives `device_id` from it, so a sensor has one identity and the SIEM enrol
 - **Enrolment.** `chimera-ship check-config` prints `sensor_id` and the derived `device_id`; the sensor's enrolment
   record (`chimera-sensor signing-key show`, [SIGNING.md](SIGNING.md)) and `chimera-sensor check-config` carry the
   same `device_id`. The SIEM enrols the sensor under that `device_id` and maps it to the `sensor_id`.
+- **Signing key format.** `signing-key show` prints `public_key` as 43 characters of unpadded base64url. The SIEM
+  key store takes the same 32-byte Ed25519 public key as **64 lowercase hex characters**. Event signatures stay
+  unpadded base64url (`sig.value`, below); only the enrolled key is hex. Decode the base64url value and write those
+  32 bytes as lowercase hex. `key_id` does not change: it is `ed25519:` plus the first 16 bytes of SHA-256 of the
+  raw key, in hex, and the SIEM recomputes it from the hex key.
+- **Client certificate name.** The SIEM expects the shipper's client certificate subject CN to be `device-<id>`,
+  where `<id>` is the decimal `device_id` (for the example above, `CN=device-1988090721`). Issue
+  `siem.client_cert_file` with that CN. A certificate with any other CN is not enrolled as this device.
 - **Only this sensor's records.** A spool record whose `sensor.sensor_id` is missing or differs from the identity is
   not shipped under this sensor's `device_id`: it is skipped, logged and counted (`skipped_foreign_sensor`). A spool
   directory should only ever hold one sensor's events; this guards against a copied or shared spool.
