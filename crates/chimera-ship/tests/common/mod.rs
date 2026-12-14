@@ -233,6 +233,8 @@ pub struct ReceivedBatch {
     pub batch_seq: u64,
     pub records: Vec<String>,
     pub payload_len: usize,
+    /// When the mock read this batch, so a test can check the gap before the next attempt.
+    pub received_at: Instant,
 }
 
 #[derive(Default)]
@@ -404,6 +406,7 @@ async fn serve(
                             batch_seq: b.header.batch_seq,
                             records: b.records,
                             payload_len: payload.len(),
+                            received_at: Instant::now(),
                         });
                     }
                     Err(_) => {
