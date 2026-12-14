@@ -9,7 +9,8 @@ license-file = "../LICENSE"
 [package.metadata]
 cargo-fuzz = true
 
-# Kept out of the main workspace (and its Cargo.lock, cargo-deny and cargo-audit runs): see docs/FUZZING.md.
+# Separate workspace (nightly, libfuzzer-sys), so it is not in the root Cargo.lock. The non-required
+# "fuzz lock (audit and deny)" job runs cargo-audit and cargo-deny against this lock. See docs/FUZZING.md.
 [workspace]
 members = ["."]
 
