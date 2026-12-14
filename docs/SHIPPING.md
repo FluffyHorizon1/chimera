@@ -62,9 +62,16 @@ and derives `device_id` from it, so a sensor has one identity and the SIEM enrol
   unpadded base64url (`sig.value`, below); only the enrolled key is hex. Decode the base64url value and write those
   32 bytes as lowercase hex. `key_id` does not change: it is `ed25519:` plus the first 16 bytes of SHA-256 of the
   raw key, in hex, and the SIEM recomputes it from the hex key.
-- **Client certificate name.** The SIEM expects the shipper's client certificate subject CN to be `device-<id>`,
-  where `<id>` is the decimal `device_id` (for the example above, `CN=device-1988090721`). Issue
-  `siem.client_cert_file` with that CN. A certificate with any other CN is not enrolled as this device.
+- **Client certificate name.** The SIEM binds the verified client certificate to a device id
+  (`server/src/mtls_identity.h`). The first tier that contains a device-id name wins, and later tiers are not
+  consulted: a subject alternative name suppresses the CN, as in RFC 6125. Tier 1 is a DNS SAN of exactly
+  `device-<id>.agent.seahorse` (one trailing dot ignored; ASCII case-insensitive). Tier 2 is a URI SAN of exactly
+  `urn:seahorse:device:<id>`. Tier 3, the subject CN, is used only when no device-id SAN matched, and then only
+  as `device-<id>`, `device-<id>.agent.seahorse`, or `<id>`. `<id>` is the decimal `device_id` with no leading
+  zeros (for the example above, `1988090721`). Issue `siem.client_cert_file` with the DNS SAN
+  `device-1988090721.agent.seahorse`. A CN of `device-1988090721` is used only when the certificate has no
+  device-id SAN. A certificate with none of these names is unbound. The SIEM default
+  (`mtls_device_bind = enforce`) refuses it.
 - **Only this sensor's records.** A spool record whose `sensor.sensor_id` is missing or differs from the identity is
   not shipped under this sensor's `device_id`: it is skipped, logged and counted (`skipped_foreign_sensor`). A spool
   directory should only ever hold one sensor's events; this guards against a copied or shared spool.
