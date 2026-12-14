@@ -113,7 +113,34 @@ session, so each login attempt is its own session.
 **Gaps (proposals for #226, not implemented):** Heralding records for FTP, POP3, IMAP, SMTP, VNC, PostgreSQL, MySQL
 and SOCKS5, and OpenCanary FTP (2000), RDP (14001), SMB (5000) and port-scan (5001-5005) events, need new additive
 `sensor.decoy` and `auth.attempt` `method` values or new kinds. They are skipped whole and counted
-(`lines_unmapped_protocol`). Passwords in skipped records are taken out and dropped like any other.
+(`lines_unmapped_protocol`). Passwords in skipped records are taken out and dropped like any other. The proposal
+for the SIEM is below. Nothing in it is in `chimera.event/1` until the SIEM agrees.
+
+## SIEM mapping proposal (#226)
+
+Planning only. This section does not add a field, a kind or a value to the schema, and it does not authorise a
+deployment or any internet exposure. No Bumble Bee node is exposed before the #49 gate. Each item is a proposal
+for the SecureSeaHorse PM. Agreement or rejection is recorded per item. A change that is not additive needs a new
+kind or `chimera.event/2`.
+
+The bridge today emits only existing values (`telnet_login`, `http_form`, `http_basic`, `ssh_password`, and
+`sensor.decoy` `telnet`, `http`, `ssh`). Unmapped protocols are counted and dropped.
+
+| Item | Proposal | Why it can stay on `/1` | Status |
+| --- | --- | --- | --- |
+| 1 | Additive `auth.attempt.data.method` values: `ftp_login`, `pop3_login`, `imap_login`, `smtp_login`, `vnc_login`, `postgresql_login`, `mysql_login`, `rdp_login`, `socks5_login` | `method` is already a string. The SSH values were added the same way, with no wire revision | Not agreed |
+| 2 | Additive `sensor.decoy` values: `ftp`, `pop3`, `imap`, `smtp`, `rdp`, `smb`, `vnc`, `postgresql`, `mysql`, `socks5` | `sensor.decoy` is already a string | Not agreed |
+| 3 | Source attribution stays in `sensor.software`, for example `bumble-bee-bridge <ver> (cowrie <ver>)`. An optional `sensor.source` field is not proposed | Reuses a field the SIEM already stores. A new field would be a field revision | Proposed as the software string only |
+| 4 | Optional kind `probe.connection` for a connection or scan with no login | A new kind is additive only if consumers skip unknown kinds. Low priority | Not agreed |
+| 5 | Optional kind `smb.access` for SMB share access | Same as item 4, and only if SMB stays in scope. This lab build has no SMB service | Not agreed |
+| 6 | No representation of a successful login | Every login on a Chimera decoy fails. A success value would be a new meaning and is not recommended | Proposed: do not add |
+
+Question for the SIEM, not decided here: whether Bumble Bee events are ingested by SecureSeaHorse or only by the
+internal collector for the Triton dataset converter. If they never reach the SIEM, the SIEM does not have to map
+these values, but the shared contract should still list any value that is later added.
+
+Until an item is agreed, the bridge keeps skipping that input. Passwords in skipped records are dropped and are
+not written to disk.
 
 Fixtures and golden output: `crates/bumble-bee-bridge/tests/fixtures/` and `tests/golden/` (synthetic data only;
 `BLESS=1` regenerates the golden files).
