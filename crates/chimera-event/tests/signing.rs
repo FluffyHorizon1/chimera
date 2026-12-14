@@ -7,7 +7,8 @@ use std::path::Path;
 
 use chimera_event::signing::{
     EnrolledKey, SignError, SigningKey, VerifyError, decode_public_key, encode_public_key,
-    is_valid_key_id, key_id_for, sign_value, verify_record, verify_record_with_key,
+    encode_public_key_hex, is_valid_key_id, key_id_for, sign_value, verify_record,
+    verify_record_with_key,
 };
 use serde_json::{Value, json};
 
@@ -106,6 +107,22 @@ fn key_id_is_derived_from_the_public_key() {
         key_id_for(&key.verifying_key()),
         "ed25519:43f6e033f1fa7a0daf2883afaa0b6612"
     );
+    let public_hex = encode_public_key_hex(&key.verifying_key());
+    assert_eq!(public_hex.len(), 64);
+    assert!(
+        public_hex
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    );
+    assert!(
+        public_hex.starts_with("5a0568") && public_hex.ends_with("380d"),
+        "{public_hex}"
+    );
+    let mut raw = [0u8; 32];
+    for i in 0..32 {
+        raw[i] = u8::from_str_radix(&public_hex[2 * i..2 * i + 2], 16).unwrap();
+    }
+    assert_eq!(raw, *key.verifying_key().as_bytes());
     let (a, b) = (random_key(), random_key());
     assert_ne!(
         key_id_for(&a.verifying_key()),

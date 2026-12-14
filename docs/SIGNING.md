@@ -44,7 +44,9 @@ against a key enrolled for that event's `sensor.sensor_id` and `tenant`.
    {"alg":"ed25519","device_id":<integer>,"key_id":"ed25519:<32 hex>","public_key":"<43 characters of base64url>","sensor_id":"<uuid>","status":"active","tenant":"<tenant>"}
    ```
 
-   `public_key` is the raw 32-byte Ed25519 public key in unpadded base64url. `device_id` is the SIEM device ID
+   `public_key` is the raw 32-byte Ed25519 public key in unpadded base64url. The SIEM key store takes that same
+   key as 64 lowercase hex characters ([SHIPPING.md](SHIPPING.md#device-identity)). `chimera-sensor signing-key hex`
+   prints exactly that line and nothing else. `device_id` is the SIEM device ID
    derived from `sensor_id` that `chimera-ship` sends (see [SHIPPING.md](SHIPPING.md#device-identity)). During a rotation a second line with
    `"status":"pending"` follows.
 
