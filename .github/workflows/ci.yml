@@ -96,6 +96,28 @@ jobs:
         with:
           command: check advisories bans licenses sources
 
+  # fuzz/ is its own workspace with its own lockfile (#250). Not a required check: the ruleset is unchanged.
+  fuzz-supply-chain:
+    name: fuzz lock (audit and deny)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-audit
+      - name: Audit the fuzz lockfile
+        run: cargo audit --file fuzz/Cargo.lock --deny warnings
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: fuzz/Cargo.toml
+          arguments: --locked
+          command: check advisories bans licenses sources
+      - name: The fuzz lock matches the workspace manifests
+        run: cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
+
   msrv:
     name: msrv
     runs-on: ubuntu-24.04
