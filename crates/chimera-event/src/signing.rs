@@ -72,8 +72,8 @@ pub fn encode_public_key(key: &VerifyingKey) -> String {
 pub fn encode_public_key_hex(key: &VerifyingKey) -> String {
     let mut out = String::with_capacity(64);
     for byte in key.as_bytes() {
-        out.push(char::from(b"0123456789abcdef"[(byte >> 4) as usize]));
-        out.push(char::from(b"0123456789abcdef"[(byte & 0x0f) as usize]));
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
     out
 }
