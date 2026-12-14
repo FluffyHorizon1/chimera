@@ -732,6 +732,12 @@ fn server_version_rules() {
 
 /// The names in the first name-list (key exchange algorithms) of the decoy's own `SSH_MSG_KEXINIT`.
 async fn server_kex_offer(s: &mut TcpStream) -> Vec<String> {
+    server_kexinit_lists(s).await.swap_remove(0)
+}
+
+/// All ten name-lists of the decoy's own `SSH_MSG_KEXINIT` (RFC 4253 section 7.1), in order: key exchange, host
+/// key, ciphers and MACs (client to server, then server to client), compression (both ways) and languages.
+async fn server_kexinit_lists(s: &mut TcpStream) -> Vec<Vec<String>> {
     s.write_all(b"SSH-2.0-Synthetic_1.0\r\n").await.unwrap();
     let mut seen = Vec::new();
     let mut buf = [0u8; 4096];
@@ -753,9 +759,19 @@ async fn server_kex_offer(s: &mut TcpStream) -> Vec<String> {
         let padding = packet[4] as usize;
         let payload = &packet[5..4 + len - padding];
         assert_eq!(payload[0], 20, "not a KEXINIT");
-        let list_len = u32::from_be_bytes(payload[17..21].try_into().unwrap()) as usize;
-        let list = std::str::from_utf8(&payload[21..21 + list_len]).unwrap();
-        return list.split(',').map(str::to_owned).collect();
+        let mut at = 17;
+        let mut lists = Vec::with_capacity(10);
+        for _ in 0..10 {
+            let list_len = u32::from_be_bytes(payload[at..at + 4].try_into().unwrap()) as usize;
+            let list = std::str::from_utf8(&payload[at + 4..at + 4 + list_len]).unwrap();
+            lists.push(if list.is_empty() {
+                Vec::new()
+            } else {
+                list.split(',').map(str::to_owned).collect()
+            });
+            at += 4 + list_len;
+        }
+        return lists;
     }
 }
 
@@ -777,6 +793,52 @@ async fn offers_only_the_cheap_key_exchanges() {
     for name in &offer {
         assert!(
             !name.contains("diffie-hellman") && !name.starts_with("ecdh-"),
+            "{name}"
+        );
+    }
+    drop(s);
+    h.stop().await;
+}
+
+/// The host key, cipher, MAC and compression lists the decoy offers are exactly the intended sets, in both
+/// directions: an Ed25519 host key only, AEAD and AES-CTR ciphers, SHA-2 MACs only (no SHA-1, no MD5), and no
+/// compression. A change in the SSH library's defaults or features shows up here.
+#[tokio::test]
+async fn offers_only_the_intended_host_key_cipher_and_mac_sets() {
+    let h = start(fast()).await;
+    let mut s = TcpStream::connect(h.addr).await.unwrap();
+    let lists = server_kexinit_lists(&mut s).await;
+    assert_eq!(lists.len(), 10);
+    let names = |v: &[&str]| v.iter().map(|n| (*n).to_owned()).collect::<Vec<String>>();
+    // The at-names are built in parts: the scan for real e-mail addresses reads any `name@domain` text.
+    let at = |n: &str| format!("{n}@{}", "openssh.com");
+    assert_eq!(lists[1], names(&["ssh-ed25519"]), "host key algorithms");
+    let ciphers = vec![
+        at("chacha20-poly1305"),
+        at("aes256-gcm"),
+        "aes256-ctr".to_owned(),
+        "aes192-ctr".to_owned(),
+        "aes128-ctr".to_owned(),
+    ];
+    assert_eq!(lists[2], ciphers, "ciphers, client to server");
+    assert_eq!(lists[3], ciphers, "ciphers, server to client");
+    let macs = vec![
+        at("hmac-sha2-512-etm"),
+        at("hmac-sha2-256-etm"),
+        "hmac-sha2-512".to_owned(),
+        "hmac-sha2-256".to_owned(),
+    ];
+    assert_eq!(lists[4], macs, "MACs, client to server");
+    assert_eq!(lists[5], macs, "MACs, server to client");
+    assert_eq!(lists[6], names(&["none"]), "compression, client to server");
+    assert_eq!(lists[7], names(&["none"]), "compression, server to client");
+    assert!(lists[8].is_empty() && lists[9].is_empty(), "languages");
+    for name in lists[1..8].iter().flatten() {
+        assert!(
+            !name.contains("sha1")
+                && !name.contains("md5")
+                && !name.contains("cbc")
+                && !name.starts_with("ssh-rsa"),
             "{name}"
         );
     }
