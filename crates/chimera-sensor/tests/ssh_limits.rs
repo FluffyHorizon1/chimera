@@ -161,23 +161,20 @@ fn nothing_listens_on(port: u16) -> bool {
 async fn a_session_ends_after_the_request_cap() {
     let h = start(fast()).await;
     let mut c = connect(h.addr).await;
-    let mut answered = 0usize;
-    for _ in 0..REQUEST_CAP + 16 {
-        match timeout(T, c.authenticate_none("root")).await.unwrap() {
-            Ok(r) => {
-                assert!(!r.success(), "a request succeeded");
-                answered += 1;
-            }
-            Err(_) => break,
-        }
+    // At the cap: each of the 64 requests is answered, and none succeeds.
+    for n in 1..=REQUEST_CAP {
+        let r = timeout(T, c.authenticate_none("root"))
+            .await
+            .unwrap()
+            .unwrap_or_else(|_| panic!("request {n} of {REQUEST_CAP} was not answered"));
+        assert!(!r.success(), "request {n} succeeded");
     }
+    // Above the cap: the session must not answer another request.
+    let extra = timeout(T, c.authenticate_none("root")).await.unwrap();
     assert!(
-        answered <= REQUEST_CAP,
-        "{answered} requests answered, the cap is {REQUEST_CAP}"
-    );
-    assert!(
-        answered >= REQUEST_CAP - 2,
-        "the session ended after only {answered} requests"
+        extra.is_err(),
+        "request {} , above the cap of {REQUEST_CAP}, was answered",
+        REQUEST_CAP + 1
     );
     drop(c);
     let events = h.stop().await;
