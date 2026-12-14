@@ -224,14 +224,26 @@ async fn a_siem_that_refuses_every_batch_is_retried_at_a_bounded_rate_and_the_cu
     config.ship.backoff_initial_ms = 100;
     config.ship.backoff_max_ms = 200;
     let run = start(config.clone());
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(
+        wait_until(15, || siem.state.batches.lock().unwrap().len() >= 3).await,
+        "the shipper stopped retrying"
+    );
     let stats = run.stop().await;
 
     let batches = siem.state.batches.lock().unwrap().clone();
-    // It keeps trying (the designed behaviour: a refused batch stays at the head of the queue), but with backoff: the
-    // delays are at least 50 ms and then at least 100 ms, so 2.5 s allows well under 40 attempts.
+    // Equal jitter waits at least half the step: 50 ms on the first retry (step 100 ms), then at least 100 ms
+    // once the step is capped at backoff_max_ms (200). The gap is the backoff, not a fixed sleep.
     assert!(batches.len() >= 3, "gave up after {}", batches.len());
-    assert!(batches.len() <= 40, "{} attempts in 2.5 s", batches.len());
+    for (i, pair) in batches.windows(2).enumerate() {
+        let gap = pair[1]
+            .received_at
+            .saturating_duration_since(pair[0].received_at);
+        let minimum = Duration::from_millis(if i == 0 { 50 } else { 100 });
+        assert!(
+            gap >= minimum,
+            "gap {i} was {gap:?}, the backoff minimum is {minimum:?}"
+        );
+    }
     // Every attempt but possibly the last (cut short by the stop) counted as a failure.
     let failures = ShipStats::get(&stats.delivery_failures) as usize;
     assert!(
@@ -277,7 +289,7 @@ async fn an_error_reply_or_a_pong_for_something_else_never_confirms_a_batch() {
     let ids = event_ids(&lines);
 
     let mut config = siem.config(&pki, spool.clone(), state_dir.clone());
-    config.ship.ack_timeout_secs = 1;
+    config.ship.ack_timeout_secs = 3;
     let run = start(config.clone());
     // After the first failure (the error-type reply was ignored and the ack timeout fired) nothing is committed.
     assert!(wait_until(10, || ShipStats::get(&run.stats.delivery_failures) >= 1).await);
