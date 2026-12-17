@@ -157,7 +157,7 @@ failure_delay_ms = 500
 # max_attempts = 3
 # failure_delay_ms = 1000
 # Key exchange slots (the decoy's only CPU-heavy step): in use at once, per source (IPv4 address or IPv6 /64), and
-# the longest a session holds one.
+# the longest a session holds one (a slot is given back as soon as the decoy has written its key exchange reply).
 # handshake_slots = 8
 # handshake_slots_per_source = 2
 # handshake_slot_ms = 1000
