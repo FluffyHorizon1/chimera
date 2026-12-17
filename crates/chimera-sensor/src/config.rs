@@ -678,8 +678,9 @@ pub struct SshConfig {
     /// Handshake slots one source may hold at once, 1..=`handshake_slots`. A source is one IPv4 address, or one IPv6
     /// prefix of `handshake_ipv6_prefix` bits.
     pub handshake_slots_per_source: usize,
-    /// A session gives its handshake slot back this long after it was granted (or sooner, once the key exchange is
-    /// over or the session ends), in milliseconds, 100..=5000. The session itself goes on.
+    /// The longest a session holds its handshake slot after it was granted, in milliseconds, 100..=5000. The slot is
+    /// normally given back sooner: as soon as the decoy has written its key exchange reply, or when the session ends.
+    /// The session itself goes on.
     pub handshake_slot_ms: u64,
     /// IPv6 sources sharing this many leading bits count as one source for `handshake_slots_per_source`, 32..=128.
     pub handshake_ipv6_prefix: u8,
