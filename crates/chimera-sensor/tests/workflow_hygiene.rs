@@ -1,5 +1,6 @@
-//! Hygiene checks on `.github/workflows` (#46): the draft-artefacts build stays read-only and unsigned, never touches
-//! a release, every third-party action is pinned by commit SHA, only the owner-approved upload job in `release.yml`
+//! Hygiene checks on `.github/workflows` (#46): the draft-artefacts build stays read-only and never touches a
+//! release, only its keyless signing job (#45) gets an OIDC token, `release.yml` and the shared build stay unsigned
+//! (ADR 0006), every third-party action is pinned by commit SHA, only the owner-approved upload job in `release.yml`
 //! can write, and the artefact names match `docs/RELEASING.md`.
 
 #![allow(clippy::unwrap_used)]
@@ -65,62 +66,132 @@ fn every_third_party_action_is_pinned_by_commit_sha() {
     }
 }
 
-#[test]
-fn draft_artefacts_are_read_only_unsigned_and_never_release() {
-    // None of these may appear in the draft build, the shared build recipe or the checksum job. Each pattern is a
-    // fragment of an executable line (comments are ignored).
-    let forbidden = [
-        "contents: write",
-        "id-token",
-        "attestations",
-        "cosign",
-        "sigstore",
-        "gpg ",
-        "minisign",
-        "gh release",
-        "git tag",
-        "git push",
-        "secrets.",
-        "environment:",
-    ];
-    for name in ["artefacts.yml", "build-artefacts.yml"] {
-        let lines = code(&workflow(name));
-        for pattern in forbidden {
-            for line in &lines {
-                assert!(
-                    !line.contains(pattern),
-                    "{name}: `{line}` (matches `{pattern}`) does not belong in a draft-artefacts build"
-                );
-            }
+/// The jobs of a workflow: name and executable lines (see [`code`]), in order.
+fn jobs(text: &str) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    let mut in_jobs = false;
+    for raw in text.lines() {
+        if raw.trim_end() == "jobs:" {
+            in_jobs = true;
+            continue;
         }
-        assert!(
-            lines.iter().any(|l| l == "contents: read"),
-            "{name}: no `contents: read` permission"
-        );
-        for line in &lines {
+        if !in_jobs {
+            continue;
+        }
+        let is_header = raw.starts_with("  ")
+            && !raw.starts_with("   ")
+            && !raw.trim_start().starts_with('#')
+            && raw.trim_end().ends_with(':');
+        if is_header {
+            out.push((raw.trim().trim_end_matches(':').to_owned(), Vec::new()));
+        } else if let Some((_, lines)) = out.last_mut() {
+            lines.extend(code(raw));
+        }
+    }
+    out
+}
+
+/// Signing and key material: allowed only in the draft workflow's `sign` job.
+const SIGNING: [&str; 6] = [
+    "id-token",
+    "cosign",
+    "sigstore",
+    "sign-blob",
+    "gpg ",
+    "minisign",
+];
+
+/// Never in a draft-artefacts workflow, signing job included.
+const NEVER_IN_DRAFTS: [&str; 7] = [
+    "contents: write",
+    "attestations",
+    "gh release",
+    "git tag",
+    "git push",
+    "secrets.",
+    "environment:",
+];
+
+fn assert_absent(name: &str, lines: &[String], patterns: &[&str]) {
+    for pattern in patterns {
+        for line in lines {
             assert!(
-                !line.starts_with("tags:"),
-                "{name}: a draft build is never triggered by a tag"
+                !line.contains(pattern),
+                "{name}: `{line}` (matches `{pattern}`) is not allowed here"
             );
         }
     }
-    let draft = code(&workflow("artefacts.yml"));
-    assert!(draft.iter().any(|l| l == "workflow_dispatch:"));
-    assert!(
-        draft
-            .iter()
-            .any(|l| l == "uses: ./.github/workflows/build-artefacts.yml"),
-        "the draft build must use the shared build recipe"
-    );
-    // The shared recipe runs only when called.
+}
+
+#[test]
+fn shared_build_is_read_only_and_unsigned() {
     let shared = code(&workflow("build-artefacts.yml"));
+    assert_absent("build-artefacts.yml", &shared, &NEVER_IN_DRAFTS);
+    assert_absent("build-artefacts.yml", &shared, &SIGNING);
+    assert!(shared.iter().any(|l| l == "contents: read"));
+    // The shared recipe runs only when called.
     assert!(shared.iter().any(|l| l == "workflow_call:"));
-    for trigger in ["push:", "pull_request:", "workflow_dispatch:", "schedule:"] {
+    for trigger in [
+        "push:",
+        "pull_request:",
+        "workflow_dispatch:",
+        "schedule:",
+        "tags:",
+    ] {
         assert!(
             !shared.iter().any(|l| l == trigger),
             "build-artefacts.yml must not have a {trigger} trigger"
         );
     }
+}
+
+#[test]
+fn draft_artefacts_never_release_and_only_the_sign_job_gets_oidc() {
+    let text = workflow("artefacts.yml");
+    let all = code(&text);
+    assert_absent("artefacts.yml", &all, &NEVER_IN_DRAFTS);
+    assert!(all.iter().any(|l| l == "contents: read"));
+    assert!(all.iter().any(|l| l == "workflow_dispatch:"));
+    assert!(
+        !all.iter().any(|l| l.starts_with("tags:")),
+        "a draft build is never triggered by a tag"
+    );
+    assert!(
+        all.iter()
+            .any(|l| l == "uses: ./.github/workflows/build-artefacts.yml"),
+        "the draft build must use the shared build recipe"
+    );
+    let jobs = jobs(&text);
+    assert!(jobs.iter().any(|(n, _)| n == "build"));
+    let mut signed = false;
+    for (job, lines) in &jobs {
+        if job == "sign" {
+            signed = true;
+            // Keyless (OIDC) signing, never on a pull request (the dry run stays unsigned).
+            assert!(lines.iter().any(|l| l == "id-token: write"));
+            assert!(lines.iter().any(|l| l == "contents: read"));
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l == "if: github.event_name != 'pull_request'")
+            );
+            assert!(lines.iter().any(|l| l.contains("cosign verify-blob")));
+        } else {
+            assert_absent(&format!("artefacts.yml job {job}"), lines, &SIGNING);
+        }
+    }
+    assert!(signed, "artefacts.yml has no keyless signing job (#45)");
+}
+
+#[test]
+fn releases_stay_unsigned_until_adr_0006() {
+    // Build provenance (attest-build-provenance, with its id-token) stays; signing waits on ADR 0006.
+    let release = code(&workflow("release.yml"));
+    assert_absent(
+        "release.yml",
+        &release,
+        &["cosign", "sigstore", "sign-blob", "gpg ", "minisign"],
+    );
 }
 
 #[test]
@@ -206,6 +277,7 @@ fn draft_artefact_names_match_the_releasing_docs() {
         "SHA256SUMS",
         "artefacts.yml",
         "build-artefacts.yml",
+        "draft-signed",
     ] {
         assert!(
             docs.contains(name),

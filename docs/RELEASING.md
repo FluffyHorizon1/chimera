@@ -28,13 +28,18 @@ exactly the same steps with the same pinned tool versions. The workflow artefact
 | `draft-<target>` (one per target) | `<binary>-<commit12>-<target>[.exe]` for `chimera-sensor` and `chimera-ship` (Linux and Windows) |
 | `draft-sbom` | `<binary>-<commit12>-<target>.cdx.json`, a CycloneDX 1.5 SBOM per binary and target |
 | `draft-checksums` | `SHA256SUMS` over every binary and SBOM above |
+| `draft-signed` (push to `main` and by hand only) | Every file above with its keyless Sigstore bundle `<file>.sigstore.json` |
 
-**It never creates, edits or publishes a release, pushes no tag, publishes to no registry and signs nothing.** Signing
-and attestations wait on [ADR 0006](adr/0006-release-signing-provenance.md), which is proposed. The workflow's token is
-`contents: read` on every job: no `contents: write`, no `id-token`, no `attestations`, no `environment` and no
-secrets. `crates/chimera-sensor/tests/workflow_hygiene.rs` fails the build if that changes, if an action is not pinned
-by commit SHA, or if these artefact names stop matching this page. Attaching assets to a release stays with
-`release.yml` and the owner (#48), and `release.yml` is unsigned apart from the build provenance described below.
+**It never creates, edits or publishes a release, pushes no tag and publishes to no registry.** On a push to `main`
+or a run by hand (not on a pull request), a follow-up `sign` job keyless-signs every file with Sigstore (cosign
+v3.1.6, pinned and checksum-verified), as decided under #45: the job's GitHub Actions OIDC identity gets a short-lived
+certificate, so there is no signing key or secret. The signed set, with a `<file>.sigstore.json` bundle next to each
+file, is the `draft-signed` artefact. Pull request dry runs build only and sign nothing. Every job's token is
+`contents: read`; only the `sign` job also gets `id-token: write`. No job has `contents: write`, `attestations`, an
+`environment` or secrets. `release.yml` stays unsigned, apart from the build provenance described below, until
+[ADR 0006](adr/0006-release-signing-provenance.md) is accepted. `crates/chimera-sensor/tests/workflow_hygiene.rs` fails
+the build if any of that changes, if an action is not pinned by commit SHA, or if these artefact names stop matching
+this page. Attaching assets to a release stays with `release.yml` and the owner (#48).
 
 To run it and look at the result:
 
@@ -49,8 +54,17 @@ mkdir all && cp draft/*/* all/ && cd all && sha256sum -c SHA256SUMS
 ```
 
 `gh run download` puts each artefact in a directory of its own (`draft-x86_64-unknown-linux-gnu`, `draft-sbom`,
-`draft-checksums`, and so on); the `cp` above merges them. These files are for testing a build before a release: nothing in them is
-signed or attested, so they are not a release.
+`draft-checksums`, and so on); the `cp` above merges them. To check a signature (use `draft-signed`):
+
+```sh
+IDENTITY=https://github.com/FluffyHorizon1/chimera/.github/workflows/artefacts.yml@refs/heads/main
+cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity "$IDENTITY"
+```
+
+Replace the filename for each binary or SBOM. The identity's ref is `refs/heads/main` for a push to `main`, or the ref
+the workflow was dispatched from. These files are for testing a build before a release; they are not a release.
 
 ## Triggers
 
