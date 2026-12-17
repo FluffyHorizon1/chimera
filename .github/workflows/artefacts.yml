@@ -1,18 +1,20 @@
 name: Draft artefacts
 
-# Builds the release binaries for Linux and Windows and keeps them, with SHA256SUMS, as workflow artefacts (#46): the
-# draft of what a release would contain, for testing. It never creates, edits or publishes a release, never pushes a
-# tag and never publishes to a registry; attaching assets to a release stays with release.yml and the owner (#48).
-# On pushes to main and by hand, a follow-up job keyless-signs every artefact with Sigstore (cosign): the job's GitHub
-# OIDC identity gets a short-lived certificate, so there is no signing key or secret to store. Pull requests that
-# change this workflow still run the build only (a dry run). Not a required check; no secrets. release.yml stays
-# unsigned until ADR 0006 is accepted.
+# Builds the release binaries for Linux and Windows, a CycloneDX SBOM per binary and target, and SHA256SUMS, and keeps
+# them as workflow artefacts (#46): the draft of what a release would contain, for testing. The build itself is the
+# shared build-artefacts.yml, the same recipe release.yml runs for a tag.
+# Draft artefacts only: this workflow never creates, edits or publishes a release, never pushes a tag, never publishes to
+# a registry and signs nothing (signing waits on ADR 0006, which is proposed). Its token is read-only (`contents: read`):
+# no `contents: write`, no `id-token`, no `attestations`, and no secrets. Attaching assets to a release stays with
+# release.yml and the owner (#48). Not a required check. Pull requests that change this workflow or the shared build
+# run it as a dry run.
 on:
   push:
     branches: [main]
   pull_request:
     paths:
       - .github/workflows/artefacts.yml
+      - .github/workflows/build-artefacts.yml
   workflow_dispatch:
 
 concurrency:
@@ -22,116 +24,53 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
-  # Windows builds must embed the version resource (tools/build-version.rs); a missing resource compiler fails.
-  CHIMERA_REQUIRE_VERSION_RESOURCE: "1"
-  # Pinned cosign release, checked against its SHA-256 before use; bump deliberately.
-  COSIGN_VERSION: v3.1.6
-  COSIGN_SHA256: 318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6
-
-# Actions are pinned to full commit SHAs (the release tag is in the comment). No build cache: artefacts are always
-# built from a clean tree.
+# Actions are pinned to full commit SHAs (the release tag is in the comment).
 jobs:
-  build:
-    name: draft artefacts (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            ext: ""
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-            ext: .exe
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Build release binaries
-        env:
-          # The commit shown by `--version` (#42).
-          CHIMERA_BUILD_COMMIT: ${{ github.sha }}
-        run: cargo build --release --locked --target "${{ matrix.target }}" -p chimera-sensor -p chimera-ship
-      - name: Stage the draft artefacts
-        env:
-          TARGET: ${{ matrix.target }}
-          EXT: ${{ matrix.ext }}
-          SHA: ${{ github.sha }}
-        run: |
-          short=${SHA:0:12}
-          mkdir -p dist
-          for bin in chimera-sensor chimera-ship; do
-            cp "target/$TARGET/release/$bin$EXT" "dist/$bin-$short-$TARGET$EXT"
-          done
-          "dist/chimera-sensor-$short-$TARGET$EXT" --version
-          "dist/chimera-ship-$short-$TARGET$EXT" --version
-          (cd dist && sha256sum -- * > "SHA256SUMS-$TARGET" && cat "SHA256SUMS-$TARGET")
-      - name: Check the Windows version resource
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          foreach ($bin in 'chimera-sensor', 'chimera-ship') {
-            $info = (Get-Item "target/$env:TARGET/release/$bin.exe").VersionInfo
-            "$bin : ProductName='$($info.ProductName)' FileVersion='$($info.FileVersion)' InternalName='$($info.InternalName)'"
-            if ($info.ProductName -ne 'Chimera' -or $info.InternalName -ne $bin -or -not $info.FileVersion) {
-              throw "$bin.exe has no or an unexpected version resource"
-            }
-          }
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: draft-${{ matrix.target }}
-          path: dist/
-          if-no-files-found: error
-          retention-days: 14
-
-  sign:
-    name: sign draft artefacts (keyless)
-    needs: build
-    if: github.event_name != 'pull_request'
+  meta:
+    name: draft label
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 5
+    outputs:
+      short: ${{ steps.short.outputs.short }}
+    steps:
+      - name: The 12-character commit used in the file names
+        id: short
+        env:
+          SHA: ${{ github.sha }}
+        run: echo "short=${SHA:0:12}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: draft build
+    needs: meta
     permissions:
       contents: read
-      # OIDC only: a short-lived certificate for this workflow's identity. Nothing long-lived is stored.
-      id-token: write
+    uses: ./.github/workflows/build-artefacts.yml
+    with:
+      ref: ${{ github.sha }}
+      label: ${{ needs.meta.outputs.short }}
+      build-commit: ${{ github.sha }}
+      binaries-name: draft
+      sbom-name: draft-sbom
+      retention-days: 14
+
+  checksums:
+    name: draft SHA256SUMS
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
-      - name: Install cosign (pinned, checksum verified)
+      - name: Write SHA256SUMS over every file and check it
         run: |
-          curl -fsSL -o cosign "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64"
-          echo "${COSIGN_SHA256}  cosign" | sha256sum -c -
-          chmod +x cosign
-      - name: Sign every artefact (keyless) and verify the signatures
-        env:
-          IDENTITY: ${{ github.server_url }}/${{ github.repository }}/.github/workflows/artefacts.yml@${{ github.ref }}
-        run: |
-          cd dist
-          for f in *; do
-            ../cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
-          done
-          for f in *; do
-            case $f in *.sigstore.json) continue ;; esac
-            ../cosign verify-blob --bundle "$f.sigstore.json" \
-              --certificate-identity "$IDENTITY" \
-              --certificate-oidc-issuer https://token.actions.githubusercontent.com "$f"
-          done
-          ls -l
+          (cd dist && sha256sum -- * > ../SHA256SUMS)
+          cat SHA256SUMS
+          (cd dist && sha256sum -c ../SHA256SUMS)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: draft-signed
-          path: dist/
+          name: draft-checksums
+          path: SHA256SUMS
           if-no-files-found: error
           retention-days: 14
