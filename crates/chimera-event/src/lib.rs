@@ -1386,9 +1386,11 @@ pub const MAX_COMMAND_URL_BYTES: usize = 256;
 /// URL schemes recorded in [`CommandAttempt::urls`] (agreed rev 1, #103), lowercase.
 pub const COMMAND_URL_SCHEMES: &[&str] = &["http", "https", "ftp", "tftp"];
 
-/// Field revision of `command.attempt` ([`CommandAttempt`]), agreed with the SIEM (#103). The SIEM's strict parser
+/// Field revision of `command.attempt` ([`CommandAttempt`]). Rev 1 was agreed with the SIEM (#103). Rev 2 (#58 phase 1) adds the
+/// optional members [`CommandAttempt::line_bytes`] and [`CommandAttempt::line_hmac`]; it is **proposed**, and the sensor
+/// writes them only when the operator turns on `telnet.command_digest` (off by default). The SIEM's strict parser
 /// rejects an unknown kind or revision, so any change to the field set or bounds needs a new revision agreed first.
-pub const COMMAND_ATTEMPT_FIELD_REV: u32 = 1;
+pub const COMMAND_ATTEMPT_FIELD_REV: u32 = 2;
 
 /// Where a `command.attempt` line was received. A closed set per field revision: rev 1 has only `telnet_login`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1441,6 +1443,35 @@ pub struct CommandAttempt {
     #[serde(default, skip_serializing_if = "is_false")]
     #[schemars(schema_with = "true_or_omitted")]
     pub urls_truncated: bool,
+    /// Rev 2, **proposed, not yet agreed with the SIEM** (#58 phase 1). The number of bytes the decoy received for
+    /// the line, including those it did not keep, in the clear. Present only together with [`Self::line_hmac`], only
+    /// when [`Self::truncated`] is `true`, and always greater than the length of [`Self::line`]. Omitted otherwise (a
+    /// line kept whole is its own record). The sensor writes it only when `telnet.command_digest` is on, which is off
+    /// by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 4_294_967_295u32))]
+    pub line_bytes: Option<u32>,
+    /// Rev 2, **proposed** (see [`Self::line_bytes`]). A keyed hash of every byte counted in `line_bytes`, never a
+    /// plain digest. Present exactly when `line_bytes` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_hmac: Option<LineHmac>,
+}
+
+/// Rev 2 of `command.attempt` (#58 phase 1, **proposed**): the keyed hash of a command line the decoy had to cut.
+/// HMAC-SHA256 under the per-deployment capture key, the same key and `key_id` as the passwords and the raw input
+/// (ADR 0007), so a line cannot be guessed offline without the key. Equal values mean the same bytes only under the
+/// same `key_id`. A closed object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub struct LineHmac {
+    /// Lowercase hex HMAC-SHA256 of every byte counted in [`CommandAttempt::line_bytes`] (line terminators and NUL
+    /// bytes excluded), 64 characters. The bytes that were not kept are never stored.
+    #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub hmac_sha256: String,
+    /// Identifier of the key (an operator label, never key material): 1-128 characters of `[A-Za-z0-9._:-]`, the
+    /// same label as `password.key_id`.
+    #[schemars(length(min = 1, max = 128), regex(pattern = r"^[A-Za-z0-9._:-]+$"))]
+    pub key_id: String,
 }
 
 /// Whether one `urls` entry fits rev 1.
@@ -1467,6 +1498,46 @@ impl CommandAttempt {
             return Err(EnvelopeError::InvalidCommand(
                 "line is longer than 1024 bytes",
             ));
+        }
+        match (self.line_bytes, &self.line_hmac) {
+            (None, None) => {}
+            (Some(bytes), Some(hmac)) => {
+                if !self.truncated {
+                    return Err(EnvelopeError::InvalidCommand(
+                        "line_bytes and line_hmac are only for a truncated line",
+                    ));
+                }
+                if usize::try_from(bytes).map_or(true, |b| b <= self.line.len()) {
+                    return Err(EnvelopeError::InvalidCommand(
+                        "line_bytes must be greater than the length of line",
+                    ));
+                }
+                if hmac.hmac_sha256.len() != 64
+                    || !hmac
+                        .hmac_sha256
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                {
+                    return Err(EnvelopeError::InvalidCommand(
+                        "line_hmac.hmac_sha256 must be 64 lowercase hex digits",
+                    ));
+                }
+                if hmac.key_id.is_empty()
+                    || hmac.key_id.len() > 128
+                    || !hmac.key_id.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-')
+                    })
+                {
+                    return Err(EnvelopeError::InvalidCommand(
+                        "line_hmac.key_id must be 1-128 characters of [A-Za-z0-9._:-]",
+                    ));
+                }
+            }
+            _ => {
+                return Err(EnvelopeError::InvalidCommand(
+                    "line_bytes and line_hmac go together",
+                ));
+            }
         }
         if let Some(urls) = &self.urls {
             if urls.is_empty() || urls.len() > MAX_COMMAND_URLS {

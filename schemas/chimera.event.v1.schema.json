@@ -72,6 +72,17 @@
           "maxLength": 1024,
           "type": "string"
         },
+        "line_bytes": {
+          "description": "Rev 2, **proposed, not yet agreed with the SIEM** (#58 phase 1). The number of bytes the decoy received for\nthe line, including those it did not keep, in the clear. Present only together with [`Self::line_hmac`], only\nwhen [`Self::truncated`] is `true`, and always greater than the length of [`Self::line`]. Omitted otherwise (a\nline kept whole is its own record). The sensor writes it only when `telnet.command_digest` is on, which is off\nby default.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "line_hmac": {
+          "$ref": "#/$defs/LineHmac",
+          "description": "Rev 2, **proposed** (see [`Self::line_bytes`]). A keyed hash of every byte counted in `line_bytes`, never a\nplain digest. Present exactly when `line_bytes` is."
+        },
         "truncated": {
           "const": true,
           "description": "`true` when the line was cut (by the decoy's line limit or [`MAX_COMMAND_LINE_BYTES`]); omitted otherwise,\nnever `false`.",
@@ -298,6 +309,29 @@
       },
       "required": [
         "requests"
+      ],
+      "type": "object"
+    },
+    "LineHmac": {
+      "additionalProperties": false,
+      "description": "Rev 2 of `command.attempt` (#58 phase 1, **proposed**): the keyed hash of a command line the decoy had to cut.\nHMAC-SHA256 under the per-deployment capture key, the same key and `key_id` as the passwords and the raw input\n(ADR 0007), so a line cannot be guessed offline without the key. Equal values mean the same bytes only under the\nsame `key_id`. A closed object.",
+      "properties": {
+        "hmac_sha256": {
+          "description": "Lowercase hex HMAC-SHA256 of every byte counted in [`CommandAttempt::line_bytes`] (line terminators and NUL\nbytes excluded), 64 characters. The bytes that were not kept are never stored.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "key_id": {
+          "description": "Identifier of the key (an operator label, never key material): 1-128 characters of `[A-Za-z0-9._:-]`, the\nsame label as `password.key_id`.",
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9._:-]+$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "hmac_sha256",
+        "key_id"
       ],
       "type": "object"
     },

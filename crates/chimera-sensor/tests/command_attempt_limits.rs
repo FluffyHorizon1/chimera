@@ -504,3 +504,34 @@ fn userinfo_is_stripped_whatever_it_contains() {
         );
     }
 }
+
+/// #58 phase 1 (field rev 2, proposed): `telnet.command_digest` is off by default, needs `command_events` and the keyed
+/// capture mode, and is not turned on by the shipped example.
+#[test]
+fn command_digest_is_off_by_default_and_needs_command_events_and_the_keyed_mode() {
+    assert!(!chimera_sensor::config::TelnetConfig::default().command_digest);
+    let sensor = "[sensor]\nname = \"lab-01\"\ndeployment_id = \"scs-lab\"\ntenant = \"scs\"\n";
+    let keyed = "[capture]\nkey_file = \"capture.key\"\nkey_id = \"test-k1\"\n";
+    let on = "[telnet]\ncommand_events = true\ncommand_digest = true\n";
+    let c = Config::parse(&format!("{sensor}{on}{keyed}")).unwrap();
+    assert!(c.telnet.unwrap().command_digest);
+    // Without command_events.
+    let err =
+        Config::parse(&format!("{sensor}[telnet]\ncommand_digest = true\n{keyed}")).unwrap_err();
+    assert!(err.to_string().contains("command_events"), "{err}");
+    // Without the keyed mode: a line hash is never a plain digest.
+    for capture in [
+        "[capture]\npassword = \"none\"\n",
+        "[capture]\npassword = \"plain\"\nallow_plain = true\n",
+    ] {
+        let err = Config::parse(&format!("{sensor}{on}{capture}")).unwrap_err();
+        assert!(err.to_string().contains("hmac_sha256"), "{capture}: {err}");
+    }
+    // The shipped example turns nothing on.
+    let example = include_str!("../../../chimera.example.toml");
+    assert!(
+        !example
+            .lines()
+            .any(|l| l.trim_start().starts_with("command_digest = true"))
+    );
+}

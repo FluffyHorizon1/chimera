@@ -458,7 +458,7 @@ evaluate or interpolate them.
 
 ### `command.attempt`
 
-**Agreed with the SIEM (#103), field rev 1** (`COMMAND_ATTEMPT_FIELD_REV` in `chimera-event`, and `field_rev`
+**Agreed with the SIEM (#103), field rev 1; field rev 2 (#58 phase 1) is proposed and not yet agreed** (`COMMAND_ATTEMPT_FIELD_REV` in `chimera-event`, and `field_rev`
 in `schemas/siem-mapping.v1.json`). The sensor emits this kind only when it is turned on; it is **off by default**
 (`telnet.command_events = false`). A command line is attacker input that a decoy captured; decoys never execute
 it. Artifact handling follows [ADR 0005](adr/0005-decoy-artifacts.md).
@@ -478,6 +478,17 @@ is still recorded as the username of the `auth.attempt` that follows.
 | `truncated` | `true`, optional | The line was cut: it exceeded 1024 bytes, or the decoy's line limit (`telnet.max_line_bytes`). `true` or omitted, never `false`. |
 | `urls` | array of strings, optional | Absolute URLs taken from the command, 1 to 8 entries, omitted when empty, never `null` (the reader and the schema reject `null`). Each entry is at most 256 bytes, has no userinfo, query or fragment, and is an absolute URL whose scheme is lowercase and one of `http`, `https`, `ftp` or `tftp`. |
 | `urls_truncated` | `true`, optional | More URLs were present than the 8-entry cap. `true` or omitted, never `false`. |
+| `line_bytes` | integer 1..=4294967295, optional | **Rev 2, proposed (#58 phase 1), not yet agreed with the SIEM.** Bytes received for the line, including those not kept (line terminators and NUL excluded), in the clear. Only with `line_hmac`, only when `truncated` is `true`, and greater than the length of `line`. Omitted for a line kept whole. Written only with `telnet.command_digest` (off by default). |
+| `line_hmac` | object, optional | **Rev 2, proposed, as `line_bytes`.** A closed object with exactly two members: `hmac_sha256` (64 lowercase hex digits), the HMAC-SHA256 of the bytes counted in `line_bytes`, and `key_id` (1-128 of `[A-Za-z0-9._:-]`), the label of the key. Present exactly when `line_bytes` is. Never a plain SHA-256. |
+
+**Field rev 2 (#58 phase 1), proposed.** The two optional members above identify a command line that the decoy had to cut (by `telnet.max_line_bytes` or the 1024-byte limit) without storing the bytes it did not keep. They follow [ADR 0005](adr/0005-decoy-artifacts.md) (hash and length only) and [ADR 0007](adr/0007-password-capture-mode.md):
+
+- `line_hmac.hmac_sha256` is HMAC-SHA256 (RFC 2104) over every byte counted in `line_bytes`, under the same per-deployment capture key and `key_id` as the passwords and the raw input (`capture.password = "hmac_sha256"`). It is keyed, so a line cannot be guessed offline without the key; equal values mean the same bytes only under the same `key_id`. Rotating the key breaks comparison, as for passwords. The length is sent in the clear.
+- The members are written only for a line that was cut. A line kept whole is its own record and gets neither member.
+- `telnet.command_digest` turns them on. It is **off by default**, needs `telnet.command_events = true` and `capture.password = "hmac_sha256"` (the sensor refuses to start otherwise), and should stay off until the SIEM's strict parse accepts the members. Without it, every `command.attempt` is a rev 1 record.
+- Rev 1 consumers are unaffected: the members are optional and omitted by default, and the typed reader and the JSON Schema stay additive. The reader (`CommandAttempt::check`) enforces what the schema cannot compare across members: both or neither, only with `truncated`, `line_bytes` greater than the length of `line`.
+- Cost per event: at most about 150 bytes more, inside the existing per-session cap (16 events), the 1024-byte line bound and the spool limits. Nothing is stored, fetched or executed.
+- Example record (TEST-ONLY label and a placeholder value): the golden record in `crates/chimera-event/tests/golden/command.attempt.jsonl`.
 
 Anything over a limit fails SIEM v5.2 strict parse; the SIEM does not truncate or coerce it. The Chimera reader
 (`Event::from_json`, through `CommandAttempt::check`) and the JSON Schema reject it too; the schema's `maxLength`

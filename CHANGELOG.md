@@ -6,6 +6,7 @@ All notable changes to this project are recorded here. Crate semver and how sche
 
 ### Added
 
+- `command.attempt` field rev 2 (#58 phase 1, **proposed**, not yet agreed with the SIEM): two optional members, `line_bytes` and `line_hmac` (HMAC-SHA256 under the capture key, with its `key_id`), identify a command line the Telnet decoy had to cut, without storing the bytes it dropped. Written only with the new `telnet.command_digest` setting, which is **off by default**, needs `telnet.command_events` and `capture.password = "hmac_sha256"`, and must stay off until the SIEM accepts the members. Rev 1 records are unchanged. See `docs/EVENT_SCHEMA.md` and `docs/SIEM_MAPPING.md`.
 - Release assets get build provenance: the owner-approved upload job in `release.yml` attests every binary, SBOM and `SHA256SUMS` with `actions/attest-build-provenance` (pinned by commit SHA). Check a download with `gh attestation verify <file> --repo FluffyHorizon1/chimera` (`docs/RELEASING.md`). Earlier releases have no attestations.
 - Windows binaries carry a version resource (product name, file and product version, description, build commit), embedded at build time with the `winresource` build-dependency (MIT; Windows hosts only). Release and draft-artefact builds fail without it, and the `Draft artefacts` workflow checks it.
 - SSH decoy settings `ssh.handshake_slots` (8), `ssh.handshake_slots_per_source` (2), `ssh.handshake_slot_ms` (1000) and `ssh.handshake_ipv6_prefix` (64), documented in `docs/CONFIG.md`.

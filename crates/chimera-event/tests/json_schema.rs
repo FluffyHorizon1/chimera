@@ -303,6 +303,8 @@ fn built_events() -> Vec<Event> {
         truncated: false,
         urls: Some(vec!["http://192.0.2.44/x".into()]),
         urls_truncated: false,
+        line_bytes: None,
+        line_hmac: None,
     }));
     bodies
         .into_iter()
@@ -997,7 +999,7 @@ fn sensor_heartbeat_bounds_and_envelope_are_enforced() {
 #[test]
 fn command_attempt_rev_1_bounds_are_enforced_everywhere() {
     use chimera_event::{COMMAND_ATTEMPT_FIELD_REV, MAX_COMMAND_LINE_BYTES};
-    assert_eq!(COMMAND_ATTEMPT_FIELD_REV, 1);
+    assert_eq!(COMMAND_ATTEMPT_FIELD_REV, 2);
     let validator = Validator::new();
     let base = example("command.attempt");
     accepted(&validator, &base);
