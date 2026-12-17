@@ -682,8 +682,23 @@ pub struct SshConfig {
     /// normally given back sooner: as soon as the decoy has written its key exchange reply, or when the session ends.
     /// The session itself goes on.
     pub handshake_slot_ms: u64,
-    /// IPv6 sources sharing this many leading bits count as one source for `handshake_slots_per_source`, 32..=128.
+    /// IPv6 sources sharing this many leading bits count as one source for `handshake_slots_per_source` and for the
+    /// per-prefix key exchange rate, 32..=128.
     pub handshake_ipv6_prefix: u8,
+    /// Key exchanges one address (IPv4, or a whole IPv6 address) may start back to back, 1..=10000. A session over the
+    /// limit ends before its key exchange ([`crate::handshake_rate`]).
+    pub handshake_start_burst: u32,
+    /// The rate, per minute, at which one address may start key exchanges once its burst is used, 1..=60000.
+    pub handshake_starts_per_minute: u32,
+    /// Key exchanges all IPv6 addresses of one `handshake_ipv6_prefix` prefix may start back to back together,
+    /// `handshake_start_burst`..=10000. IPv4 sources are limited per address only.
+    pub handshake_start_burst_per_prefix: u32,
+    /// The rate, per minute, at which one IPv6 prefix may start key exchanges once its burst is used,
+    /// `handshake_starts_per_minute`..=60000.
+    pub handshake_starts_per_minute_per_prefix: u32,
+    /// Sources tracked for the key exchange rate, per table (addresses, IPv6 prefixes), 64..=1048576. When a table is
+    /// full, the least recently seen source is forgotten.
+    pub handshake_rate_max_tracked: usize,
 }
 
 impl Default for SshConfig {
@@ -704,6 +719,12 @@ impl Default for SshConfig {
             handshake_slots_per_source: crate::ssh::MAX_HANDSHAKES_PER_SOURCE,
             handshake_slot_ms: crate::ssh::HANDSHAKE_SLOT_MS,
             handshake_ipv6_prefix: crate::ssh::HANDSHAKE_IPV6_PREFIX_LEN,
+            handshake_start_burst: crate::handshake_rate::DEFAULT_START_BURST,
+            handshake_starts_per_minute: crate::handshake_rate::DEFAULT_STARTS_PER_MINUTE,
+            handshake_start_burst_per_prefix: crate::handshake_rate::DEFAULT_START_BURST_PER_PREFIX,
+            handshake_starts_per_minute_per_prefix:
+                crate::handshake_rate::DEFAULT_STARTS_PER_MINUTE_PER_PREFIX,
+            handshake_rate_max_tracked: crate::handshake_rate::DEFAULT_MAX_TRACKED,
         }
     }
 }
@@ -780,6 +801,27 @@ impl SshConfig {
         ensure!(
             (32..=128).contains(&self.handshake_ipv6_prefix),
             "ssh.handshake_ipv6_prefix must be 32..=128"
+        );
+        ensure!(
+            (1..=10_000).contains(&self.handshake_start_burst),
+            "ssh.handshake_start_burst must be 1..=10000"
+        );
+        ensure!(
+            (1..=60_000).contains(&self.handshake_starts_per_minute),
+            "ssh.handshake_starts_per_minute must be 1..=60000"
+        );
+        ensure!(
+            (self.handshake_start_burst..=10_000).contains(&self.handshake_start_burst_per_prefix),
+            "ssh.handshake_start_burst_per_prefix must be ssh.handshake_start_burst..=10000"
+        );
+        ensure!(
+            (self.handshake_starts_per_minute..=60_000)
+                .contains(&self.handshake_starts_per_minute_per_prefix),
+            "ssh.handshake_starts_per_minute_per_prefix must be ssh.handshake_starts_per_minute..=60000"
+        );
+        ensure!(
+            (64..=1_048_576).contains(&self.handshake_rate_max_tracked),
+            "ssh.handshake_rate_max_tracked must be 64..=1048576"
         );
         let version = self.server_version();
         // RFC 4253 section 4.2: `SSH-2.0-softwareversion SP comments`, at most 255 bytes with CR LF; the software
