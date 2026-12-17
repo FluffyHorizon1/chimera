@@ -135,9 +135,8 @@ The bridge today emits only existing values (`telnet_login`, `http_form`, `http_
 | 5 | Optional kind `smb.access` for SMB share access | Same as item 4, and only if SMB stays in scope. This lab build has no SMB service | Not agreed |
 | 6 | No representation of a successful login | Every login on a Chimera decoy fails. A success value would be a new meaning and is not recommended | Proposed: do not add |
 
-Question for the SIEM, not decided here: whether Bumble Bee events are ingested by SecureSeaHorse or only by the
-internal collector for the Triton dataset converter. If they never reach the SIEM, the SIEM does not have to map
-these values, but the shared contract should still list any value that is later added.
+Question for the SIEM, not decided here: which internal consumers ingest Bumble Bee events. The shared contract
+should list any value that is later added.
 
 Until an item is agreed, the bridge keeps skipping that input. Passwords in skipped records are dropped and are
 not written to disk.
