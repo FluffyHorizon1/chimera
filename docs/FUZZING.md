@@ -2,7 +2,8 @@
 
 `fuzz/` holds [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) targets for the code that parses untrusted or
 hand-edited input (#29, #78). It is a separate crate with its own `Cargo.lock`, outside the main workspace, because it
-needs a nightly toolchain and `libfuzzer-sys`. The workspace builds, checks and audits don't include it.
+needs a nightly toolchain and `libfuzzer-sys`. The workspace build and test jobs don't include it. CI runs
+`cargo audit` and `cargo deny` against `fuzz/Cargo.lock` in a separate, non-required job (#250).
 
 | Target | What it exercises | Checks beyond "no panic" |
 | --- | --- | --- |

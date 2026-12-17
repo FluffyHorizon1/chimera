@@ -39,6 +39,13 @@ confidence-threshold = 0.8
 [licenses.private]
 ignore = true
 
+# libfuzzer-sys is the cargo-fuzz runtime. It is only a dependency of the fuzz workspace (not of the sensor, the
+# shipper or the bridge) and its license is "(MIT OR Apache-2.0) AND NCSA". MIT and Apache-2.0 are already
+# allowed. NCSA (University of Illinois/NCSA Open Source License, OSI approved) is extra for this crate only.
+[[licenses.exceptions]]
+name = "libfuzzer-sys"
+allow = ["NCSA"]
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
