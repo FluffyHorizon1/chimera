@@ -246,7 +246,7 @@ checksum = "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c"
 
 [[package]]
 name = "bumble-bee-bridge"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-event"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.23.1",
  "boon",
@@ -341,7 +341,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-sensor"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -371,7 +371,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-ship"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "chimera-event",

@@ -4,13 +4,35 @@ All notable changes to this project are recorded here. Crate semver and how sche
 
 ## Unreleased
 
+## 0.2.1 — pre-release (not yet tagged)
+
+The workspace crate version is `0.2.1`. The tag and the release are created separately, and only on the owner's
+explicit go. Nothing is published to crates.io or other registries.
+
+### Upgrade note
+
+**Behaviour change in a patch release (Windows).** `chimera-sensor` now refuses to start if its signing key or SSH
+host key file is readable by other accounts (an access control list granting anyone besides the running account,
+`SYSTEM` and `Administrators`, including a grant inherited from a shared state folder). The error message gives the
+`icacls` command that fixes the file's permissions. Before upgrading a Windows host, run `check-config` and fix any
+key it refuses. Linux and other Unix hosts are unaffected by this change.
+
+**Heartbeat.** `[health] heartbeat_secs` now defaults to 3600, so an upgraded sensor emits `sensor.heartbeat` hourly
+unless the configuration sets `heartbeat_secs = 0`. Set 0 before upgrading a sensor whose SIEM does not accept that
+kind. The allowed values stay 0 or 300..=86400.
+
+**SSH handshake slots.** The defaults are 8 slots, at most 2 held by one source (one IPv4 address, or one IPv6 /64),
+for 1000 ms, and a slot is taken only once the client's complete key exchange message has arrived. A slot is
+given back 1 s after it was granted (was 5 s). Check a custom `[ssh]` configuration that assumed the old timing.
+
 ### Added
 
 - `bumble-bee-bridge` (lab only): spool retention with `spool.max_total_bytes` (256 MiB) and `spool.max_age_days` (7), which removes expired day files at start and when the day changes, removes the oldest day files first to stay under the total, and counts what it removes. A day file that cannot be removed stays counted, is logged once, and does not block pruning of newer day files. An intake read timeout, `intake.read_timeout_secs` (300), closes and counts idle connections. New day files are owner-only from creation on Windows too, and a symbolic link at a day-file path is refused (`docs/BUMBLE_BEE.md`).
 - Release assets get build provenance: the owner-approved upload job in `release.yml` attests every binary, SBOM and `SHA256SUMS` with `actions/attest-build-provenance` (pinned by commit SHA). Check a download with `gh attestation verify <file> --repo FluffyHorizon1/chimera` (`docs/RELEASING.md`). Earlier releases have no attestations.
 - Windows binaries carry a version resource (product name, file and product version, description, build commit), embedded at build time with the `winresource` build-dependency (MIT; Windows hosts only). Release and draft-artefact builds fail without it, and the `Draft artefacts` workflow checks it.
 - SSH decoy settings `ssh.handshake_slots` (8), `ssh.handshake_slots_per_source` (2), `ssh.handshake_slot_ms` (1000) and `ssh.handshake_ipv6_prefix` (64), documented in `docs/CONFIG.md`.
-- `bumble-bee-bridge` crate (lab only, not part of the sensor or shipper binaries): per-node identity and signing key, a loopback intake, mappings for Cowrie, Heralding and OpenCanary records, and tests that no cleartext password is written to disk. ADR 0010 records Bumble Bee as a companion of Chimera (proposed). Nothing is deployed.
+- `bumble-bee-bridge` crate (lab only, not part of the sensor or shipper binaries): per-node identity and signing key, a loopback intake, mappings for Cowrie, Heralding and OpenCanary records, and tests that no cleartext password is written to disk. ADR 0010 (proposed) records Bumble Bee as a companion of Chimera: a new identity on every rebuild, a memory-only spool and lab use only; no node is exposed before #49. Nothing is deployed.
+- `chimera-sensor signing-key hex` (#261) prints the active Ed25519 public key as 64 lowercase hex characters, the form the SIEM key store takes. `signing-key show` still prints the enrolment JSON with the key in unpadded base64url.
 - Docs: README and ROADMAP list the SSH decoy among the three decoys on `main`.
 - Windows: the capture key and the shipper's TLS client key are checked at start, as the Unix mode check does: a key whose access control list grants anyone besides the running account, `SYSTEM` and `Administrators` is refused, and `gen-key` restricts the file it creates. Uses the system's `icacls` and `whoami`; no `unsafe` code and no new dependencies.
 - Windows: `chimera-sensor` and `chimera-ship` now also stop cleanly on Ctrl-Break, console close and system shutdown (they handled Ctrl-C only), so open sessions are ended and spooled and the final statistics are written when a service wrapper stops them. Tests send real console events on `windows-2025`.
@@ -64,8 +86,10 @@ All notable changes to this project are recorded here. Crate semver and how sche
 - SSH decoy: a key exchange slot is now requested only once the client's complete key exchange message is in, and is given back 1 s after it was granted by default (was 5 s). The per-source share counts an IPv4 address or an IPv6 /64 as one source. All four limits are configurable (see Added).
 - Windows key files: `gen-key`, the signing key and the SSH host key are created with a protected owner-only access control list before the key is written (new `chimera_event::fs_perm::create_private_file`; Unix keeps mode `0600` at creation). The signing key and the SSH host key are now checked at start like the capture and TLS client keys, and the check counts every allow entry type and names an owner other than the running account, `SYSTEM` or `Administrators`. A signing key or SSH host key whose list grants other accounts is now refused, with the `icacls` command that fixes it.
 - Dependencies: `rustls` 0.23.48 (the *ring* provider it now marks deprecated stays in use under a scoped allow; a post-quantum provider is tracked in #234), `serde`, `serde_json` and `ecdsa` updated to current patch releases (replacing yanked versions in `Cargo.lock`), and the `taiki-e/install-action` CI action bumped.
+- Dependencies: `russh` 0.66.1 (the SSH decoy now selects its key exchange, cipher and host key features explicitly; the key exchange, cipher, MAC and host key lists it offers are unchanged, the server signature algorithms it advertises changed and no longer include RSA entries, and the event schema is unchanged), `p521` 0.14.1 and `serde_json` 1.0.157 in the lockfiles, and the fuzz lockfile refreshed to current `serde` releases (replacing yanked versions).
+- Dependencies (#243): `getrandom` 0.4.4, `r-efi` 7.2.0 and `rcgen` 0.14.12.
+- SSH decoy (#262, #251): a session answers 64 authentication requests and refuses the next. The request-cap test requires exactly 64.
 - `[health] heartbeat_secs` now defaults to 3600 (an hourly `sensor.heartbeat`), now that the SIEM supports the kind; 0 still turns it off and the valid values stay 0 or 300..=86400. Use 0 with a SIEM that does not support the kind.
-- SSH decoy: a key exchange slot is now taken only once the client has sent its identification line and key exchange offer (the bytes that would start the exchange are held back until then), and one address can hold at most 2 of the 8 slots, so connections that stall early or come from a few sources no longer hold up other clients. Tests play several source addresses.
 - The packaged systemd units allow the `@sandbox` system-call group (which holds the `landlock_*` calls) in their `SystemCallFilter`, so the programs' own Landlock confinement applies under the units as well; `systemd-units.yml` now checks that both programs log it. Custom units need the same line (`docs/DEPLOYMENT.md`).
 - Landlock (sensor and shipper): TCP `bind` is limited to the configured listen and metrics ports, and, where the kernel supports them (best effort, never required), device ioctls and abstract UNIX sockets and signals outside the sandbox are refused. The shipper warns when a host name in `siem.host` opens TCP port 53. `docs/DEPLOYMENT.md` lists what Landlock does not cover.
 - The container build context is an allow-list (`.dockerignore`), and the patterns that keep keys, configuration, spools, sensor state and `*.jsonl` out of it match at any depth. A test applies the rules to example paths.

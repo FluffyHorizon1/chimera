@@ -12,8 +12,8 @@ wire is in [EVENT_SCHEMA.md](EVENT_SCHEMA.md#compatibility); this policy says wh
 The workspace crates (`chimera-event`, `chimera-sensor`, `chimera-ship`) share one version in the root `Cargo.toml`.
 They are `publish = false`. The version still follows [Cargo's semver rules for `0.x`](https://doc.rust-lang.org/cargo/reference/semver.html):
 
-- While the version is `0.y.z` with `y ≥ 1` (today: `0.2.0`), a **breaking** change increments `y` and resets `z`
-  (`0.2.0` → `0.3.0`). A compatible addition or fix increments `z` (`0.2.0` → `0.2.1`).
+- While the version is `0.y.z` with `y ≥ 1` (today: `0.2.1`), a **breaking** change increments `y` and resets `z`
+  (`0.2.1` → `0.3.0`). A compatible addition or fix increments `z` (`0.2.1` → `0.2.2`).
 - There is no promise of a `1.0` while the project is a pre-release. Going to `1.0.0` would start the usual major /
   minor / patch rules; that is a later decision.
 
