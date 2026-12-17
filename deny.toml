@@ -15,8 +15,7 @@ targets = [
 # Fail on any vulnerability, unmaintained or unsound advisory affecting a dependency, and on yanked crates.
 version = 2
 yanked = "deny"
-# No advisories are ignored. Add one only with a written reason and a tracking issue. .cargo/audit.toml holds one
-# ignore for a wasm32-only dependency that this check already leaves out through [graph] targets; see the reason there.
+# No advisories are ignored. Add one only with a written reason and a tracking issue. .cargo/audit.toml has none either.
 ignore = []
 
 [licenses]
