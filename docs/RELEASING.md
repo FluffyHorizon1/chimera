@@ -2,7 +2,8 @@
 
 `.github/workflows/release.yml` builds the assets for a release tag and attaches them to the release for that tag
 once it exists. It never creates, edits or publishes a release, never pushes a tag and never publishes to a registry.
-A maintainer pushes the tag and creates the release; the workflow only builds, attests and uploads assets.
+A maintainer pushes the tag and creates the release; the workflow only builds, attests and uploads assets. The build
+and SBOM steps are the shared `.github/workflows/build-artefacts.yml`, which the draft-artefacts workflow also runs.
 
 Create the release as a **pre-release that is not marked latest** (v0.x releases are pre-releases):
 
@@ -16,32 +17,58 @@ decision for the owner.
 
 ## Draft artefacts (every push to `main`)
 
-`.github/workflows/artefacts.yml` (#46, not a required check) builds the same Linux and Windows release binaries on
-every push to `main`, by hand (`workflow_dispatch`), and on pull requests that change the workflow (its dry run). It
-keeps them as **workflow artefacts only** (`draft-<target>`, 14 days), named `<binary>-<commit12>-<target>[.exe]`,
-with `SHA256SUMS-<target>`. On a push to `main` or a run by hand (not on a pull request), a follow-up job
-keyless-signs every file with Sigstore (cosign v3.1.6, pinned and checksum-verified): the job's GitHub Actions OIDC
-identity gets a short-lived certificate, so there is no signing key or secret. The signed set is the `draft-signed`
-artefact. `release.yml` stays unsigned until [ADR 0006](adr/0006-release-signing-provenance.md) is accepted.
+`.github/workflows/artefacts.yml` (#46, not a required check) builds what a release would contain, for testing, and
+keeps it as **workflow artefacts only**. It runs on every push to `main`, by hand (`workflow_dispatch`), and as a dry
+run on pull requests that change `artefacts.yml` or `build-artefacts.yml`. It runs the same build recipe as
+`release.yml`: both call the reusable `.github/workflows/build-artefacts.yml`, so a tag build and a draft build run
+exactly the same steps with the same pinned tool versions. The workflow artefacts (kept 14 days) are:
 
-The workflow never creates, edits or publishes a release, pushes no tag, publishes to no registry, and uses only a
-read token plus `id-token: write` on the signing job. Download the artefacts from the run's summary page to test a
-build before any release. To check a signature:
+| Artefact | Contents |
+| --- | --- |
+| `draft-<target>` (one per target) | `<binary>-<commit12>-<target>[.exe]` for `chimera-sensor` and `chimera-ship` (Linux and Windows) |
+| `draft-sbom` | `<binary>-<commit12>-<target>.cdx.json`, a CycloneDX 1.5 SBOM per binary and target |
+| `draft-checksums` | `SHA256SUMS` over every binary and SBOM above |
+| `draft-signed` (push to `main` and by hand only) | Every file above with its keyless Sigstore bundle `<file>.sigstore.json` |
+
+**It never creates, edits or publishes a release, pushes no tag and publishes to no registry.** On a push to `main`
+or a run by hand (not on a pull request), a follow-up `sign` job keyless-signs every file with Sigstore (cosign
+v3.1.6, pinned and checksum-verified), as decided under #45: the job's GitHub Actions OIDC identity gets a short-lived
+certificate, so there is no signing key or secret. The signed set, with a `<file>.sigstore.json` bundle next to each
+file, is the `draft-signed` artefact. Pull request dry runs build only and sign nothing. Every job's token is
+`contents: read`; only the `sign` job also gets `id-token: write`. No job has `contents: write`, `attestations`, an
+`environment` or secrets. `release.yml` stays unsigned, apart from the build provenance described below, until
+[ADR 0006](adr/0006-release-signing-provenance.md) is accepted. `crates/chimera-sensor/tests/workflow_hygiene.rs` fails
+the build if any of that changes, if an action is not pinned by commit SHA, or if these artefact names stop matching
+this page. Attaching assets to a release stays with `release.yml` and the owner (#48).
+
+To run it and look at the result:
+
+```sh
+# Start a run on a branch (or main) and find it.
+gh workflow run artefacts.yml --repo FluffyHorizon1/chimera --ref <branch>
+gh run list --repo FluffyHorizon1/chimera --workflow artefacts.yml --limit 3
+
+# Download the artefacts from a run, put the files together and check them against the checksums.
+gh run download <run-id> --repo FluffyHorizon1/chimera --dir draft
+mkdir all && cp draft/*/* all/ && cd all && sha256sum -c SHA256SUMS
+```
+
+`gh run download` puts each artefact in a directory of its own (`draft-x86_64-unknown-linux-gnu`, `draft-sbom`,
+`draft-checksums`, and so on); the `cp` above merges them. To check a signature (use `draft-signed`):
 
 ```sh
 IDENTITY=https://github.com/FluffyHorizon1/chimera/.github/workflows/artefacts.yml@refs/heads/main
-cosign verify-blob SHA256SUMS-x86_64-unknown-linux-gnu \
-  --bundle SHA256SUMS-x86_64-unknown-linux-gnu.sigstore.json \
+cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-identity "$IDENTITY"
 ```
 
-Replace the filename for each binary. The identity's ref is `refs/heads/main` for a push to `main`, or the ref the
-workflow was dispatched from.
+Replace the filename for each binary or SBOM. The identity's ref is `refs/heads/main` for a push to `main`, or the ref
+the workflow was dispatched from. These files are for testing a build before a release; they are not a release.
 
 ## Triggers
 
-Per the SCS CI & Security Standard v1.0 (§8.2), the workflow runs only on a tag or by hand, never on a push to `main`
+Per the SCS CI & Security Standard v1.0 (§8.2), `release.yml` runs only on a tag or by hand, never on a push to `main`
 or a pull request:
 
 - A pushed tag `vX.Y.Z` or `vX.Y.Z-pre`: builds the binaries, SBOMs and checksums. If a release for the tag already
