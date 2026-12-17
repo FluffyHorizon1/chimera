@@ -67,6 +67,17 @@ pub fn encode_public_key(key: &VerifyingKey) -> String {
     URL_SAFE_NO_PAD.encode(key.as_bytes())
 }
 
+/// The same 32-byte public key as 64 lowercase hex characters, the form the SIEM key store takes.
+/// [`encode_public_key`] stays the enrolment JSON form.
+pub fn encode_public_key_hex(key: &VerifyingKey) -> String {
+    let mut out = String::with_capacity(64);
+    for byte in key.as_bytes() {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
 /// Decode an enrolled public key from unpadded base64url. Refuses anything that is not exactly 32 bytes, is not a
 /// valid Ed25519 point, is a small-order (weak) point, or is a non-canonical encoding of a point (a `y` coordinate
 /// of at least the field prime, or a set sign bit with `x = 0`): the key must re-encode to exactly the bytes given.

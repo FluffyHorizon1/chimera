@@ -1,6 +1,9 @@
-//! A console stop (Ctrl-C or Ctrl-Break, which is what a service wrapper sends) stops the shipper on Windows the way
-//! SIGTERM does on Unix: the cursor is committed and the final statistics are logged. Windows only. The SIEM is a
-//! local mock.
+//! A console stop (Ctrl-C or Ctrl-Break, which is what a service wrapper sends, or closing the console window) stops
+//! the shipper on Windows the way SIGTERM does on Unix: the cursor is committed and readable, the final statistics are
+//! logged, and no process of the run is left. Windows only. The SIEM is a local mock. Closing the console is
+//! `#[ignore]`: a GitHub-hosted runner accepts `WM_CLOSE` and does not deliver `CTRL_CLOSE_EVENT`. Run it with
+//! `--ignored` on an interactive console. A system shutdown or logoff, and a service-control stop, are not covered
+//! (a service wrapper sends Ctrl-C).
 #![cfg(windows)]
 #![allow(clippy::unwrap_used)]
 
@@ -16,6 +19,8 @@ use common::{MockSiem, Pki};
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 const CTRL_C_EVENT: u32 = 0;
 const CTRL_BREAK_EVENT: u32 = 1;
+/// Not sent as a control event: closing the console window makes the console host deliver `CTRL_CLOSE_EVENT` (2).
+const CTRL_CLOSE_EVENT: u32 = 2;
 
 /// Send a console control event (`CTRL_C_EVENT` = 0, `CTRL_BREAK_EVENT` = 1) to the console of process `pid`, from a
 /// helper PowerShell that attaches to that console and ignores the event itself. The program must have been started
@@ -73,6 +78,87 @@ exit [ConsoleEvents]::Send({pid}, {event})
     );
 }
 
+/// Close the console window of process `pid` (`WM_CLOSE` to its console window), which makes the console host send
+/// `CTRL_CLOSE_EVENT` to the processes attached to it. Returns `false` when this session has no console window to
+/// close (the helper exits with 5 or 6). The caller fails in that case.
+fn send_console_close(pid: u32) -> bool {
+    let script = format!(
+        r#"
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class ConsoleClose {{
+    public delegate bool Handler(uint type);
+    [DllImport("kernel32.dll")] static extern bool FreeConsole();
+    [DllImport("kernel32.dll")] static extern bool AttachConsole(uint pid);
+    [DllImport("kernel32.dll")] static extern IntPtr GetConsoleWindow();
+    [DllImport("kernel32.dll")] static extern bool SetConsoleCtrlHandler(Handler h, bool add);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+    static Handler keep;
+    public static int Close(uint pid) {{
+        FreeConsole();
+        if (!AttachConsole(pid)) return 2;
+        keep = t => true;
+        SetConsoleCtrlHandler(keep, true);
+        IntPtr w = GetConsoleWindow();
+        if (w == IntPtr.Zero) return 5;
+        bool posted = PostMessage(w, 0x0010, IntPtr.Zero, IntPtr.Zero);
+        FreeConsole();
+        if (!posted) return 6;
+        System.Threading.Thread.Sleep(3000);
+        return 0;
+    }}
+}}
+'@
+exit [ConsoleClose]::Close({pid})
+"#
+    );
+    let file = std::env::temp_dir().join(format!("chimera-send-close-{pid}.ps1"));
+    std::fs::write(&file, script).unwrap();
+    let shell = Path::new(&std::env::var("SystemRoot").unwrap())
+        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let out = Command::new(shell)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(&file)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&file);
+    match out.status.code() {
+        Some(0) => true,
+        Some(5 | 6) => false,
+        other => panic!(
+            "closing the console failed: {other:?}\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    }
+}
+
+/// Command lines of the processes whose command line mentions `needle` (an orphaned sensor would show up here).
+fn processes_mentioning(needle: &str) -> Vec<String> {
+    let shell = Path::new(&std::env::var("SystemRoot").unwrap())
+        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let script = format!(
+        "Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -and $_.CommandLine.Contains('{}') -and $_.Name -ne 'powershell.exe' }} | ForEach-Object {{ $_.CommandLine }}",
+        needle.replace('\'', "''")
+    );
+    let out = Command::new(shell)
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 async fn stop_with_console_event(event: u32, name: &str) {
     let pki = Pki::generate();
     let siem = MockSiem::start(&pki).await;
@@ -123,11 +209,22 @@ async fn stop_with_console_event(event: u32, name: &str) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    send_console_event(child.id(), event);
+    let committed_before = chimera_ship::state::load(&state_dir).unwrap();
+    if event == CTRL_CLOSE_EVENT {
+        assert!(
+            send_console_close(child.id()),
+            "this console has no window to close; CTRL_CLOSE_EVENT cannot be delivered"
+        );
+    } else {
+        send_console_event(child.id(), event);
+    }
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success(), "{status}\n{}", read_log());
+            // After a console close Windows may end the process with its own exit code; what matters is below.
+            if event != CTRL_CLOSE_EVENT {
+                assert!(status.success(), "{status}\n{}", read_log());
+            }
             break;
         }
         if Instant::now() >= deadline {
@@ -140,6 +237,12 @@ async fn stop_with_console_event(event: u32, name: &str) {
     assert!(log.contains("shutting down"), "{log}");
     assert!(log.contains(name), "{name} not named\n{log}");
     assert!(log.contains("metrics at shutdown"), "{log}");
+    // The cursor file is whole and still points at what was confirmed; no process of this run is left.
+    let committed = chimera_ship::state::load(&state_dir).unwrap();
+    assert!(committed.position.is_some());
+    assert!(committed.next_batch_seq >= committed_before.next_batch_seq);
+    let left = processes_mentioning(&work.path().display().to_string());
+    assert!(left.is_empty(), "left running after {name}: {left:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -150,4 +253,10 @@ async fn ctrl_break_stops_the_shipper_cleanly_after_shipping() {
 #[tokio::test(flavor = "multi_thread")]
 async fn ctrl_c_still_does_the_same() {
     stop_with_console_event(CTRL_C_EVENT, "Ctrl-C").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "hosted Windows runners do not deliver CTRL_CLOSE_EVENT; run with --ignored on an interactive console"]
+async fn closing_the_console_stops_the_shipper_with_its_cursor_intact() {
+    stop_with_console_event(CTRL_CLOSE_EVENT, "console close").await;
 }

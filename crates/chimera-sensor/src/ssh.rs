@@ -666,6 +666,11 @@ impl AsyncRead for Tap {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let this = &mut *self;
+        // Do not hand russh bytes that arrived after the decoy ended the session, including a request
+        // past the authentication cap that is already in `pending` (#251).
+        if this.ctx.lock().end.is_some() {
+            return Poll::Ready(Err(std::io::Error::other("session ended by the decoy")));
+        }
         if this.pending.is_empty() {
             match this.fill(cx) {
                 Poll::Ready(Ok(0)) => return Poll::Ready(Ok(())),
@@ -776,14 +781,22 @@ impl AuthHandler {
         }
     }
 
-    fn request(&self) {
+    /// Count one authentication request. Returns `false` once the cap is already used, so a request that
+    /// arrived in the same read as the last allowed one is not answered. Closing the socket on the next read
+    /// is not enough: under load the next packet is already buffered (#251).
+    fn request(&self) -> bool {
         // Authentication starts after the key exchange: give the slot back.
         self.ctx.handshake_over.notify_one();
         let mut state = self.ctx.lock();
+        if state.auth_requests >= MAX_AUTH_REQUESTS {
+            state.end = Some(EndReason::MaxAttempts);
+            return false;
+        }
         state.auth_requests += 1;
         if state.auth_requests >= MAX_AUTH_REQUESTS {
             state.end = Some(EndReason::MaxAttempts);
         }
+        true
     }
 }
 
@@ -791,12 +804,16 @@ impl Handler for AuthHandler {
     type Error = Stop;
 
     async fn auth_none(&mut self, _user: &str) -> Result<Auth, Stop> {
-        self.request();
+        if !self.request() {
+            return Err(Stop::Decoy);
+        }
         Ok(Self::reject())
     }
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Stop> {
-        self.request();
+        if !self.request() {
+            return Err(Stop::Decoy);
+        }
         if self
             .ctx
             .credential(SSH_PASSWORD_METHOD, user, password.as_bytes())
@@ -815,7 +832,9 @@ impl Handler for AuthHandler {
     ) -> Result<Auth, Stop> {
         let Some(mut response) = response else {
             // A new round: exactly one prompt, not echoed.
-            self.request();
+            if !self.request() {
+                return Err(Stop::Decoy);
+            }
             return Ok(Auth::Partial {
                 name: "".into(),
                 instructions: "".into(),
@@ -839,7 +858,9 @@ impl Handler for AuthHandler {
         _user: &str,
         offer: PublicKeyOffer<'_>,
     ) -> Result<Auth, Stop> {
-        self.request();
+        if !self.request() {
+            return Err(Stop::Decoy);
+        }
         let digest = offer.public_key.fingerprint(russh::keys::HashAlg::Sha256);
         let hex: String = digest
             .as_bytes()

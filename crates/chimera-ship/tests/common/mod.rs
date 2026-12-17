@@ -217,6 +217,14 @@ pub struct Behaviour {
     /// After reading a batch, keep the connection open but never answer the following ping (a SIEM that read the
     /// batch and then stalled), this many times.
     pub silent_after_batch: usize,
+    /// Event ids the mock SIEM "rejects": a record containing one of them is skipped on its own (listed in
+    /// `MockState::rejected`, not in `accepted`) and the batch is still confirmed, as the SIEM does for a bad
+    /// record inside a valid batch (the protocol has no per-record answer).
+    pub skip_ids: Vec<String>,
+    /// Answer the next pings with a signed frame of an unexpected type (an error-like reply) instead of a pong.
+    pub error_frame_instead_of_pong: usize,
+    /// Answer the next pings with a correctly signed pong whose payload is not the ping's.
+    pub wrong_pong_payload: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -225,12 +233,19 @@ pub struct ReceivedBatch {
     pub batch_seq: u64,
     pub records: Vec<String>,
     pub payload_len: usize,
+    /// When the mock read this batch, so a test can check the gap before the next attempt.
+    pub received_at: Instant,
 }
 
 #[derive(Default)]
 pub struct MockState {
     pub behaviour: Mutex<Behaviour>,
     pub batches: Mutex<Vec<ReceivedBatch>>,
+    /// Records the mock SIEM kept / skipped under `Behaviour::skip_ids` (a resent record is listed again).
+    pub accepted: Mutex<Vec<String>>,
+    pub rejected: Mutex<Vec<String>>,
+    /// Source addresses of every TCP connection the mock accepted.
+    pub peers: Mutex<Vec<std::net::IpAddr>>,
     pub tcp_accepts: AtomicUsize,
     pub tls_sessions: AtomicUsize,
     pub hmac_failures: AtomicUsize,
@@ -280,9 +295,10 @@ impl MockSiem {
         let st = state.clone();
         tokio::spawn(async move {
             loop {
-                let Ok((tcp, _)) = listener.accept().await else {
+                let Ok((tcp, peer)) = listener.accept().await else {
                     return;
                 };
+                st.peers.lock().unwrap().push(peer.ip());
                 st.tcp_accepts.fetch_add(1, Ordering::SeqCst);
                 {
                     let mut b = st.behaviour.lock().unwrap();
@@ -369,6 +385,16 @@ async fn serve(
             MSG_DECEPTION => {
                 match batch::decode(&payload) {
                     Ok(b) => {
+                        {
+                            let skip = st.behaviour.lock().unwrap().skip_ids.clone();
+                            for r in &b.records {
+                                if skip.iter().any(|id| r.contains(id.as_str())) {
+                                    st.rejected.lock().unwrap().push(r.clone());
+                                } else {
+                                    st.accepted.lock().unwrap().push(r.clone());
+                                }
+                            }
+                        }
                         if b.records.len() > 32
                             || payload.len() > 256 * 1024
                             || b.records.iter().any(|r| r.len() > 64 * 1024)
@@ -380,6 +406,7 @@ async fn serve(
                             batch_seq: b.header.batch_seq,
                             records: b.records,
                             payload_len: payload.len(),
+                            received_at: Instant::now(),
                         });
                     }
                     Err(_) => {
@@ -404,8 +431,22 @@ async fn serve(
                     continue; // read, but never confirmed: the shipper's ack timeout must fire
                 }
                 if payload.len() >= frame::HEARTBEAT_LEN {
-                    let pong = frame::encode(&pong_key, MSG_HEARTBEAT_PONG, &payload)
-                        .map_err(std::io::Error::other)?;
+                    let (msg_type, body) = {
+                        let mut b = st.behaviour.lock().unwrap();
+                        if b.error_frame_instead_of_pong > 0 {
+                            b.error_frame_instead_of_pong -= 1;
+                            (0x7E, payload.clone())
+                        } else if b.wrong_pong_payload > 0 {
+                            b.wrong_pong_payload -= 1;
+                            let mut other = payload.clone();
+                            other[0] ^= 0xFF;
+                            (MSG_HEARTBEAT_PONG, other)
+                        } else {
+                            (MSG_HEARTBEAT_PONG, payload.clone())
+                        }
+                    };
+                    let pong =
+                        frame::encode(&pong_key, msg_type, &body).map_err(std::io::Error::other)?;
                     tls.write_all(&pong).await?;
                     tls.flush().await?;
                 }
