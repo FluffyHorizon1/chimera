@@ -53,6 +53,10 @@ fn fast() -> SshConfig {
         failure_delay_ms: 0,
         idle_timeout_secs: 5,
         session_timeout_secs: 20,
+        handshake_start_burst: 10_000,
+        handshake_starts_per_minute: 60_000,
+        handshake_start_burst_per_prefix: 10_000,
+        handshake_starts_per_minute_per_prefix: 60_000,
         ..SshConfig::default()
     }
 }

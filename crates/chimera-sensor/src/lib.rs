@@ -16,6 +16,7 @@ pub mod bind;
 pub mod capture;
 pub mod command;
 pub mod config;
+pub mod handshake_rate;
 pub mod http;
 pub mod identity;
 pub mod key;
