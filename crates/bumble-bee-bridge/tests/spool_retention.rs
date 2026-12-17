@@ -1,7 +1,9 @@
-//! Spool retention and file safety: maximum age, total size cap (oldest day files first, counted), private files
-//! from creation and refusal of a symbolic link at the day-file path.
+//! Spool retention and file safety: maximum age (including at open), total size cap (oldest day files first,
+//! counted), a day file that cannot be deleted, private files from creation and refusal of a symbolic link at the
+//! day-file path.
 
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use bumble_bee_bridge::spool::{Limits, Pruned, Spool, Written};
 use chimera_event::timestamp::{CalendarDate, format_date, today_utc};
@@ -43,10 +45,22 @@ fn day_files_older_than_the_maximum_age_are_removed_and_counted() {
         },
     )
     .unwrap();
-    assert_eq!(spool.write(b"{}").unwrap(), Written::Yes);
-    assert!(!old.exists(), "older than the maximum age");
+    assert!(
+        !old.exists(),
+        "older than the maximum age, removed when the spool opens"
+    );
     assert!(kept.exists(), "exactly the maximum age is kept");
     assert!(dir.join("notes.txt").exists(), "other names are left alone");
+    assert_eq!(
+        spool.pruned(),
+        Pruned {
+            files: 1,
+            events: 3,
+            bytes: 30
+        }
+    );
+    // A later write must not count the same file again.
+    assert_eq!(spool.write(b"{}").unwrap(), Written::Yes);
     assert_eq!(
         spool.pruned(),
         Pruned {
@@ -99,6 +113,90 @@ fn the_total_cap_removes_the_oldest_day_files_first_then_drops_new_events() {
     assert_eq!(spool.write(&record).unwrap(), Written::TotalCap);
     let today = std::fs::read(day_file(&dir, today_utc())).unwrap();
     assert_eq!(today.len(), 1000);
+}
+
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("log buffer").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn an_undeletable_oldest_day_file_does_not_block_pruning_newer_ones() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("spool");
+    std::fs::create_dir(&dir).unwrap();
+    // `earlier_files` keeps a directory whose name is a day file, and `remove_file` fails on a directory on
+    // Linux and Windows (including as root). A non-empty directory is the oldest earlier day, so retention must
+    // fail on it and remove the newer regular file instead. Permission tricks are not used: they do not stop
+    // root, and a read-only file is still deleted on Linux.
+    let stuck = day_file(&dir, days_ago(3));
+    std::fs::create_dir(&stuck).unwrap();
+    std::fs::write(stuck.join("held"), b"keep").unwrap();
+    let newer = day_file(&dir, days_ago(1));
+    write_lines(&newer, 4, 100);
+
+    let stuck_size = std::fs::metadata(&stuck).unwrap().len();
+    // One 100-byte record fits only after the 400-byte file is gone. The stuck entry's size stays in the total.
+    let max_total = stuck_size + 200;
+
+    let logs = LogBuffer::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || writer.clone())
+        .finish();
+
+    tracing::subscriber::with_default(subscriber, || {
+        let mut spool = Spool::open(
+            &dir,
+            Limits {
+                max_daily_bytes: 1 << 20,
+                max_total_bytes: max_total,
+                max_age_days: 30,
+            },
+        )
+        .unwrap();
+        assert!(stuck.exists());
+        assert!(newer.exists());
+        assert_eq!(spool.pruned().files, 0);
+
+        let record = vec![b'r'; 99];
+        assert_eq!(spool.write(&record).unwrap(), Written::Yes);
+        assert!(stuck.join("held").exists(), "the unremovable day stays");
+        assert!(
+            !newer.exists(),
+            "the next earlier day file is removed to make room"
+        );
+        assert_eq!(spool.pruned().files, 1);
+        assert_eq!(spool.pruned().events, 4);
+
+        // One more record fills the remaining room. Further writes are dropped, and the stuck day is not
+        // retried on each of them.
+        assert_eq!(spool.write(&record).unwrap(), Written::Yes);
+        assert_eq!(spool.write(&record).unwrap(), Written::TotalCap);
+        assert_eq!(spool.write(&record).unwrap(), Written::TotalCap);
+        assert_eq!(spool.write(&record).unwrap(), Written::TotalCap);
+        assert!(stuck.join("held").exists());
+        assert_eq!(spool.pruned().files, 1);
+        assert_eq!(
+            std::fs::read(day_file(&dir, today_utc())).unwrap().len(),
+            200
+        );
+    });
+
+    let text = String::from_utf8(logs.0.lock().expect("log buffer").clone()).unwrap();
+    let failures = text.matches("could not remove").count();
+    assert_eq!(failures, 1, "warned once, not on every write:\n{text}");
 }
 
 #[test]

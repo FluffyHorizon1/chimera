@@ -86,9 +86,10 @@ heartbeat_secs = 3600                # 0 (off) or 300..=86400
 ```
 
 Spool retention: day files dated more than `max_age_days` before today are removed when the day changes and at
-start. When a write would take the spool past `max_total_bytes`, the oldest earlier day files are removed first;
-today's events are dropped only when no earlier file is left. Removed files and their events, and events dropped by
-either cap, are counted and logged. A new day file is owner-only from creation (on Windows it is created and
+start. When a write would take the spool past `max_total_bytes`, the oldest earlier day files are removed first.
+A day file that cannot be removed is left in place, its size still counts, and the failure is logged once; pruning
+continues with the next earlier file. Today's events are dropped only when no removable earlier file can bring the
+spool under the cap. Removed files and their events, and events dropped by either cap, are counted and logged. A new day file is owner-only from creation (on Windows it is created and
 restricted in a private staging folder, then linked into place), and a day-file path that is a symbolic link or
 another non-regular entry is refused. Intake connections that send nothing for `read_timeout_secs` are closed and
 counted, so idle connections cannot hold the connection slots; forwarders should reconnect.

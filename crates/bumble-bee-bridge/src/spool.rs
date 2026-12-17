@@ -6,10 +6,12 @@
 //!   is never readable by another account, even briefly. An existing day file that is not a regular file (for
 //!   example a symbolic link) is refused.
 //! - **Retention:** day files older than `max_age_days` are removed when the day changes and when the spool opens.
-//!   When a write would take the spool past `max_total_bytes`, the oldest earlier day files are removed first;
-//!   today's events are dropped (and counted) only when no earlier file is left to remove. Removed events are counted
-//!   in [`Pruned`].
+//!   When a write would take the spool past `max_total_bytes`, the oldest earlier day files are removed first.
+//!   A day file that cannot be removed is left in place, still counted toward the total, and logged once; pruning
+//!   continues with the next earlier file. Today's events are dropped (and counted) only when no removable earlier
+//!   file can bring the spool under the cap. Removed events are counted in [`Pruned`].
 
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -62,6 +64,9 @@ pub struct Spool {
     earlier_bytes: u64,
     file: Option<File>,
     pruned: Pruned,
+    /// Day-file paths `remove_file` failed on. Each is logged once and then skipped, so a later earlier
+    /// file can still be removed. The size stays in [`Self::earlier_bytes`].
+    unremovable: HashSet<PathBuf>,
 }
 
 /// What happened to one record.
@@ -70,7 +75,7 @@ pub enum Written {
     Yes,
     /// Dropped: today's file reached `max_daily_bytes`.
     DailyCap,
-    /// Dropped: the spool reached `max_total_bytes` and no earlier day file was left to remove.
+    /// Dropped: the spool reached `max_total_bytes` and no removable earlier day file could free enough space.
     TotalCap,
 }
 
@@ -89,15 +94,19 @@ impl Spool {
             .with_context(|| format!("creating spool directory {}", dir.display()))?;
         chimera_event::fs_perm::restrict_dir(dir)
             .with_context(|| format!("restricting spool directory {}", dir.display()))?;
-        Ok(Self {
+        let mut spool = Self {
             dir: dir.to_owned(),
             limits,
-            day: String::new(),
+            // Set before the startup prune so today's file is not treated as an earlier file.
+            day: format_date(today_utc()),
             written: 0,
             earlier_bytes: 0,
             file: None,
             pruned: Pruned::default(),
-        })
+            unremovable: HashSet::new(),
+        };
+        spool.prune_by_age();
+        Ok(spool)
     }
 
     /// What retention removed since the spool was opened.
@@ -141,6 +150,10 @@ impl Spool {
     }
 
     /// Earlier day files (not today's), oldest first, with their dates and sizes. Other names are ignored.
+    ///
+    /// A directory whose name is a day file is included. [`std::fs::remove_file`] cannot delete a directory, on
+    /// Linux or Windows, and retention must see that failure (count the directory, try the next file) rather than
+    /// skip the name. Symbolic links are not followed and are not removed.
     fn earlier_files(&self) -> Vec<(CalendarDate, PathBuf, u64)> {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return Vec::new();
@@ -156,7 +169,8 @@ impl Spool {
                     return None;
                 }
                 let meta = std::fs::symlink_metadata(e.path()).ok()?;
-                if !meta.file_type().is_file() {
+                let kind = meta.file_type();
+                if !kind.is_file() && !kind.is_dir() {
                     return None;
                 }
                 Some((date, e.path(), meta.len()))
@@ -183,33 +197,49 @@ impl Spool {
         self.earlier_bytes = kept;
     }
 
-    /// Remove the oldest earlier day file. Returns `false` if there was none to remove.
+    /// Remove the oldest earlier day file that can be removed. A path that cannot be removed is skipped so a
+    /// newer earlier file can still free space. Returns `false` when nothing could be removed.
     fn prune_oldest(&mut self) -> bool {
         let files = self.earlier_files();
-        let Some((_, path, size)) = files.into_iter().next() else {
-            self.earlier_bytes = 0;
-            return false;
-        };
-        let removed = self.remove(&path, size);
+        let mut removed = false;
+        for (_, path, size) in files {
+            if self.remove(&path, size) {
+                removed = true;
+                break;
+            }
+        }
         self.earlier_bytes = self.earlier_files().iter().map(|f| f.2).sum();
         removed
     }
 
+    /// Remove one day file. A path already known to be unremovable is skipped with no further log. A file that
+    /// disappeared is treated as gone. Returns `false` when the file is still there.
     fn remove(&mut self, path: &Path, size: u64) -> bool {
+        if self.unremovable.contains(path) {
+            return false;
+        }
         let events = count_lines(path);
         match std::fs::remove_file(path) {
-            Ok(()) => {
-                self.pruned.files += 1;
-                self.pruned.events += events;
-                self.pruned.bytes += size;
-                tracing::warn!(file = %path.display(), events, "spool retention removed an old day file");
-                true
-            }
+            Ok(()) => self.removed(path, size, events),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.removed(path, size, events),
             Err(e) => {
-                tracing::error!("spool retention could not remove {}: {e}", path.display());
+                self.unremovable.insert(path.to_owned());
+                tracing::warn!(
+                    file = %path.display(),
+                    error = %e,
+                    "spool retention could not remove a day file; it stays counted and will not be retried"
+                );
                 false
             }
         }
+    }
+
+    fn removed(&mut self, path: &Path, size: u64, events: u64) -> bool {
+        self.pruned.files += 1;
+        self.pruned.events += events;
+        self.pruned.bytes += size;
+        tracing::warn!(file = %path.display(), events, "spool retention removed an old day file");
+        true
     }
 }
 

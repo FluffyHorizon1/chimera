@@ -88,7 +88,7 @@ pub struct Counters {
     pub events_dropped_daily_cap: u64,
     pub events_dropped_error: u64,
     pub events_dropped_oversized: u64,
-    /// Dropped: the spool reached its total size cap and no earlier day file was left to remove.
+    /// Dropped: the spool reached its total size cap and no removable earlier day file could free enough space.
     pub events_dropped_total_cap: u64,
     /// Events in day files removed by spool retention (age or total size cap).
     pub events_pruned: u64,
