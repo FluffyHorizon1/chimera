@@ -18,6 +18,12 @@ pub const MAX_MAX_CONNECTIONS: usize = 64;
 pub const DEFAULT_MAX_DAILY_BYTES: u64 = 64 * 1024 * 1024;
 pub const MIN_MAX_DAILY_BYTES: u64 = 1024 * 1024;
 pub const MAX_MAX_DAILY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+pub const DEFAULT_MAX_AGE_DAYS: u32 = 7;
+pub const MAX_MAX_AGE_DAYS: u32 = 90;
+pub const DEFAULT_READ_TIMEOUT_SECS: u32 = 300;
+pub const MAX_READ_TIMEOUT_SECS: u32 = 86_400;
 pub const DEFAULT_HEARTBEAT_SECS: u32 = 3600;
 /// Largest configuration file read.
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
@@ -59,6 +65,9 @@ pub struct IntakeConfig {
     pub max_line_bytes: usize,
     /// Concurrent honeypot connections; further connections are closed at once.
     pub max_connections: usize,
+    /// A connection that sends nothing for this many seconds is closed (and counted), so idle connections cannot
+    /// hold the connection slots. Forwarders reconnect.
+    pub read_timeout_secs: u32,
 }
 
 impl Default for IntakeConfig {
@@ -69,6 +78,7 @@ impl Default for IntakeConfig {
                 .unwrap_or_else(|_| unreachable!("valid default")),
             max_line_bytes: DEFAULT_MAX_LINE_BYTES,
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            read_timeout_secs: DEFAULT_READ_TIMEOUT_SECS,
         }
     }
 }
@@ -106,10 +116,35 @@ pub struct SpoolConfig {
     pub dir: PathBuf,
     #[serde(default = "default_max_daily_bytes")]
     pub max_daily_bytes: u64,
+    /// Largest total size of all day files; the oldest earlier day files are removed first to stay under it.
+    #[serde(default = "default_max_total_bytes")]
+    pub max_total_bytes: u64,
+    /// Day files dated more than this many days before today are removed.
+    #[serde(default = "default_max_age_days")]
+    pub max_age_days: u32,
+}
+
+impl SpoolConfig {
+    /// The spool limits.
+    pub fn limits(&self) -> crate::spool::Limits {
+        crate::spool::Limits {
+            max_daily_bytes: self.max_daily_bytes,
+            max_total_bytes: self.max_total_bytes,
+            max_age_days: self.max_age_days,
+        }
+    }
 }
 
 fn default_max_daily_bytes() -> u64 {
     DEFAULT_MAX_DAILY_BYTES
+}
+
+fn default_max_total_bytes() -> u64 {
+    DEFAULT_MAX_TOTAL_BYTES
+}
+
+fn default_max_age_days() -> u32 {
+    DEFAULT_MAX_AGE_DAYS
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -205,6 +240,10 @@ impl Config {
             (1..=MAX_MAX_CONNECTIONS).contains(&i.max_connections),
             "intake.max_connections must be 1..={MAX_MAX_CONNECTIONS}"
         );
+        ensure!(
+            (1..=MAX_READ_TIMEOUT_SECS).contains(&i.read_timeout_secs),
+            "intake.read_timeout_secs must be 1..={MAX_READ_TIMEOUT_SECS}"
+        );
 
         let c = &self.capture;
         match c.password {
@@ -241,6 +280,14 @@ impl Config {
         ensure!(
             (MIN_MAX_DAILY_BYTES..=MAX_MAX_DAILY_BYTES).contains(&s.max_daily_bytes),
             "spool.max_daily_bytes must be {MIN_MAX_DAILY_BYTES}..={MAX_MAX_DAILY_BYTES}"
+        );
+        ensure!(
+            (s.max_daily_bytes..=MAX_MAX_TOTAL_BYTES).contains(&s.max_total_bytes),
+            "spool.max_total_bytes must be at least spool.max_daily_bytes and at most {MAX_MAX_TOTAL_BYTES}"
+        );
+        ensure!(
+            (1..=MAX_MAX_AGE_DAYS).contains(&s.max_age_days),
+            "spool.max_age_days must be 1..={MAX_MAX_AGE_DAYS}"
         );
         let h = self.health.heartbeat_secs;
         ensure!(

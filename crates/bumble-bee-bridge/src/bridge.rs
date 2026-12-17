@@ -88,7 +88,15 @@ pub struct Counters {
     pub events_dropped_daily_cap: u64,
     pub events_dropped_error: u64,
     pub events_dropped_oversized: u64,
+    /// Dropped: the spool reached its total size cap and no removable earlier day file could free enough space.
+    pub events_dropped_total_cap: u64,
+    /// Events in day files removed by spool retention (age or total size cap).
+    pub events_pruned: u64,
+    /// Day files removed by spool retention.
+    pub spool_files_pruned: u64,
     pub connections_refused: u64,
+    /// Intake connections closed after sending nothing for `intake.read_timeout_secs`.
+    pub connections_timed_out: u64,
 }
 
 struct Session {
@@ -445,10 +453,14 @@ impl Bridge {
         match self.spool.write(&line) {
             Ok(Written::Yes) => self.counters.events_written += 1,
             Ok(Written::DailyCap) => self.counters.events_dropped_daily_cap += 1,
+            Ok(Written::TotalCap) => self.counters.events_dropped_total_cap += 1,
             Err(e) => {
                 self.counters.events_dropped_error += 1;
                 tracing::error!("spool write failed: {e:#}");
             }
         }
+        let pruned = self.spool.pruned();
+        self.counters.events_pruned = pruned.events;
+        self.counters.spool_files_pruned = pruned.files;
     }
 }

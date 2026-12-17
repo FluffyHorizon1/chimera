@@ -4,7 +4,7 @@
 
 use bumble_bee_bridge::bridge::{Bridge, Counters};
 use bumble_bee_bridge::capture::{CaptureKey, PasswordPolicy};
-use bumble_bee_bridge::spool::Spool;
+use bumble_bee_bridge::spool::{Limits, Spool};
 use bumble_bee_bridge::state;
 use zeroize::Zeroizing;
 
@@ -16,7 +16,7 @@ fn feed(lines: &[Vec<u8>]) -> (Counters, Vec<String>) {
         .unwrap()
         .signer;
     let key = CaptureKey::new("bb-edge-1".into(), Zeroizing::new((1u8..=32).collect())).unwrap();
-    let spool = Spool::open(&dir.path().join("spool"), 1 << 24).unwrap();
+    let spool = Spool::open(&dir.path().join("spool"), Limits::daily_only(1 << 24)).unwrap();
     let mut b = Bridge::new(
         "test-tenant".into(),
         "bumble-bee".into(),
