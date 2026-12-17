@@ -953,7 +953,7 @@ fn kex_ecdh_init_packet() -> Vec<u8> {
 }
 
 /// Send the offer and a complete key exchange message, then stall without answering: the point at which the decoy
-/// grants a handshake slot and holds it until `ssh.handshake_slot_ms` passes.
+/// grants a handshake slot and gives it back once the decoy's reply is written.
 #[cfg(target_os = "linux")]
 async fn stall_after_kex_message(addr: std::net::SocketAddr, src: [u8; 4]) -> TcpStream {
     let mut s = send_offer(addr, src).await;
@@ -1042,15 +1042,15 @@ async fn stalls_before_the_key_exchange_message_hold_no_slot() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn stalls_after_the_key_exchange_message_delay_others_for_a_bounded_time() {
+async fn stalls_after_the_key_exchange_message_do_not_delay_others() {
     use chimera_sensor::ssh::{MAX_CONCURRENT_HANDSHAKES, MAX_HANDSHAKES_PER_SOURCE};
-    // A hold long enough to measure, inside the allowed range.
+    // A slot time far longer than the test waits for.
     let h = start_wide_with(SshConfig {
-        handshake_slot_ms: 3000,
+        handshake_slot_ms: 5000,
         ..fast()
     })
     .await;
-    // Enough sources, each at its own limit, to hold every slot.
+    // Enough sources, each at its own limit, to fill every slot if they were held.
     let sources = MAX_CONCURRENT_HANDSHAKES / MAX_HANDSHAKES_PER_SOURCE;
     let mut stalled = Vec::new();
     for n in 0..sources {
@@ -1058,62 +1058,49 @@ async fn stalls_after_the_key_exchange_message_delay_others_for_a_bounded_time()
             stalled.push(stall_after_kex_message(h.addr, [127, 0, 4, n as u8 + 1]).await);
         }
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    // A further source waits for a slot, and is served once the stalled ones give theirs back (handshake_slot_ms).
+    // The slots are given back once the decoy has replied, so a further source is not made to wait for the slot time
+    // (a wait of 5 s or more); the bound allows for a slow runner.
     let took = legitimate_attempt(h.addr).await;
-    assert!(took > Duration::from_secs(1), "served at once: {took:?}");
-    assert!(took < Duration::from_secs(7), "waited {took:?}");
+    assert!(took < Duration::from_secs(3), "waited {took:?}");
     drop(stalled);
     h.stop().await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn the_default_slot_hold_is_short() {
-    use chimera_sensor::ssh::{MAX_CONCURRENT_HANDSHAKES, MAX_HANDSHAKES_PER_SOURCE};
-    let h = start_wide().await;
-    assert_eq!(SshConfig::default().handshake_slot_ms, 1000);
-    let sources = MAX_CONCURRENT_HANDSHAKES / MAX_HANDSHAKES_PER_SOURCE;
-    let mut stalled = Vec::new();
-    for n in 0..sources {
-        for _ in 0..MAX_HANDSHAKES_PER_SOURCE {
-            stalled.push(stall_after_kex_message(h.addr, [127, 0, 5, n as u8 + 1]).await);
-        }
-    }
-    // Every slot held: another source waits at most about one second for one.
-    let took = legitimate_attempt(h.addr).await;
-    assert!(took < Duration::from_secs(4), "waited {took:?}");
-    drop(stalled);
-    h.stop().await;
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn handshake_slot_limits_are_configurable() {
-    // Two slots, one per source, held for a measurable time.
+async fn many_stalled_key_exchanges_do_not_hold_up_concurrent_logins() {
+    use chimera_sensor::ssh::MAX_CONCURRENT_HANDSHAKES;
     let h = start_wide_with(SshConfig {
-        handshake_slots: 2,
-        handshake_slots_per_source: 1,
-        handshake_slot_ms: 3000,
+        handshake_slot_ms: 5000,
         ..fast()
     })
     .await;
-    // One source stalls four times but holds one slot: the other is free.
+    // Three times the slots, from many sources, all stalled after their key exchange message; complete logins arrive
+    // meanwhile.
     let mut stalled = Vec::new();
-    for _ in 0..4 {
-        stalled.push(stall_after_kex_message(h.addr, [127, 0, 6, 1]).await);
+    for n in 0..(3 * MAX_CONCURRENT_HANDSHAKES / 2) {
+        for _ in 0..2 {
+            stalled.push(stall_after_kex_message(h.addr, [127, 0, 8, n as u8 + 1]).await);
+        }
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let took = legitimate_attempt(h.addr).await;
-    assert!(took < Duration::from_secs(2), "waited {took:?}");
-    // A second source takes the other slot: now another source has to wait.
-    stalled.push(stall_after_kex_message(h.addr, [127, 0, 6, 2]).await);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let took = legitimate_attempt(h.addr).await;
-    assert!(took > Duration::from_secs(1), "served at once: {took:?}");
-    assert!(took < Duration::from_secs(7), "waited {took:?}");
+    let addr = h.addr;
+    let started = std::time::Instant::now();
+    let attempts: Vec<_> = (0..6)
+        .map(|_| tokio::spawn(async move { legitimate_attempt(addr).await }))
+        .collect();
+    for a in attempts {
+        a.await.unwrap();
+    }
+    // Held for the slot time, three rounds of stalled sessions alone would take 15 s.
+    let all = started.elapsed();
+    assert!(all < Duration::from_secs(4), "waited {all:?}");
     drop(stalled);
     h.stop().await;
+}
+
+#[test]
+fn the_default_slot_time_is_short() {
+    assert_eq!(SshConfig::default().handshake_slot_ms, 1000);
 }
 
 #[test]
