@@ -68,9 +68,20 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: Check the ref to build
+        id: ref
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          # Only a release tag ref or a full commit id is built; anything else stops here.
+          if ! [[ "$REF" =~ ^(refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?|[0-9a-f]{40})$ ]]; then
+            echo "::error::'$REF' is not a release tag ref (refs/tags/vX.Y.Z[-pre]) or a 40-character commit id"
+            exit 1
+          fi
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ steps.ref.outputs.ref }}
           persist-credentials: false
       - name: Build release binaries
         env:
@@ -118,9 +129,20 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
+      - name: Check the ref to build
+        id: ref
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          # Only a release tag ref or a full commit id is built; anything else stops here.
+          if ! [[ "$REF" =~ ^(refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?|[0-9a-f]{40})$ ]]; then
+            echo "::error::'$REF' is not a release tag ref (refs/tags/vX.Y.Z[-pre]) or a 40-character commit id"
+            exit 1
+          fi
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ steps.ref.outputs.ref }}
           persist-credentials: false
       - name: Install cargo-cyclonedx
         run: cargo install cargo-cyclonedx --version "$CARGO_CYCLONEDX_VERSION" --locked
