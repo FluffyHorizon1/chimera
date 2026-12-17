@@ -2,7 +2,8 @@
 # Starts the hardened units from the .deb under a real systemd (the GitHub-hosted Ubuntu runner), not just verifies
 # them: installs the package, writes a loopback-only test configuration, starts chimera-ship (shipping disabled, so
 # it exits at once) and chimera-sensor, checks the running sensor is confined as the unit says, sends one Telnet
-# login, checks the event reached the spool, then stops the services and removes the package. Needs sudo, systemd as
+# login, checks the event reached the spool, checks that landlock = "required" starts under the shipped units and
+# refuses to start without SystemCallFilter=@sandbox, then stops the services and removes the package. Needs sudo, systemd as
 # PID 1 and python3. It changes the machine it runs on: use a disposable runner. Used by
 # .github/workflows/systemd-units.yml.
 #
@@ -196,6 +197,103 @@ sudo journalctl -u "$sensor_unit" -u "$ship_unit" --no-pager -o cat | grep -E '(
 
 sudo systemctl stop "$sensor_unit"
 systemctl is-active --quiet "$sensor_unit" && fail "$sensor_unit did not stop"
+
+# sandbox.landlock = "required" under the real units. With the shipped units (SystemCallFilter=@sandbox) both programs
+# must start and confine themselves. Then the same units with that one line removed (a test copy under another name;
+# nothing shipped is edited) must refuse to start, not run unconfined: Landlock is unavailable behind the seccomp
+# filter, and "required" fails closed. A control run with "auto" shows that the filter, and nothing else, is what
+# the refusal turns on.
+unit_path() { systemctl show -p FragmentPath --value "$1"; }
+set_landlock() { # file mode owner:group
+  sudo sed -i '/^\[sandbox\]/,$d' "$1"
+  printf '[sandbox]\nlandlock = "%s"\n' "$2" | sudo tee -a "$1" > /dev/null
+  sudo chown "$3" "$1"
+  sudo chmod 0640 "$1"
+}
+make_copy() { # unit  -> prints the name of a copy without the @sandbox line and without restarts
+  local src copy
+  src=$(unit_path "$1")
+  copy="$(basename "$1" .service)-nosandbox.service"
+  [ "$(grep -c '^SystemCallFilter=@sandbox$' "$src")" = 1 ] || fail "$1 does not carry exactly one SystemCallFilter=@sandbox line"
+  sudo sh -c "sed -e '/^SystemCallFilter=@sandbox\$/d' -e 's/^Restart=on-failure/Restart=no/' '$src' > '/etc/systemd/system/$copy'"
+  if grep -q '^SystemCallFilter=.*@sandbox' "/etc/systemd/system/$copy"; then fail "$copy still allows @sandbox"; fi
+  grep -q '^Restart=no$' "/etc/systemd/system/$copy" || fail "$copy still restarts"
+  echo "$copy"
+}
+wait_inactive() { # unit
+  for _ in $(seq 1 30); do
+    case "$(systemctl show -p ActiveState --value "$1")" in inactive | failed) return 0 ;; esac
+    sleep 1
+  done
+  return 1
+}
+wait_log() { # unit since pattern
+  for _ in $(seq 1 30); do
+    sudo journalctl -u "$1" --since "@$2" --no-pager -o cat | grep -q "$3" && return 0
+    ! systemctl is-failed --quiet "$1" || return 1
+    sleep 1
+  done
+  return 1
+}
+no_listener() { ! (exec 3<> /dev/tcp/127.0.0.1/2323) 2> /dev/null; }
+
+set_landlock /etc/chimera/chimera.toml required root:chimera-sensor
+set_landlock /etc/chimera/chimera-ship.toml required root:chimera-ship
+
+# Required, shipped units: both start and confine.
+mark=$(date +%s)
+sudo systemctl start "$sensor_unit"
+wait_log "$sensor_unit" "$mark" 'landlock: confined' || fail "the sensor did not confine itself with landlock = required"
+up=0
+for _ in $(seq 1 30); do
+  if (exec 3<> /dev/tcp/127.0.0.1/2323) 2> /dev/null; then up=1; break; fi
+  sleep 1
+done
+[ "$up" = 1 ] || fail "the sensor with landlock = required did not listen"
+systemctl is-active --quiet "$sensor_unit" || fail "the sensor with landlock = required is not running"
+sudo systemctl stop "$sensor_unit"
+mark=$(date +%s)
+sudo systemctl start "$ship_unit"
+wait_log "$ship_unit" "$mark" 'landlock: confined' || fail "the shipper did not confine itself with landlock = required"
+sleep 2
+systemctl is-active --quiet "$ship_unit" || fail "the shipper with landlock = required is not running"
+sudo systemctl stop "$ship_unit"
+
+# Required, unit without @sandbox: refuses to start, listens on nothing, never runs unconfined.
+sensor_copy=$(make_copy "$sensor_unit")
+ship_copy=$(make_copy "$ship_unit")
+sudo systemctl daemon-reload
+mark=$(date +%s)
+sudo systemctl start "$sensor_copy" || true
+wait_inactive "$sensor_copy" || fail "$sensor_copy is still running without Landlock"
+[ "$(systemctl show -p Result --value "$sensor_copy")" = exit-code ] || fail "$sensor_copy did not fail with an exit status"
+[ "$(systemctl show -p ExecMainStatus --value "$sensor_copy")" != 0 ] || fail "$sensor_copy exited with status 0"
+no_listener || fail "something listens on the decoy port after the refused start"
+log=$(sudo journalctl -u "$sensor_copy" --since "@$mark" --no-pager -o cat)
+echo "$log" | grep -F 'sandbox.landlock = "required"' || fail "no explanation of the refused start for $sensor_copy"
+if echo "$log" | grep -q 'landlock: confined'; then fail "$sensor_copy confined itself although the filter forbids it"; fi
+echo "$log" | grep -q 'seccomp filter' || fail "the refusal does not name the seccomp filter"
+mark=$(date +%s)
+sudo systemctl start "$ship_copy" || true
+wait_inactive "$ship_copy" || fail "$ship_copy is still running without Landlock"
+[ "$(systemctl show -p Result --value "$ship_copy")" = exit-code ] || fail "$ship_copy did not fail with an exit status"
+[ "$(systemctl show -p ExecMainStatus --value "$ship_copy")" != 0 ] || fail "$ship_copy exited with status 0"
+log=$(sudo journalctl -u "$ship_copy" --since "@$mark" --no-pager -o cat)
+echo "$log" | grep -F 'sandbox.landlock = "required"' || fail "no explanation of the refused start for $ship_copy"
+if echo "$log" | grep -q 'landlock: confined'; then fail "$ship_copy confined itself although the filter forbids it"; fi
+
+# Control: the same copy with "auto" starts (warning that Landlock was not applied), so the refusal above is the
+# Landlock requirement meeting the missing @sandbox and not some other fault of the copy.
+set_landlock /etc/chimera/chimera.toml auto root:chimera-sensor
+mark=$(date +%s)
+sudo systemctl start "$sensor_copy"
+wait_log "$sensor_copy" "$mark" 'landlock: not applied' || fail "the auto control did not log that Landlock was not applied"
+systemctl is-active --quiet "$sensor_copy" || fail "the auto control is not running"
+sudo systemctl stop "$sensor_copy"
+sudo rm -f "/etc/systemd/system/$sensor_copy" "/etc/systemd/system/$ship_copy"
+sudo systemctl daemon-reload
+set_landlock /etc/chimera/chimera-ship.toml auto root:chimera-ship
+echo "landlock = required test passed"
 
 # Removal stops and disables the units and leaves the configuration and data in place.
 sudo DEBIAN_FRONTEND=noninteractive apt-get remove -y -qq chimera > /dev/null
