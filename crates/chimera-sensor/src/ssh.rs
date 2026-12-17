@@ -53,6 +53,9 @@ pub const MAX_VERSION_LINE_BYTES: usize = 8 * 1024;
 pub const MAX_KEXINIT_PACKET_BYTES: usize = 32 * 1024;
 /// `SSH_MSG_KEXINIT` (RFC 4253 section 7.1).
 const MSG_KEXINIT: u8 = 20;
+/// `SSH_MSG_KEX_ECDH_INIT` (RFC 5656 section 4, RFC 8731): the client's key exchange message for every key exchange
+/// the decoy offers (`curve25519-sha256` and `mlkem768x25519-sha256`).
+const MSG_KEX_ECDH_INIT: u8 = 30;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Protocol decoding (pure, bounded)
@@ -112,6 +115,12 @@ impl Kexinit {
 /// Parse the payload of a binary packet as a client `SSH_MSG_KEXINIT`. `None` if it is not one, or if a name-list
 /// the decoy records is not printable ASCII without spaces (RFC 4251 section 5).
 pub fn parse_kexinit(payload: &[u8]) -> Option<Kexinit> {
+    parse_kexinit_and_guess(payload).map(|(k, _)| k)
+}
+
+/// [`parse_kexinit`], and whether the client set `first_kex_packet_follows` (it sends a guessed key exchange packet
+/// before it has seen the server's offer).
+fn parse_kexinit_and_guess(payload: &[u8]) -> Option<(Kexinit, bool)> {
     let (&msg, rest) = payload.split_first()?;
     if msg != MSG_KEXINIT {
         return None;
@@ -126,7 +135,7 @@ pub fn parse_kexinit(payload: &[u8]) -> Option<Kexinit> {
         lists.push(std::str::from_utf8(bytes).ok()?);
     }
     // first_kex_packet_follows and the reserved uint32.
-    rest.get(..5)?;
+    let guess_follows = *rest.get(..5)?.first()? != 0;
     let recorded = [lists[0], lists[1], lists[2], lists[4], lists[6]];
     if !recorded
         .iter()
@@ -134,10 +143,13 @@ pub fn parse_kexinit(payload: &[u8]) -> Option<Kexinit> {
     {
         return None;
     }
-    Some(Kexinit {
-        hassh_algorithms: format!("{};{};{};{}", lists[0], lists[2], lists[4], lists[6]),
-        server_host_key_algorithms: lists[1].to_owned(),
-    })
+    Some((
+        Kexinit {
+            hassh_algorithms: format!("{};{};{};{}", lists[0], lists[2], lists[4], lists[6]),
+            server_host_key_algorithms: lists[1].to_owned(),
+        },
+        guess_follows,
+    ))
 }
 
 /// The `ssh.handshake` body for a client that sent `version` (and, at stage `kexinit`, `kexinit`).
@@ -179,6 +191,8 @@ pub struct ClientDecoder {
     pub version: Option<(String, bool)>,
     /// The key exchange offer, once complete and valid.
     pub kexinit: Option<Kexinit>,
+    /// The offer's `first_kex_packet_follows` flag. The decoy does not take guessed key exchange packets.
+    pub first_kex_packet_follows: bool,
     /// Bytes of the client's key exchange packet received (complete or not).
     pub kexinit_bytes: u64,
     /// The stream offset after which the client's bytes may start the expensive key exchange: the end of its key
@@ -258,9 +272,10 @@ impl ClientDecoder {
             return Progress::Invalid;
         }
         let payload = &self.buf[5..total - padding];
-        match parse_kexinit(payload) {
-            Some(k) => {
+        match parse_kexinit_and_guess(payload) {
+            Some((k, guess_follows)) => {
                 self.kexinit = Some(k);
+                self.first_kex_packet_follows = guess_follows;
                 Progress::Done
             }
             None => Progress::Invalid,
@@ -294,13 +309,15 @@ pub const MAX_CONCURRENT_HANDSHAKES: usize = 8;
 pub const MAX_HANDSHAKES_PER_SOURCE: usize = 2;
 /// Default for `ssh.handshake_slot_ms`: a session gives its handshake slot back this long after it was granted even if
 /// the key exchange is not over. By then the client's key exchange message has long been processed (it was complete
-/// before the slot was granted), so a client that stops answering cannot hold a slot for longer.
+/// before the slot was granted), so a client that stops answering cannot hold a slot for longer. The slot is given back
+/// sooner: as soon as the decoy has written its key exchange reply, because the costly part of the exchange is done
+/// by then.
 pub const HANDSHAKE_SLOT_MS: u64 = 1000;
 /// Default for `ssh.handshake_ipv6_prefix`: IPv6 sources in the same /64 count as one source.
 pub const HANDSHAKE_IPV6_PREFIX_LEN: u8 = 64;
 /// The longest packet after the key exchange offer that is waited for in full before a slot is asked for. A longer
-/// declared length is not a key exchange message the decoy accepts: the slot is asked for at once, and russh refuses
-/// the packet and ends the session (which frees the slot).
+/// declared length is not a key exchange message the decoy accepts: the session is ended at once as a protocol error,
+/// without asking for a slot and without passing the packet on.
 const MAX_KEX_MESSAGE_BYTES: usize = 16 * 1024;
 
 /// The source a handshake slot is counted against: the IPv4 address (also for an IPv4-mapped IPv6 address), or the
@@ -319,14 +336,50 @@ pub fn handshake_source(ip: IpAddr, ipv6_prefix_len: u8) -> IpAddr {
     }
 }
 
-/// Whether `held` (the bytes after the client's key exchange offer) holds the whole next packet, or a header that no
-/// accepted key exchange message has.
-fn next_packet_in(held: &[u8]) -> bool {
+/// What `held` (the bytes after the client's key exchange offer) holds of the next packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NextPacket {
+    /// Not all of it yet.
+    Incomplete,
+    /// All of it: the client's key exchange message.
+    Whole,
+    /// A declared length above [`MAX_KEX_MESSAGE_BYTES`]: no key exchange message the decoy accepts.
+    Oversized,
+}
+
+fn next_packet(held: &[u8]) -> NextPacket {
     let Some(header) = held.first_chunk::<4>() else {
-        return false;
+        return NextPacket::Incomplete;
     };
     let len = usize::try_from(u32::from_be_bytes(*header)).unwrap_or(usize::MAX);
-    len > MAX_KEX_MESSAGE_BYTES || held.len() >= 4 + len
+    if len > MAX_KEX_MESSAGE_BYTES {
+        NextPacket::Oversized
+    } else if held.len() >= 4 + len {
+        NextPacket::Whole
+    } else {
+        NextPacket::Incomplete
+    }
+}
+
+/// The message type of the whole packet at the start of `held`, or `None` if its payload is empty or its padding
+/// does not fit.
+fn packet_type(held: &[u8]) -> Option<u8> {
+    let len = usize::try_from(u32::from_be_bytes(*held.first_chunk::<4>()?)).ok()?;
+    let padding = usize::from(*held.get(4)?);
+    // padding_length, then a payload of at least one byte, then the padding.
+    if padding + 1 >= len {
+        return None;
+    }
+    held.get(5).copied()
+}
+
+/// End the session from the stream tap as a protocol error, before anything more reaches russh.
+fn refuse(ctx: &Ctx, why: &'static str) -> Poll<std::io::Result<()>> {
+    ctx.lock().end = Some(EndReason::ProtocolError);
+    Poll::Ready(Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        why,
+    )))
 }
 
 /// A held handshake slot: one global and one per-source permit.
@@ -507,6 +560,9 @@ struct State {
 struct Ctx {
     /// Signalled when the key exchange is over (the first authentication request) or the session ends.
     handshake_over: Notify,
+    /// Signalled when the decoy has written its first bytes after the client's key exchange message was passed on:
+    /// the key exchange reply, which holds the result of the key exchange's costly steps.
+    reply_sent: Notify,
     decoy: Arc<SshDecoy>,
     id: Uuid,
     src: Endpoint,
@@ -593,14 +649,16 @@ impl Ctx {
 /// The client stream, observed on the way to russh: counts bytes both ways, enforces `max_session_bytes`, and
 /// decodes the clear-text identification line and key exchange offer for `ssh.handshake`. Nothing else of the
 /// (encrypted) stream is kept.
-struct Tap {
-    inner: TcpStream,
+struct Tap<S = TcpStream> {
+    inner: S,
     ctx: Arc<Ctx>,
     /// Bytes read from the client and not yet passed to russh.
     pending: Vec<u8>,
     /// Bytes passed to russh so far (a stream offset).
     fed: u64,
     gate: Gate,
+    /// The first write after the slot was granted has been reported.
+    reply_noted: bool,
 }
 
 /// Whether the bytes after the client's key exchange offer may be passed on yet.
@@ -613,7 +671,7 @@ enum Gate {
     Open,
 }
 
-impl Tap {
+impl<S: AsyncRead + AsyncWrite + Unpin> Tap<S> {
     /// Read what the client has sent (never past the byte budget), decode the clear-text start of the stream, and
     /// append it to `pending`. `Ready(Ok(0))` is the end of the stream.
     fn fill(&mut self, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<usize>> {
@@ -659,7 +717,7 @@ impl Tap {
     }
 }
 
-impl AsyncRead for Tap {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tap<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
@@ -690,8 +748,27 @@ impl AsyncRead for Tap {
                 allowed.min(usize::try_from(at.saturating_sub(this.fed)).unwrap_or(usize::MAX));
             if allowed == 0 {
                 if matches!(this.gate, Gate::Closed) {
+                    // Only a valid offer without a guessed key exchange packet goes on to a slot.
+                    let offer_ok = {
+                        let state = this.ctx.lock();
+                        state.client.kexinit.is_some() && !state.client.first_kex_packet_follows
+                    };
+                    if !offer_ok {
+                        return refuse(&this.ctx, "key exchange offer not accepted");
+                    }
                     // `fed == at` here, so `pending` is exactly what the client sent after its offer.
-                    while !next_packet_in(&this.pending) {
+                    loop {
+                        match next_packet(&this.pending) {
+                            NextPacket::Whole => break,
+                            NextPacket::Oversized => {
+                                // Refused before any slot is asked for; nothing of it reaches russh.
+                                return refuse(
+                                    &this.ctx,
+                                    "key exchange message exceeds size limit",
+                                );
+                            }
+                            NextPacket::Incomplete => {}
+                        }
                         match this.fill(cx) {
                             // The client hung up before its key exchange message was complete.
                             Poll::Ready(Ok(0)) => return Poll::Ready(Ok(())),
@@ -699,6 +776,14 @@ impl AsyncRead for Tap {
                             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                             Poll::Pending => return Poll::Pending,
                         }
+                    }
+                    // A slot is only for the client's key exchange message: any other packet here (including
+                    // ones russh would skip) ends the session without one.
+                    if packet_type(&this.pending) != Some(MSG_KEX_ECDH_INIT) {
+                        return refuse(
+                            &this.ctx,
+                            "unexpected packet before the key exchange message",
+                        );
                     }
                     let decoy = Arc::clone(&this.ctx.decoy);
                     this.gate = Gate::Waiting(decoy.acquire_handshake_slot(this.ctx.src.ip));
@@ -728,7 +813,7 @@ impl AsyncRead for Tap {
     }
 }
 
-impl AsyncWrite for Tap {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Tap<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
@@ -738,6 +823,11 @@ impl AsyncWrite for Tap {
         let result = Pin::new(&mut this.inner).poll_write(cx, data);
         if let Poll::Ready(Ok(n)) = &result {
             this.ctx.lock().bytes_out += *n as u64;
+            if !this.reply_noted && matches!(this.gate, Gate::Open) {
+                // The first bytes written once the key exchange message is passed on are the key exchange reply.
+                this.reply_noted = true;
+                this.ctx.reply_sent.notify_one();
+            }
         }
         result
     }
@@ -890,18 +980,12 @@ impl Handler for AuthHandler {
     }
 }
 
-async fn run_session(
-    decoy: Arc<SshDecoy>,
-    stream: TcpStream,
-    src: Endpoint,
-    dst: Endpoint,
-    mut shutdown: watch::Receiver<bool>,
-) {
-    let started = Instant::now();
-    let deadline = started + decoy.config.session_timeout();
-    let ctx = Arc::new(Ctx {
+/// A new session's shared state.
+fn new_ctx(decoy: &Arc<SshDecoy>, src: Endpoint, dst: Endpoint) -> Arc<Ctx> {
+    Arc::new(Ctx {
         handshake_over: Notify::new(),
-        decoy: Arc::clone(&decoy),
+        reply_sent: Notify::new(),
+        decoy: Arc::clone(decoy),
         id: Uuid::now_v7(),
         src,
         dst,
@@ -919,7 +1003,30 @@ async fn run_session(
             publickey_sha256_truncated: false,
             end: None,
         }),
-    });
+    })
+}
+
+/// Tells the session's handshake slot (if it holds one) that the session is over, whichever way the session task ends.
+struct HandshakeOverGuard(Arc<Ctx>);
+
+impl Drop for HandshakeOverGuard {
+    fn drop(&mut self) {
+        self.0.handshake_over.notify_one();
+    }
+}
+
+async fn run_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    decoy: Arc<SshDecoy>,
+    stream: S,
+    src: Endpoint,
+    dst: Endpoint,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let started = Instant::now();
+    let deadline = started + decoy.config.session_timeout();
+    let ctx = new_ctx(&decoy, src, dst);
+    // However this task ends, even by a panic, a handshake slot that is still held is given back.
+    let _slot_guard = HandshakeOverGuard(Arc::clone(&ctx));
     tracing::info!(decoy = "ssh", src = %src.ip, src_port = src.port, session_id = %ctx.id, "ssh: session start");
     {
         let mut state = ctx.lock();
@@ -936,6 +1043,7 @@ async fn run_session(
         pending: Vec::new(),
         fed: 0,
         gate: Gate::Closed,
+        reply_noted: false,
     };
     let handler = AuthHandler {
         ctx: Arc::clone(&ctx),
@@ -987,9 +1095,9 @@ async fn run_session(
 }
 
 /// Run the SSH protocol until the client leaves, a limit is reached or the sensor stops.
-async fn converse(
+async fn converse<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     decoy: &SshDecoy,
-    tap: Tap,
+    tap: Tap<S>,
     handler: AuthHandler,
     deadline: Instant,
     shutdown: &mut watch::Receiver<bool>,
@@ -1035,12 +1143,31 @@ async fn converse(
     reason
 }
 
-/// Hold `slot` until the key exchange is over, the session ends or `ssh.handshake_slot_ms` passes (from the moment it
-/// was granted).
+/// Hold `slot` until `hold_slot` returns, then give it back.
 async fn release_handshake_slot(slot: HandshakeSlot, ctx: Arc<Ctx>) {
     let max = ctx.decoy.config.handshake_slot_max();
-    let _ = tokio::time::timeout(max, ctx.handshake_over.notified()).await;
+    if !hold_slot(max, &ctx.handshake_over, &ctx.reply_sent).await {
+        // The slot time passed with no reply written: the client is not taking it. End the session (on its next
+        // read), so that nothing more of its key exchange runs without a slot.
+        ctx.lock().end.get_or_insert(EndReason::IdleTimeout);
+    }
     drop(slot);
+}
+
+/// Wait until a handshake slot is to be given back: the decoy has written its key exchange reply (`reply`; the costly
+/// steps of the exchange are done by then, and nothing the client sends next changes that), the key exchange is over or
+/// the session has ended (`over`), or `max` (`ssh.handshake_slot_ms`) has passed since the slot was granted, whichever
+/// is first.
+/// `true` if it ended by a signal, `false` if by `max`.
+async fn hold_slot(max: Duration, over: &Notify, reply: &Notify) -> bool {
+    tokio::time::timeout(max, async {
+        tokio::select! {
+            () = over.notified() => {}
+            () = reply.notified() => {}
+        }
+    })
+    .await
+    .is_ok()
 }
 
 fn stop_reason(e: &Stop) -> EndReason {
@@ -1094,23 +1221,1086 @@ mod tests {
         assert_eq!(handshake_source(ip("2001:db8::9"), 0), ip("::"));
     }
 
+    // -----------------------------------------------------------------------------------------------------------
+    // Handshake slot release, on a paused clock, through the real Tap, Ctx, semaphores and session task. The client
+    // side is an in-memory stream, so nothing here depends on the wall clock or on sockets (Ubuntu and Windows alike).
+    // -----------------------------------------------------------------------------------------------------------
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+    use tokio::sync::mpsc;
+
+    /// A decoy with its event channel and a stop signal.
+    struct Rig {
+        decoy: Arc<SshDecoy>,
+        events: mpsc::Receiver<chimera_event::Event>,
+        stop: watch::Sender<bool>,
+    }
+
+    fn config(slots: usize, per_source: usize, slot_ms: u64) -> SshConfig {
+        SshConfig {
+            handshake_slots: slots,
+            handshake_slots_per_source: per_source,
+            handshake_slot_ms: slot_ms,
+            failure_delay_ms: 0,
+            idle_timeout_secs: 60,
+            session_timeout_secs: 3600,
+            ..SshConfig::default()
+        }
+    }
+
+    fn rig(config: SshConfig) -> Rig {
+        let (sink, events) = EventSink::channel(1024);
+        let sensor = SensorInfo {
+            sensor_id: "3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93".into(),
+            display_name: None,
+            deployment_id: "test".into(),
+            environment: chimera_event::Environment::Lab,
+            decoy: String::new(),
+            profile: String::new(),
+            software: "chimera-sensor test".into(),
+        };
+        let decoy = Arc::new(SshDecoy::new(
+            config,
+            "test-tenant".into(),
+            sensor,
+            PasswordPolicy::LengthOnly,
+            4096,
+            sink,
+        ));
+        let (stop, _) = watch::channel(false);
+        Rig {
+            decoy,
+            events,
+            stop,
+        }
+    }
+
+    fn endpoint(ip: &str) -> Endpoint {
+        Endpoint {
+            ip: ip.parse().unwrap(),
+            port: 40000,
+        }
+    }
+
+    /// A session served over an in-memory stream.
+    struct Conn {
+        client: DuplexStream,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Rig {
+        fn open(&self, ip: &str) -> Conn {
+            let (client, server) = tokio::io::duplex(1 << 20);
+            let task = tokio::spawn(run_session(
+                Arc::clone(&self.decoy),
+                server,
+                endpoint(ip),
+                endpoint("192.0.2.1"),
+                self.stop.subscribe(),
+            ));
+            Conn { client, task }
+        }
+
+        /// Take a slot for `ip` by hand, as a session does.
+        async fn take(&self, ip: &str) -> HandshakeSlot {
+            Arc::clone(&self.decoy)
+                .acquire_handshake_slot(ip.parse().unwrap())
+                .await
+                .unwrap()
+        }
+
+        /// Take a slot for `ip` by hand and hand it to the real release task of a session context.
+        async fn take_and_release_by_the_session_rules(&self, ip: &str) -> Arc<Ctx> {
+            let slot = self.take(ip).await;
+            let ctx = new_ctx(&self.decoy, endpoint(ip), endpoint("192.0.2.1"));
+            tokio::spawn(release_handshake_slot(slot, Arc::clone(&ctx)));
+            ctx
+        }
+
+        fn global_free(&self) -> usize {
+            self.decoy.handshake_slots.available_permits()
+        }
+
+        fn source_free(&self, ip: &str) -> usize {
+            let source =
+                handshake_source(ip.parse().unwrap(), self.decoy.config.handshake_ipv6_prefix);
+            self.decoy
+                .source_slots
+                .lock()
+                .unwrap()
+                .get(&source)
+                // A source nobody holds or waits on has no entry yet or any more: all its permits are free.
+                .map_or(self.decoy.config.handshake_slots_per_source, |s| {
+                    s.available_permits()
+                })
+        }
+
+        /// Both kinds of permit are all back, for each of `ips`.
+        fn all_free(&self, ips: &[&str]) -> bool {
+            self.global_free() == self.decoy.config.handshake_slots
+                && ips
+                    .iter()
+                    .all(|ip| self.source_free(ip) == self.decoy.config.handshake_slots_per_source)
+        }
+
+        /// The `session.end` reasons seen so far.
+        fn ended(&mut self) -> Vec<EndReason> {
+            let mut out = Vec::new();
+            while let Ok(e) = self.events.try_recv() {
+                if let EventBody::SessionEnd(end) = e.body {
+                    out.push(end.reason);
+                }
+            }
+            out
+        }
+    }
+
+    /// Let every ready task run until all are waiting (the clock does not move).
+    async fn settle() {
+        for _ in 0..300 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// What the decoy has sent so far that has not been read.
+    async fn received(client: &mut DuplexStream) -> Vec<u8> {
+        settle().await;
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            tokio::select! {
+                biased;
+                r = client.read(&mut buf) => match r {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => out.extend_from_slice(&buf[..n]),
+                },
+                () = std::future::ready(()) => break,
+            }
+        }
+        out
+    }
+
+    /// The session task ends by itself (on the paused clock, a task that never does makes this fail after 10 minutes).
+    async fn ended(task: tokio::task::JoinHandle<()>) {
+        tokio::time::timeout(Duration::from_secs(600), task)
+            .await
+            .expect("the session ends")
+            .expect("the session task does not panic");
+    }
+
+    /// The client's identification line and a key exchange offer the decoy can agree to.
+    fn offer() -> Vec<u8> {
+        let mut p = CLIENT_ID.to_vec();
+        p.extend_from_slice(&kexinit_packet([
+            "curve25519-sha256",
+            "ssh-ed25519",
+            "aes256-ctr",
+            "aes256-ctr",
+            "hmac-sha2-256",
+            "hmac-sha2-256",
+            "none",
+            "none",
+            "",
+            "",
+        ]));
+        p
+    }
+
+    const CLIENT_ID: &[u8] = b"SSH-2.0-Synthetic_1.0\r\n";
+
+    /// A client key exchange message (`SSH_MSG_KEX_ECDH_INIT`) with a synthetic X25519 public key.
+    fn kex_message() -> Vec<u8> {
+        let mut payload = vec![30u8];
+        payload.extend_from_slice(&32u32.to_be_bytes());
+        payload.extend_from_slice(&[0x42u8; 32]);
+        let padding = 4 + (8 - (5 + payload.len() + 4) % 8) % 8;
+        let mut p = u32::try_from(1 + payload.len() + padding)
+            .unwrap()
+            .to_be_bytes()
+            .to_vec();
+        p.push(u8::try_from(padding).unwrap());
+        p.extend_from_slice(&payload);
+        p.extend(std::iter::repeat_n(0u8, padding));
+        p
+    }
+
+    const SLOT_MS: u64 = 1000;
+
+    #[tokio::test(start_paused = true)]
+    async fn the_reply_gives_back_both_permits_and_the_session_goes_on() {
+        let mut rig = rig(config(8, 2, SLOT_MS));
+        let started = Instant::now();
+        let mut conn = rig.open("192.0.2.10");
+        conn.client.write_all(&offer()).await.unwrap();
+        let hello = received(&mut conn.client).await;
+        assert!(!hello.is_empty());
+        // No slot yet: nothing is held, and no reply has been sent.
+        assert!(rig.all_free(&["192.0.2.10"]));
+        conn.client.write_all(&kex_message()).await.unwrap();
+        // The reply is out and both permits are back at once, long before the slot time.
+        assert!(!received(&mut conn.client).await.is_empty(), "no reply");
+        assert!(rig.all_free(&["192.0.2.10"]));
+        assert!(started.elapsed() < Duration::from_millis(SLOT_MS / 2));
+        // The client goes silent: the session is still open and the permits stay free until its own timers end it.
+        tokio::time::advance(Duration::from_secs(30)).await;
+        settle().await;
+        assert!(!conn.task.is_finished());
+        assert!(rig.all_free(&["192.0.2.10"]));
+        tokio::time::advance(Duration::from_secs(31)).await;
+        ended(conn.task).await;
+        assert_eq!(rig.ended(), vec![EndReason::IdleTimeout]);
+        assert!(rig.all_free(&["192.0.2.10"]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_waits_for_a_free_slot_and_gives_it_back_at_the_reply() {
+        let mut rig = rig(config(8, 2, SLOT_MS));
+        // Every global slot is held (by 8 sources, so no source limit is reached).
+        let mut held = Vec::new();
+        for n in 1..=8 {
+            held.push(rig.take(&format!("192.0.2.{n}")).await);
+        }
+        assert_eq!(rig.global_free(), 0);
+        let mut conn = rig.open("192.0.2.100");
+        conn.client.write_all(&offer()).await.unwrap();
+        let _ = received(&mut conn.client).await;
+        conn.client.write_all(&kex_message()).await.unwrap();
+        // The key exchange message is held back while no slot is free, however long it takes.
+        tokio::time::advance(Duration::from_secs(20)).await;
+        assert!(received(&mut conn.client).await.is_empty());
+        // One slot comes free: the message is passed on, the reply is written, and the slot is back at once.
+        drop(held.pop());
+        assert!(!received(&mut conn.client).await.is_empty(), "no reply");
+        assert_eq!(rig.global_free(), 1);
+        assert_eq!(rig.source_free("192.0.2.100"), 2);
+        drop(held);
+        drop(conn.client);
+        ended(conn.task).await;
+        assert_eq!(rig.ended(), vec![EndReason::ClientClosed]);
+        assert!(rig.all_free(&["192.0.2.100"]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_write_after_the_grant_is_the_reply() {
+        let rig = rig(config(8, 2, SLOT_MS));
+        let ctx = new_ctx(&rig.decoy, endpoint("192.0.2.20"), endpoint("192.0.2.1"));
+        let (mut client, server) = tokio::io::duplex(1 << 16);
+        let mut tap = Tap {
+            inner: server,
+            ctx: Arc::clone(&ctx),
+            pending: Vec::new(),
+            fed: 0,
+            gate: Gate::Closed,
+            reply_noted: false,
+        };
+        let signalled = |ctx: &Arc<Ctx>| {
+            let ctx = Arc::clone(ctx);
+            async move {
+                tokio::select! {
+                    biased;
+                    () = ctx.reply_sent.notified() => true,
+                    () = std::future::ready(()) => false,
+                }
+            }
+        };
+        // What the decoy writes before the slot is granted (its identification line and key exchange offer).
+        tap.write_all(b"SSH-2.0-test\r\n").await.unwrap();
+        tap.flush().await.unwrap();
+        assert!(!signalled(&ctx).await);
+        // A slot being waited for is not a grant either.
+        tap.gate = Gate::Waiting(Box::pin(async { None }));
+        tap.write_all(b"more").await.unwrap();
+        assert!(!signalled(&ctx).await);
+        // The first write after the grant is the reply: signalled once.
+        tap.gate = Gate::Open;
+        tap.write_all(b"reply").await.unwrap();
+        assert!(signalled(&ctx).await);
+        tap.write_all(b"later").await.unwrap();
+        assert!(!signalled(&ctx).await);
+        let mut got = [0u8; 28];
+        client.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"SSH-2.0-test\r\nmorereplylater");
+    }
+
+    /// Hold every slot of `ips` (two per source) with the real release task, on a clock the test controls.
+    async fn saturate(rig: &Rig, ips: &[&str]) -> Vec<Arc<Ctx>> {
+        let mut ctxs = Vec::new();
+        for ip in ips {
+            for _ in 0..2 {
+                ctxs.push(rig.take_and_release_by_the_session_rules(ip).await);
+            }
+        }
+        ctxs
+    }
+
+    /// A slot request that is not granted yet (`None`), or is (`Some`).
+    async fn granted(wait: &mut SlotFuture) -> Option<HandshakeSlot> {
+        tokio::select! {
+            biased;
+            r = wait => r,
+            () = std::future::ready(()) => None,
+        }
+    }
+
+    async fn caps_hold_and_recover_after(slot_ms: u64) {
+        let rig = rig(config(8, 2, slot_ms));
+        let sources = ["192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4"];
+        let _held = saturate(&rig, &sources).await;
+        assert_eq!(rig.global_free(), 0);
+        // A ninth source has to wait, for the whole slot time and not a moment less.
+        let mut wait = Arc::clone(&rig.decoy).acquire_handshake_slot("192.0.2.9".parse().unwrap());
+        settle().await;
+        assert!(granted(&mut wait).await.is_none());
+        tokio::time::advance(Duration::from_millis(slot_ms - 1)).await;
+        settle().await;
+        assert!(granted(&mut wait).await.is_none(), "{slot_ms} ms");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        settle().await;
+        let slot = granted(&mut wait).await;
+        assert!(slot.is_some(), "not granted after {slot_ms} ms");
+        // All the others came back too; only the ninth source's slot is out.
+        assert_eq!(rig.global_free(), 7);
+        drop(slot);
+        settle().await;
+        assert!(rig.all_free(&sources));
+        assert!(rig.all_free(&["192.0.2.9"]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn caps_hold_and_recover_after_the_shortest_slot_time() {
+        caps_hold_and_recover_after(100).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn caps_hold_and_recover_after_the_default_slot_time() {
+        caps_hold_and_recover_after(SLOT_MS).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn caps_hold_and_recover_after_the_longest_slot_time() {
+        caps_hold_and_recover_after(5000).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_source_cannot_hold_more_than_its_share() {
+        let rig = rig(config(8, 2, SLOT_MS));
+        let _held = saturate(&rig, &["192.0.2.1"]).await;
+        assert_eq!(rig.source_free("192.0.2.1"), 0);
+        assert_eq!(rig.global_free(), 6);
+        // A third slot for the same source waits although the global cap is far off; another source is served.
+        let mut third = Arc::clone(&rig.decoy).acquire_handshake_slot("192.0.2.1".parse().unwrap());
+        settle().await;
+        assert!(granted(&mut third).await.is_none());
+        let other = rig.take("192.0.2.2").await;
+        drop(other);
+        tokio::time::advance(Duration::from_millis(SLOT_MS)).await;
+        settle().await;
+        assert!(granted(&mut third).await.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sources_in_one_ipv6_prefix_share_their_slots() {
+        let rig = rig(config(8, 2, SLOT_MS));
+        let _held = saturate(&rig, &["2001:db8:1:2::1"]).await;
+        let mut same =
+            Arc::clone(&rig.decoy).acquire_handshake_slot("2001:db8:1:2:ffff::9".parse().unwrap());
+        settle().await;
+        assert!(granted(&mut same).await.is_none());
+        // Another prefix is another source.
+        let other = rig.take("2001:db8:1:3::1").await;
+        drop(other);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_leaves_before_its_key_exchange_message_is_whole_holds_nothing() {
+        let mut rig = rig(config(8, 2, SLOT_MS));
+        let mut conn = rig.open("192.0.2.30");
+        let kex = kex_message();
+        conn.client.write_all(&offer()).await.unwrap();
+        conn.client.write_all(&kex[..10]).await.unwrap();
+        settle().await;
+        assert!(rig.all_free(&["192.0.2.30"]));
+        drop(conn.client);
+        ended(conn.task).await;
+        assert_eq!(rig.ended(), vec![EndReason::ClientClosed]);
+        assert!(rig.all_free(&["192.0.2.30"]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_key_exchange_message_in_two_reads_is_passed_on_once_whole() {
+        let mut rig = rig(config(8, 2, SLOT_MS));
+        let mut conn = rig.open("192.0.2.31");
+        let kex = kex_message();
+        conn.client.write_all(&offer()).await.unwrap();
+        let _ = received(&mut conn.client).await;
+        conn.client.write_all(&kex[..3]).await.unwrap();
+        assert!(received(&mut conn.client).await.is_empty());
+        conn.client.write_all(&kex[3..kex.len() - 1]).await.unwrap();
+        assert!(received(&mut conn.client).await.is_empty());
+        conn.client.write_all(&kex[kex.len() - 1..]).await.unwrap();
+        assert!(!received(&mut conn.client).await.is_empty(), "no reply");
+        assert!(rig.all_free(&["192.0.2.31"]));
+        drop(conn.client);
+        ended(conn.task).await;
+        assert_eq!(rig.ended(), vec![EndReason::ClientClosed]);
+        assert!(rig.all_free(&["192.0.2.31"]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_key_exchange_message_with_bytes_behind_it_in_one_read() {
+        let mut rig = rig(config(8, 2, SLOT_MS));
+        let mut conn = rig.open("192.0.2.32");
+        let mut all = offer();
+        all.extend_from_slice(&kex_message());
+        // What follows the key exchange message in the same read is not what the exchange expects next.
+        all.extend_from_slice(&[0x55; 40]);
+        conn.client.write_all(&all).await.unwrap();
+        assert!(!received(&mut conn.client).await.is_empty(), "no reply");
+        assert!(rig.all_free(&["192.0.2.32"]));
+        ended(conn.task).await;
+        assert_eq!(rig.ended(), vec![EndReason::ProtocolError]);
+        assert!(rig.all_free(&["192.0.2.32"]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_oversized_key_exchange_message_is_refused_without_taking_a_slot() {
+        let mut rig = rig(config(8, 2, SLOT_MS));
+        // Every slot is held: a session that asked for one would wait, so ending at once shows it never asked.
+        let mut held = Vec::new();
+        for n in 1..=8 {
+            held.push(rig.take(&format!("192.0.2.{n}")).await);
+        }
+        let started = Instant::now();
+        let mut conn = rig.open("192.0.2.33");
+        conn.client.write_all(&offer()).await.unwrap();
+        let _ = received(&mut conn.client).await;
+        let declared = u32::try_from(MAX_KEX_MESSAGE_BYTES + 1).unwrap();
+        conn.client
+            .write_all(&declared.to_be_bytes())
+            .await
+            .unwrap();
+        settle().await;
+        assert!(conn.task.is_finished(), "the session goes on");
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        ended(conn.task).await;
+        assert_eq!(rig.ended(), vec![EndReason::ProtocolError]);
+        assert_eq!(rig.global_free(), 0);
+        assert_eq!(rig.source_free("192.0.2.33"), 2);
+        // No reply was written for it.
+        assert!(received(&mut conn.client).await.is_empty());
+        drop(held);
+        assert!(rig.all_free(&["192.0.2.33"]));
+    }
+
+    /// How [`TestStream`] treats writes.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum WriteMode {
+        Normal,
+        /// Never completes.
+        Pending,
+        /// At most one byte per write.
+        OneByte,
+        Fail,
+        Panic,
+    }
+
+    /// An in-memory stream whose writes behave as its mode says.
+    struct TestStream {
+        inner: DuplexStream,
+        mode: Arc<Mutex<WriteMode>>,
+    }
+
+    impl AsyncRead for TestStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for TestStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            data: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let mode = *self.mode.lock().unwrap();
+            match mode {
+                WriteMode::Normal => Pin::new(&mut self.inner).poll_write(cx, data),
+                WriteMode::Pending => Poll::Pending,
+                WriteMode::OneByte => {
+                    let one = data.len().min(1);
+                    Pin::new(&mut self.inner).poll_write(cx, &data[..one])
+                }
+                WriteMode::Fail => Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "test: the write fails",
+                ))),
+                #[allow(clippy::panic)]
+                WriteMode::Panic => panic!("test: the stream fails"),
+            }
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    impl Rig {
+        /// [`Rig::open`] over a [`TestStream`]; the returned handle changes its write mode.
+        fn open_with(&self, ip: &str, mode: WriteMode) -> (Conn, Arc<Mutex<WriteMode>>) {
+            let (client, server) = tokio::io::duplex(1 << 20);
+            let mode = Arc::new(Mutex::new(mode));
+            let stream = TestStream {
+                inner: server,
+                mode: Arc::clone(&mode),
+            };
+            let task = tokio::spawn(run_session(
+                Arc::clone(&self.decoy),
+                stream,
+                endpoint(ip),
+                endpoint("192.0.2.1"),
+                self.stop.subscribe(),
+            ));
+            (Conn { client, task }, mode)
+        }
+    }
+
+    /// Poll one write of `data` once and return the result, without waiting.
+    async fn write_once<S: AsyncRead + AsyncWrite + Unpin>(
+        tap: &mut Tap<S>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut *tap).poll_write(cx, data))).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_write_that_completes_after_the_grant_counts_as_the_reply() {
+        let rig = rig(config(8, 2, SLOT_MS));
+        let ctx = new_ctx(&rig.decoy, endpoint("192.0.2.21"), endpoint("192.0.2.1"));
+        let (_client, server) = tokio::io::duplex(1 << 16);
+        let mode = Arc::new(Mutex::new(WriteMode::Pending));
+        let mut tap = Tap {
+            inner: TestStream {
+                inner: server,
+                mode: Arc::clone(&mode),
+            },
+            ctx: Arc::clone(&ctx),
+            pending: Vec::new(),
+            fed: 0,
+            gate: Gate::Open,
+            reply_noted: false,
+        };
+        let signalled = || async {
+            tokio::select! {
+                biased;
+                () = ctx.reply_sent.notified() => true,
+                () = std::future::ready(()) => false,
+            }
+        };
+        // A write that does not complete is not the reply.
+        assert!(write_once(&mut tap, b"reply").await.is_pending());
+        assert!(!signalled().await);
+        // Nor is one that fails.
+        *mode.lock().unwrap() = WriteMode::Fail;
+        assert!(matches!(
+            write_once(&mut tap, b"reply").await,
+            Poll::Ready(Err(_))
+        ));
+        assert!(!signalled().await);
+        // Part of it written is enough: the reply exists by then.
+        *mode.lock().unwrap() = WriteMode::OneByte;
+        assert!(matches!(
+            write_once(&mut tap, b"reply").await,
+            Poll::Ready(Ok(1))
+        ));
+        assert!(signalled().await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_write_that_does_not_complete_keeps_the_slot_until_the_slot_time() {
+        let rig = rig(config(8, 2, SLOT_MS));
+        let (mut conn, mode) = rig.open_with("192.0.2.22", WriteMode::Normal);
+        conn.client.write_all(&offer()).await.unwrap();
+        let _ = received(&mut conn.client).await;
+        *mode.lock().unwrap() = WriteMode::Pending;
+        conn.client.write_all(&kex_message()).await.unwrap();
+        settle().await;
+        assert_eq!(rig.global_free(), 7);
+        tokio::time::advance(Duration::from_millis(SLOT_MS - 1)).await;
+        settle().await;
+        assert_eq!(rig.global_free(), 7);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        settle().await;
+        assert!(rig.all_free(&["192.0.2.22"]));
+        conn.task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_written_in_parts_gives_the_slot_back() {
+        let rig = rig(config(8, 2, SLOT_MS));
+        let started = Instant::now();
+        let (mut conn, _mode) = rig.open_with("192.0.2.23", WriteMode::OneByte);
+        conn.client.write_all(&offer()).await.unwrap();
+        let _ = received(&mut conn.client).await;
+        conn.client.write_all(&kex_message()).await.unwrap();
+        assert!(!received(&mut conn.client).await.is_empty(), "no reply");
+        assert!(rig.all_free(&["192.0.2.23"]));
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        conn.task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_reply_write_ends_the_session_and_gives_the_slot_back_at_once() {
+        let mut rig = rig(config(8, 2, SLOT_MS));
+        let started = Instant::now();
+        let (mut conn, mode) = rig.open_with("192.0.2.24", WriteMode::Normal);
+        conn.client.write_all(&offer()).await.unwrap();
+        let _ = received(&mut conn.client).await;
+        *mode.lock().unwrap() = WriteMode::Fail;
+        conn.client.write_all(&kex_message()).await.unwrap();
+        settle().await;
+        assert!(rig.all_free(&["192.0.2.24"]));
+        assert!(started.elapsed() < Duration::from_millis(SLOT_MS));
+        ended(conn.task).await;
+        assert_eq!(rig.ended().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_session_task_gives_its_slot_back_however_it_stops() {
+        // Cancelled while the slot is held (the reply cannot be written): the session task's own guard gives it back
+        // at once, not at the slot time.
+        let rig = rig(config(8, 2, 5000));
+        let started = Instant::now();
+        let (mut conn, mode) = rig.open_with("192.0.2.25", WriteMode::Normal);
+        conn.client.write_all(&offer()).await.unwrap();
+        let _ = received(&mut conn.client).await;
+        *mode.lock().unwrap() = WriteMode::Pending;
+        conn.client.write_all(&kex_message()).await.unwrap();
+        settle().await;
+        assert_eq!(rig.global_free(), 7);
+        conn.task.abort();
+        settle().await;
+        assert!(rig.all_free(&["192.0.2.25"]));
+        assert_eq!(started.elapsed(), Duration::ZERO);
+
+        // A panic while the reply is written: the slot is back at once too.
+        let (mut conn, mode) = rig.open_with("192.0.2.26", WriteMode::Normal);
+        conn.client.write_all(&offer()).await.unwrap();
+        let _ = received(&mut conn.client).await;
+        *mode.lock().unwrap() = WriteMode::Panic;
+        conn.client.write_all(&kex_message()).await.unwrap();
+        settle().await;
+        assert!(rig.all_free(&["192.0.2.26"]));
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        let _ = tokio::time::timeout(Duration::from_secs(600), conn.task).await;
+    }
+
+    /// A client binary packet with `payload` (block size 8, at least 4 bytes of padding, no MAC).
+    fn packet(payload: &[u8]) -> Vec<u8> {
+        let padding = 4 + (8 - (5 + payload.len() + 4) % 8) % 8;
+        let mut p = u32::try_from(1 + payload.len() + padding)
+            .unwrap()
+            .to_be_bytes()
+            .to_vec();
+        p.push(u8::try_from(padding).unwrap());
+        p.extend_from_slice(payload);
+        p.extend(std::iter::repeat_n(0u8, padding));
+        p
+    }
+
+    /// [`offer`] with `first_kex_packet_follows` set.
+    fn offer_with_a_guess() -> Vec<u8> {
+        let mut p = offer();
+        let padding = usize::from(p[CLIENT_ID.len() + 4]);
+        let at = p.len() - padding - 5;
+        assert_eq!(p[at], 0);
+        p[at] = 1;
+        p
+    }
+
+    /// With every slot held by other sources, send `first` and then `next`: the session must end at once as a
+    /// protocol error, without a reply and without asking for a slot (it would have to wait for one).
+    async fn refused_at_once_without_a_slot(first: &[u8], next: &[u8]) {
+        let mut rig = rig(config(8, 2, SLOT_MS));
+        let mut held = Vec::new();
+        for n in 1..=8 {
+            held.push(rig.take(&format!("192.0.2.{n}")).await);
+        }
+        let started = Instant::now();
+        let mut conn = rig.open("192.0.2.70");
+        conn.client.write_all(first).await.unwrap();
+        let _ = received(&mut conn.client).await;
+        let _ = conn.client.write_all(next).await;
+        settle().await;
+        assert!(conn.task.is_finished(), "the session goes on");
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        ended(conn.task).await;
+        assert_eq!(rig.ended(), vec![EndReason::ProtocolError]);
+        assert_eq!(rig.global_free(), 0);
+        assert_eq!(rig.source_free("192.0.2.70"), 2);
+        assert!(received(&mut conn.client).await.is_empty(), "a reply");
+        drop(held);
+        assert!(rig.all_free(&["192.0.2.70"]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ignore_debug_and_unimplemented_before_the_key_exchange_message_are_refused_without_a_slot()
+     {
+        // SSH_MSG_IGNORE, SSH_MSG_UNIMPLEMENTED, SSH_MSG_DEBUG.
+        for ty in [2u8, 3, 4] {
+            refused_at_once_without_a_slot(&offer(), &packet(&[ty, 0, 0, 0, 0])).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn other_packets_before_the_key_exchange_message_are_refused_without_a_slot() {
+        // SSH_MSG_NEWKEYS, a second SSH_MSG_KEXINIT, an authentication request, and a packet with no payload.
+        let empty = vec![0, 0, 0, 12, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        for next in [
+            packet(&[21]),
+            packet(&[MSG_KEXINIT; 40]),
+            packet(&[50, 0, 0, 0, 0]),
+            empty.clone(),
+        ] {
+            refused_at_once_without_a_slot(&offer(), &next).await;
+        }
+        assert_eq!(packet_type(&empty), None);
+        assert_eq!(packet_type(&[0, 0, 0, 1, 0]), None);
+        assert_eq!(packet_type(&kex_message()), Some(MSG_KEX_ECDH_INIT));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_offer_with_a_guessed_key_exchange_packet_is_refused_without_a_slot() {
+        refused_at_once_without_a_slot(&offer_with_a_guess(), &kex_message()).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_offer_the_decoy_cannot_read_is_refused_without_a_slot() {
+        let mut bad = CLIENT_ID.to_vec();
+        bad.extend_from_slice(&kexinit_packet([
+            "curve25519-sha256 x",
+            "ssh-ed25519",
+            "aes256-ctr",
+            "aes256-ctr",
+            "hmac-sha2-256",
+            "hmac-sha2-256",
+            "none",
+            "none",
+            "",
+            "",
+        ]));
+        refused_at_once_without_a_slot(&bad, &kex_message()).await;
+    }
+
+    #[test]
+    fn the_guess_flag_is_read_from_the_offer() {
+        let mut d = ClientDecoder::new();
+        assert_eq!(d.push(&offer()), Progress::Done);
+        assert!(!d.first_kex_packet_follows);
+        let mut d = ClientDecoder::new();
+        assert_eq!(d.push(&offer_with_a_guess()), Progress::Done);
+        assert!(d.first_kex_packet_follows);
+        assert!(d.kexinit.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn real_clients_with_strict_key_exchange_are_served_with_each_offered_exchange() {
+        for kex in [kex::MLKEM768X25519_SHA256, kex::CURVE25519] {
+            let mut rig = rig(config(8, 2, SLOT_MS));
+            let conn = rig.open("192.0.2.61");
+            let config = russh::client::Config {
+                preferred: russh::Preferred {
+                    kex: std::borrow::Cow::Owned(vec![
+                        kex,
+                        kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+                    ]),
+                    ..russh::Preferred::DEFAULT
+                },
+                ..Default::default()
+            };
+            let mut client =
+                russh::client::connect_stream(Arc::new(config), conn.client, TestClient)
+                    .await
+                    .unwrap();
+            assert!(rig.all_free(&["192.0.2.61"]));
+            let result = client
+                .authenticate_password("root", "synthetic")
+                .await
+                .unwrap();
+            assert!(!result.success());
+            client
+                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                .await
+                .unwrap();
+            ended(conn.task).await;
+            assert_eq!(rig.ended(), vec![EndReason::ClientClosed], "{kex:?}");
+            assert!(rig.all_free(&["192.0.2.61"]));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hold_ended_by_the_slot_time_ends_the_session_on_its_next_read() {
+        let rig = rig(config(8, 2, SLOT_MS));
+        let slot = rig.take("192.0.2.71").await;
+        let ctx = new_ctx(&rig.decoy, endpoint("192.0.2.71"), endpoint("192.0.2.1"));
+        tokio::spawn(release_handshake_slot(slot, Arc::clone(&ctx)));
+        settle().await;
+        tokio::time::advance(Duration::from_millis(SLOT_MS)).await;
+        settle().await;
+        assert!(rig.all_free(&["192.0.2.71"]));
+        assert_eq!(ctx.lock().end, Some(EndReason::IdleTimeout));
+        // Whatever the client sends next is not passed on.
+        let (mut client, server) = tokio::io::duplex(1 << 16);
+        let mut tap = Tap {
+            inner: server,
+            ctx: Arc::clone(&ctx),
+            pending: Vec::new(),
+            fed: 0,
+            gate: Gate::Open,
+            reply_noted: false,
+        };
+        client.write_all(&kex_message()).await.unwrap();
+        let mut buf = [0u8; 64];
+        assert!(tap.read(&mut buf).await.is_err());
+        // A hold that ends by the reply does not end the session.
+        let slot = rig.take("192.0.2.72").await;
+        let ctx = new_ctx(&rig.decoy, endpoint("192.0.2.72"), endpoint("192.0.2.1"));
+        tokio::spawn(release_handshake_slot(slot, Arc::clone(&ctx)));
+        ctx.reply_sent.notify_one();
+        settle().await;
+        assert!(rig.all_free(&["192.0.2.72"]));
+        assert_eq!(ctx.lock().end, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_impossible_packet_length_ends_the_session_and_leaves_nothing_held() {
+        let mut rig = rig(config(8, 2, SLOT_MS));
+        let mut conn = rig.open("192.0.2.35");
+        conn.client.write_all(&offer()).await.unwrap();
+        conn.client.write_all(&[0xff; 8]).await.unwrap();
+        ended(conn.task).await;
+        assert_eq!(rig.ended(), vec![EndReason::ProtocolError]);
+        assert!(rig.all_free(&["192.0.2.35"]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_leaves_after_the_reply_leaves_nothing_held() {
+        let mut rig = rig(config(8, 2, SLOT_MS));
+        let mut conn = rig.open("192.0.2.34");
+        conn.client.write_all(&offer()).await.unwrap();
+        conn.client.write_all(&kex_message()).await.unwrap();
+        assert!(!received(&mut conn.client).await.is_empty());
+        drop(conn.client);
+        ended(conn.task).await;
+        assert_eq!(rig.ended(), vec![EndReason::ClientClosed]);
+        assert!(rig.all_free(&["192.0.2.34"]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_times_out_while_waiting_for_a_slot_leaves_no_claim_on_one() {
+        let mut rig = rig(SshConfig {
+            idle_timeout_secs: 5,
+            ..config(8, 2, SLOT_MS)
+        });
+        let mut held = Vec::new();
+        for n in 1..=8 {
+            held.push(rig.take(&format!("192.0.2.{n}")).await);
+        }
+        let mut conn = rig.open("192.0.2.40");
+        conn.client.write_all(&offer()).await.unwrap();
+        conn.client.write_all(&kex_message()).await.unwrap();
+        settle().await;
+        tokio::time::advance(Duration::from_secs(6)).await;
+        ended(conn.task).await;
+        assert_eq!(rig.ended(), vec![EndReason::IdleTimeout]);
+        // The dead session does not take a slot when the others come free.
+        drop(held);
+        settle().await;
+        assert!(rig.all_free(&["192.0.2.40", "192.0.2.1"]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_reaches_its_time_limit_while_waiting_for_a_slot_leaves_no_claim_on_one()
+    {
+        let mut rig = rig(SshConfig {
+            session_timeout_secs: 2,
+            ..config(8, 2, SLOT_MS)
+        });
+        let mut held = Vec::new();
+        for n in 1..=8 {
+            held.push(rig.take(&format!("192.0.2.{n}")).await);
+        }
+        let mut conn = rig.open("192.0.2.41");
+        conn.client.write_all(&offer()).await.unwrap();
+        conn.client.write_all(&kex_message()).await.unwrap();
+        settle().await;
+        tokio::time::advance(Duration::from_secs(3)).await;
+        ended(conn.task).await;
+        assert_eq!(rig.ended(), vec![EndReason::SessionTimeout]);
+        drop(held);
+        settle().await;
+        assert!(rig.all_free(&["192.0.2.41"]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_task_that_panics_still_gives_its_slot_back_at_once() {
+        let rig = rig(config(8, 2, 5000));
+        let started = Instant::now();
+        let slot = rig.take("192.0.2.50").await;
+        let ctx = new_ctx(&rig.decoy, endpoint("192.0.2.50"), endpoint("192.0.2.1"));
+        tokio::spawn(release_handshake_slot(slot, Arc::clone(&ctx)));
+        settle().await;
+        assert_eq!(rig.global_free(), 7);
+        let crashing = tokio::spawn({
+            let ctx = Arc::clone(&ctx);
+            async move {
+                let _guard = HandshakeOverGuard(ctx);
+                #[allow(clippy::panic)]
+                {
+                    panic!("test: the session task fails");
+                }
+            }
+        });
+        assert!(crashing.await.unwrap_err().is_panic());
+        settle().await;
+        assert!(rig.all_free(&["192.0.2.50"]));
+        assert!(started.elapsed() < Duration::from_millis(100));
+    }
+
+    #[derive(Clone)]
+    struct TestClient;
+
+    impl russh::client::Handler for TestClient {
+        type Error = russh::Error;
+
+        async fn check_server_key(
+            &mut self,
+            _key: &russh::keys::PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_login_through_a_real_client_leaves_nothing_held() {
+        let mut rig = rig(config(8, 2, SLOT_MS));
+        let conn = rig.open("192.0.2.60");
+        let mut client = russh::client::connect_stream(
+            Arc::new(russh::client::Config::default()),
+            conn.client,
+            TestClient,
+        )
+        .await
+        .unwrap();
+        // The key exchange is done: the slot is back before any login.
+        assert!(rig.all_free(&["192.0.2.60"]));
+        let result = client
+            .authenticate_password("root", "synthetic")
+            .await
+            .unwrap();
+        assert!(!result.success());
+        assert!(rig.all_free(&["192.0.2.60"]));
+        client
+            .disconnect(russh::Disconnect::ByApplication, "", "en")
+            .await
+            .unwrap();
+        ended(conn.task).await;
+        assert_eq!(rig.ended(), vec![EndReason::ClientClosed]);
+        assert!(rig.all_free(&["192.0.2.60"]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_of_sessions_from_many_sources_all_get_their_replies_and_free_every_slot() {
+        let mut rig = rig(config(8, 2, SLOT_MS));
+        let ips: Vec<String> = (0..24).map(|n| format!("198.51.100.{}", n + 1)).collect();
+        let mut conns: Vec<Conn> = ips.iter().map(|ip| rig.open(ip)).collect();
+        for c in &mut conns {
+            c.client.write_all(&offer()).await.unwrap();
+            c.client.write_all(&kex_message()).await.unwrap();
+        }
+        // Three times the global cap, all with a complete key exchange message and then silent: every one is
+        // answered in turn, with no wait for the slot time.
+        let started = Instant::now();
+        for c in &mut conns {
+            assert!(!received(&mut c.client).await.is_empty(), "no reply");
+        }
+        assert!(started.elapsed() < Duration::from_millis(SLOT_MS / 2));
+        let refs: Vec<&str> = ips.iter().map(String::as_str).collect();
+        assert!(rig.all_free(&refs));
+        for c in conns {
+            drop(c.client);
+            ended(c.task).await;
+        }
+        assert_eq!(rig.ended().len(), 24);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_slot_time_is_the_most_a_slot_is_held_when_no_reply_is_written() {
+        for ms in [100u64, 1000, 5000] {
+            let (over, reply) = (Notify::new(), Notify::new());
+            let started = Instant::now();
+            assert!(!hold_slot(Duration::from_millis(ms), &over, &reply).await);
+            assert_eq!(started.elapsed(), Duration::from_millis(ms));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_or_the_end_of_the_session_ends_the_hold_when_it_happens() {
+        let (over, reply) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        for signal in [Arc::clone(&over), Arc::clone(&reply)] {
+            let (o, r) = (Arc::clone(&over), Arc::clone(&reply));
+            let started = Instant::now();
+            let hold = tokio::spawn(async move {
+                assert!(hold_slot(Duration::from_secs(5), &o, &r).await);
+                Instant::now()
+            });
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            signal.notify_one();
+            let done = hold.await.unwrap();
+            assert_eq!(done.duration_since(started), Duration::from_millis(40));
+        }
+        // A signal that came before the wait began is not lost.
+        reply.notify_one();
+        let started = Instant::now();
+        assert!(hold_slot(Duration::from_secs(5), &over, &reply).await);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
     #[test]
     fn a_slot_is_asked_for_only_once_the_next_packet_is_complete() {
-        assert!(!next_packet_in(&[]));
-        assert!(!next_packet_in(&[0, 0, 1]));
+        assert_eq!(next_packet(&[]), NextPacket::Incomplete);
+        assert_eq!(next_packet(&[0, 0, 1]), NextPacket::Incomplete);
         // A 44-byte packet: incomplete until all 4 + 44 bytes are in.
         let mut held = vec![0, 0, 0, 44];
-        assert!(!next_packet_in(&held));
+        assert_eq!(next_packet(&held), NextPacket::Incomplete);
         held.extend_from_slice(&[0u8; 43]);
-        assert!(!next_packet_in(&held));
+        assert_eq!(next_packet(&held), NextPacket::Incomplete);
         held.push(0);
-        assert!(next_packet_in(&held));
-        // A length no accepted key exchange message has: asked for at once (russh refuses the packet).
-        let huge = u32::try_from(MAX_KEX_MESSAGE_BYTES + 1)
+        assert_eq!(next_packet(&held), NextPacket::Whole);
+        // The largest accepted length is waited for; one more is refused at once.
+        let max = u32::try_from(MAX_KEX_MESSAGE_BYTES).unwrap().to_be_bytes();
+        assert_eq!(next_packet(&max), NextPacket::Incomplete);
+        let over = u32::try_from(MAX_KEX_MESSAGE_BYTES + 1)
             .unwrap()
             .to_be_bytes();
-        assert!(next_packet_in(&huge));
-        assert!(next_packet_in(&[0xff, 0xff, 0xff, 0xff]));
+        assert_eq!(next_packet(&over), NextPacket::Oversized);
+        assert_eq!(
+            next_packet(&[0xff, 0xff, 0xff, 0xff]),
+            NextPacket::Oversized
+        );
     }
 
     /// A client `SSH_MSG_KEXINIT` packet with the given ten name-lists (synthetic).
