@@ -45,6 +45,11 @@ impl Running {
     }
 }
 
+/// Records this run has delivered and committed: the counter is updated only after the cursor is saved.
+fn committed(run: &Running) -> u64 {
+    ShipStats::get(&run.stats.records_delivered)
+}
+
 fn event_ids(records: &[String]) -> Vec<String> {
     records
         .iter()
@@ -68,7 +73,10 @@ async fn ships_everything_in_order_within_limits_and_resumes_after_restart() {
     append(&spool, DAY2, &day2);
 
     let run = start(siem.config(&pki, spool.clone(), state_dir.clone()));
-    assert!(wait_until(10, || siem.state.records().len() >= 75).await);
+    // Wait for the shipper's own commit, not the mock's receipt: the mock records a batch when it reads it, before
+    // the shipper has its confirmation and has saved the cursor. Stopping in that window leaves the last batch
+    // uncommitted by design (it is resent on the next start), which is not what this test checks (#274).
+    assert!(wait_until(10, || committed(&run) >= 75).await);
     run.stop().await;
 
     let expected: Vec<String> = day1.iter().chain(&day2).cloned().collect();
@@ -98,7 +106,7 @@ async fn ships_everything_in_order_within_limits_and_resumes_after_restart() {
     let more: Vec<String> = (75..85).map(event_line).collect();
     append(&spool, DAY2, &more);
     let run = start(siem.config(&pki, spool.clone(), state_dir.clone()));
-    assert!(wait_until(10, || siem.state.records().len() >= 85).await);
+    assert!(wait_until(10, || committed(&run) >= 10).await);
     run.stop().await;
     let all = siem.state.records();
     assert_eq!(&all[75..], more.as_slice());
