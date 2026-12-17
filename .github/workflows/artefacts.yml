@@ -46,7 +46,6 @@ jobs:
       contents: read
     uses: ./.github/workflows/build-artefacts.yml
     with:
-      ref: ${{ github.sha }}
       label: ${{ needs.meta.outputs.short }}
       build-commit: ${{ github.sha }}
       binaries-name: draft

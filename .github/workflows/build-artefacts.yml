@@ -2,7 +2,7 @@ name: Build artefacts
 
 # The one build recipe shared by release.yml (a tag build) and artefacts.yml (the draft build, #46): the Linux and
 # Windows release binaries, one CycloneDX 1.5 SBOM per binary and target, and the checks on them. Both callers run
-# exactly these steps with the same pinned tool versions; they differ only in the ref, the label in the file names and
+# exactly these steps with the same pinned tool versions; they differ only in the tag (none for a draft), the label in the file names and
 # how long the workflow artefacts are kept.
 # Reusable workflow (workflow_call) only: it has no other trigger. It reads the repository and uploads workflow
 # artefacts. It never creates, edits or publishes a release, never pushes a tag, never signs anything and never
@@ -10,10 +10,11 @@ name: Build artefacts
 on:
   workflow_call:
     inputs:
-      ref:
-        description: Git ref or commit to build (a tag ref for a release build, the commit for a draft build)
-        required: true
+      tag:
+        description: Release tag (vX.Y.Z[-pre]) to build; empty builds the commit the calling workflow ran for (a draft build)
+        required: false
         type: string
+        default: ""
       label:
         description: Label in the asset file names, e.g. v0.3.0 or the 12-character commit
         required: true
@@ -51,23 +52,23 @@ env:
 # No build cache is used here, so the artefacts are always built from a clean tree.
 jobs:
   resolve:
-    name: check ref
+    name: check tag
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      ref: ${{ steps.ref.outputs.ref }}
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
-      - name: Check the ref to build
-        id: ref
+      - name: Check the tag to build
+        id: tag
         env:
-          REF: ${{ inputs.ref }}
+          TAG: ${{ inputs.tag }}
         run: |
-          # Only a release tag ref or a full commit id is built; anything else stops here.
-          if ! [[ "$REF" =~ ^(refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?|[0-9a-f]{40})$ ]]; then
-            echo "::error::'$REF' is not a release tag ref (refs/tags/vX.Y.Z[-pre]) or a 40-character commit id"
+          # Empty (a draft build of the caller's own commit) or a release tag vX.Y.Z[-pre]; anything else stops here.
+          if [ -n "$TAG" ] && ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$TAG' is not a release tag of the form vX.Y.Z[-pre]"
             exit 1
           fi
-          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
   build:
     needs: resolve
@@ -88,9 +89,16 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out the calling workflow's commit (draft build)
+        if: needs.resolve.outputs.tag == ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.resolve.outputs.ref }}
+          persist-credentials: false
+      - name: Check out the release tag
+        if: needs.resolve.outputs.tag != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.resolve.outputs.tag }}
           persist-credentials: false
       - name: Build release binaries
         env:
@@ -139,9 +147,16 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out the calling workflow's commit (draft build)
+        if: needs.resolve.outputs.tag == ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.resolve.outputs.ref }}
+          persist-credentials: false
+      - name: Check out the release tag
+        if: needs.resolve.outputs.tag != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.resolve.outputs.tag }}
           persist-credentials: false
       - name: Install cargo-cyclonedx
         run: cargo install cargo-cyclonedx --version "$CARGO_CYCLONEDX_VERSION" --locked
