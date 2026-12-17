@@ -43,6 +43,7 @@ use uuid::Uuid;
 use crate::admission::Admission;
 use crate::capture::{self, PasswordPolicy};
 use crate::config::SshConfig;
+use crate::handshake_rate::HandshakeRate;
 use crate::server::{self, Common, Decoy, io_end_reason, stopped};
 use crate::sink::EventSink;
 
@@ -399,6 +400,8 @@ pub struct SshDecoy {
     handshake_slots: Arc<Semaphore>,
     /// Per-source semaphores, keyed by [`handshake_source`].
     source_slots: Mutex<HashMap<IpAddr, Arc<Semaphore>>>,
+    /// How often each address and IPv6 prefix may start a key exchange.
+    handshake_rate: HandshakeRate,
 }
 
 impl SshDecoy {
@@ -427,6 +430,7 @@ impl SshDecoy {
         let key = crate::ssh_host_key::ephemeral().expect("generating an SSH host key");
         let russh = Arc::new(russh_config(&config, key));
         let handshake_slots = Arc::new(Semaphore::new(config.handshake_slots));
+        let handshake_rate = HandshakeRate::from_config(&config);
         Self {
             config,
             policy,
@@ -434,6 +438,7 @@ impl SshDecoy {
             common,
             handshake_slots,
             source_slots: Mutex::new(HashMap::new()),
+            handshake_rate,
         }
     }
 
@@ -786,6 +791,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tap<S> {
                         );
                     }
                     let decoy = Arc::clone(&this.ctx.decoy);
+                    // A source over its key exchange start rate ends here, before any slot or key exchange work.
+                    if let Err(limited) = decoy
+                        .handshake_rate
+                        .try_start(this.ctx.src.ip, Instant::now())
+                    {
+                        this.ctx.lock().end = Some(EndReason::MaxAttempts);
+                        tracing::debug!(
+                            decoy = "ssh",
+                            src = %this.ctx.src.ip,
+                            session_id = %this.ctx.id,
+                            ?limited,
+                            "ssh: key exchange start rate reached"
+                        );
+                        return Poll::Ready(Err(std::io::Error::other(
+                            "key exchange start rate reached",
+                        )));
+                    }
                     this.gate = Gate::Waiting(decoy.acquire_handshake_slot(this.ctx.src.ip));
                 }
                 if let Gate::Waiting(wait) = &mut this.gate {
