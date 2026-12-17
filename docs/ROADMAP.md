@@ -23,8 +23,8 @@ money. Contributors prepare options and evidence for those items; they do not ca
 | Logging | `tracing` with `RUST_LOG` filter, human-readable or `--log-format json` (JSON Lines) (#26, PR #166). Local Prometheus-text `/metrics` endpoints and periodic metric logs for the sensor and shipper, off by default (#25, PR #128). See [`METRICS.md`](METRICS.md) and [`LOGGING.md`](LOGGING.md). |
 | Tests | Unit tests plus loopback end-to-end tests for the Telnet, HTTP and SSH decoys, an end-to-end test of the sensor binary against the JSON Schema (#31, PR #168), and property tests for capture, limits and spool retention (#32, PR #169). Seventeen cargo-fuzz targets with synthetic seeds (including SSH and the Bumble Bee bridge), and a non-required CI workflow that builds them and replays those seeds only (#29, #78, PR #129). See [`FUZZING.md`](FUZZING.md). A non-required `Coverage` workflow reports workspace line coverage and fails below the agreed 90% floor (#33, PRs #173 and #175). The flaky Windows loopback test is fixed (#133, PR #138). Load and soak tests for session and event limits are documented in [`TESTING.md`](TESTING.md) (#34, PR #174). |
 | CI | GitHub Actions: rustfmt, clippy (`-D warnings`), tests on Ubuntu and Windows, cargo-audit, cargo-deny (#50), and an `msrv` job that builds with `rust-version` 1.89 (#9, PR #91). All seven are required checks on `main`. A non-required `secret-scan (gitleaks)` job was added (#147). The seven required checks are unchanged. |
-| Docs | README, CONTRIBUTING, DESIGN (safety model, GDPR, phases, open questions), EVENT_SCHEMA, [SIGNING.md](SIGNING.md), [SIEM_MAPPING.md](SIEM_MAPPING.md), [METRICS.md](METRICS.md), [FUZZING.md](FUZZING.md), [PROFILES.md](PROFILES.md), [CONFIG.md](CONFIG.md), [TESTING.md](TESTING.md), [THREAT_MODEL.md](THREAT_MODEL.md) (#36, PR #170), [SECURITY.md](../SECURITY.md) (#38), [RELEASING.md](RELEASING.md), [ADR 0002](adr/0002-event-signing.md), [ADR 0005](adr/0005-decoy-artifacts.md) (proposed), and [ADR 0006](adr/0006-release-signing-provenance.md) (proposed; merged in [PR #149](https://github.com/FluffyHorizon1/chimera/pull/149), not yet implemented). |
-| Packaging | Release workflow (PR #126) builds Linux and Windows binaries, CycloneDX 1.5 SBOMs and `SHA256SUMS`, and uploads them to an existing published release. **v0.1.0** is a GitHub pre-release at `03d40de`; **v0.1.1** is a GitHub pre-release at `ee69731`. The workspace version is `0.2.0`. **v0.2.0** is a GitHub pre-release at `4d0cbca`, with its binaries, SBOMs and `SHA256SUMS`; it contains the Telnet and HTTP decoys only. No container image is published (one is built and tested in CI only, #43). Artefact signing (#45) and automated draft creation (#46) remain open. ADR 0006 (signing and provenance) is proposed ([PR #149](https://github.com/FluffyHorizon1/chimera/pull/149)) and not yet implemented. |
+| Docs | README, CONTRIBUTING, DESIGN (safety model, GDPR, phases, open questions), EVENT_SCHEMA, [SIGNING.md](SIGNING.md), [SIEM_MAPPING.md](SIEM_MAPPING.md), [METRICS.md](METRICS.md), [FUZZING.md](FUZZING.md), [PROFILES.md](PROFILES.md), [CONFIG.md](CONFIG.md), [TESTING.md](TESTING.md), [THREAT_MODEL.md](THREAT_MODEL.md) (#36, PR #170), [SECURITY.md](../SECURITY.md) (#38), [RELEASING.md](RELEASING.md), [ADR 0002](adr/0002-event-signing.md), [ADR 0005](adr/0005-decoy-artifacts.md) (proposed), and [ADR 0006](adr/0006-release-signing-provenance.md) (proposed; the upload job attests build provenance, and acceptance of the ADR is still the owner's call). |
+| Packaging | Release workflow (PR #126) builds Linux and Windows binaries, CycloneDX 1.5 SBOMs and `SHA256SUMS`, and uploads them to an existing published release. **v0.1.0** is a GitHub pre-release at `03d40de`; **v0.1.1** is a GitHub pre-release at `ee69731`. The workspace version is `0.2.0`. **v0.2.0** is a GitHub pre-release at `4d0cbca`, with its binaries, SBOMs and `SHA256SUMS`; it contains the Telnet and HTTP decoys only. No container image is published (one is built and tested in CI only, #43). Keyless build provenance on the owner-approved upload is implemented. Cosign signing of release assets, any long-lived signing key and code-signing certificates remain open (#45) and need the owner's decision. Automated draft creation (#46) remains open. ADR 0006 is proposed ([PR #149](https://github.com/FluffyHorizon1/chimera/pull/149)); accepting it is the owner's call. |
 | SIEM integration | `chimera-ship` sends batches over message type 0x0D within the agreed limits (PR #60). The 0x0D batch format is agreed and strict; unknown header keys are rejected (#10, PR #88). The shipper skips and counts unsigned or malformed-signature production records (#14, PR #87). The SIEM-side handler is on SecureSeaHorse SIEM `main`, off by default, and not in a SIEM release (latest release v5.1.1). The SIEM reserved message type 0x0D (`MSG_DECEPTION`) for Chimera events ([FluffyHorizon1/SecureSeaHorseSIEM#28](https://github.com/FluffyHorizon1/SecureSeaHorseSIEM/issues/28)). |
 
 ## 2. Architecture (target)
@@ -139,8 +139,9 @@ Decoys face hostile traffic on purpose. In addition to the binding rules in DESI
 - **Least privilege.** Run as a dedicated unprivileged user; never as root/Administrator. Use port forwarding for low
   ports. Ship a hardened service unit (no new privileges, read-only system, private temp, restricted address families,
   minimal capabilities) and a non-root, read-only container image.
-- **Sandboxing.** Evaluate OS sandboxing for the sensor process (for example seccomp or Landlock on Linux) once the
-  syscall surface is stable.
+- **Sandboxing.** In-process Landlock is applied on Linux (ADR 0003, #111): the sensor and the shipper confine
+  themselves before the async runtime starts. Seccomp is the systemd unit's `SystemCallFilter`, not an in-process
+  filter. In-process seccomp is not used.
 - **No real credentials.** Decoy personas, banners and any planted credentials are synthetic. Nothing in the repo or a
   decoy profile may be a working credential for any real system.
 - **Egress control.** The sensor makes no outbound connections until the shipper exists, then only to the collector.
@@ -246,8 +247,8 @@ Issues: #25–#28 (label `M3 Observability & config`).
 - Metrics endpoint (loopback by default). **Done (#25, PR #128):** local Prometheus-text `/metrics` for the sensor
   and shipper, off by default, plus periodic logs. See [`METRICS.md`](METRICS.md). Shipper backlog gauges
   (`chimera_ship_backlog_bytes` and `chimera_ship_backlog_files`) are **done (#130, PR #155)**.
-- Health and heartbeat: `GET /healthz` liveness on the metrics endpoint is **done (#27 part 1, PR #167)**. A
-  periodic heartbeat event still needs SIEM agreement, so #27 stays open for that. The sensor-wide `sensor.health`
+- Health and heartbeat: `GET /healthz` and the periodic `sensor.heartbeat` are **done (#27, closed).** The
+  heartbeat was agreed with the SIEM and is on by default every 3600 s (`heartbeat_secs = 0` turns it off). The sensor-wide `sensor.health`
   event is **done (#123, PRs #128 and #131):** agreed with the SIEM (`low`, `deception.sensor.health`, health view
   only), counter set field rev 1, and **on by default** every 300 s (`[health] event_interval_secs`, 60–86400; 0
   turns it off).
@@ -276,17 +277,19 @@ Issues: #29–#34 (label `M4 Testing & fuzzing`).
 Issues: #35–#41 (label `M5 Security review & docs`).
 
 - Threat model (STRIDE) for sensor, spool, shipper and SIEM path. **Done (#36, PR #170):** [`THREAT_MODEL.md`](THREAT_MODEL.md).
-- Internal security review checklist, run before each release candidate. (This is an internal review, not an
-  external audit or certification.)
+- Internal security review checklist, run before each release candidate. **The checklist is merged**
+  ([`SECURITY_REVIEW_CHECKLIST.md`](SECURITY_REVIEW_CHECKLIST.md), #37). It is an internal review, not an
+  external audit or certification.
 - `SECURITY.md` with a private reporting route. **Done (#38, PR #171):** GitHub private vulnerability reporting is
   the only route (Security tab > Report a vulnerability). Supported versions are the latest 0.x pre-release and
   `main`. Private reporting was already enabled (an owner-managed setting; this work did not change repository
   settings).
-- Operator documentation: deployment guide, configuration reference, runbook.
+- Operator documentation: deployment guide, configuration reference, runbook. **Done (#35):**
+  [`OPERATIONS.md`](OPERATIONS.md), [`CONFIG.md`](CONFIG.md) and [`DEPLOYMENT.md`](DEPLOYMENT.md).
 - **Owner decision:** data protection (DPIA, Legitimate Interests Assessment, controller/processor roles, internal
   decoy data, DESIGN Q4 and Q7).
 - **Owner decision:** licence wording (DESIGN Q9).
-- Architecture decision records for major choices.
+- Architecture decision records for major choices. **Done (#41):** [`docs/adr/`](adr/).
 
 ### M6 Packaging & release-ready
 
@@ -296,14 +299,17 @@ Issues: #42–#49 (label `M6 Packaging & release-ready`).
 - Container image: minimal, non-root, read-only root filesystem.
 - Linux packaging with the hardened service unit.
 - SBOM generation and artefact signing. **SBOM done (PR #126):** the release workflow writes a CycloneDX 1.5 SBOM
-  per binary. **Artefact signing remains open (#45).** ADR 0006 (signing and provenance) is proposed (draft [PR #149](https://github.com/FluffyHorizon1/chimera/pull/149)) and not accepted.
+  per binary. The owner-approved upload job attests build provenance for each binary, SBOM and `SHA256SUMS`.
+  **Cosign signing of release assets, any long-lived signing key and code-signing certificates remain open (#45)**
+  and need the owner's decision. ADR 0006 is proposed ([PR #149](https://github.com/FluffyHorizon1/chimera/pull/149));
+  accepting it is the owner's call.
 - Release workflow. **Done for build, SBOM and checksums (PR #126):** [`.github/workflows/release.yml`](../.github/workflows/release.yml)
   runs on a pushed `vX.Y.Z` tag (or `workflow_dispatch` with a tag), builds Linux and Windows `chimera-sensor` and
   `chimera-ship`, writes CycloneDX 1.5 SBOMs and `SHA256SUMS`, and uploads them only to an existing release, after
   the `release` Environment approval. It never creates a release or a tag. See [`RELEASING.md`](RELEASING.md). **Draft creation is not automated and remains open
   (#46).**
-- Changelog and versioning policy (crate semver and schema version). Changelog started in
-  [`CHANGELOG.md`](../CHANGELOG.md); the versioning policy remains open.
+- Changelog and versioning policy (crate semver and schema version). **Done (#47):**
+  [`CHANGELOG.md`](../CHANGELOG.md) and [`VERSIONING.md`](VERSIONING.md).
 - **Owner decision:** first release, publishing channels and any registry or hosting costs. **Done (#48):**
   v0.1.0 was published as a GitHub pre-release at `03d40de`, with binaries, CycloneDX 1.5 SBOMs and `SHA256SUMS`.
   Nothing was published to crates.io or other registries.

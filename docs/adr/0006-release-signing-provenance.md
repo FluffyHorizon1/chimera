@@ -1,6 +1,9 @@
 # ADR 0006: Release signing and provenance
 
-- Status: **proposed** (issue #45). Nothing here is implemented yet.
+- Status: **proposed** (issue #45). Accepting this ADR is the owner's call. The owner-approved upload job in
+  `release.yml` already attests build provenance for each binary, SBOM and `SHA256SUMS`
+  (`actions/attest-build-provenance`). Cosign signing of those release assets and any long-lived signing key are
+  not implemented. This record does not authorise a tag, a release, a signing key or a settings change.
 - Scope: how a Chimera release lets an operator check that its binaries and SBOMs came from this repository's
   release workflow, built from the tagged commit and approved for upload, before they run them on a sensor host.
   Written so it can serve as the SCS template for any repository that ships binaries; app-store publishing (for
