@@ -823,7 +823,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Tap<S> {
         let result = Pin::new(&mut this.inner).poll_write(cx, data);
         if let Poll::Ready(Ok(n)) = &result {
             this.ctx.lock().bytes_out += *n as u64;
-            if !this.reply_noted && matches!(this.gate, Gate::Open) {
+            // A completed write of nothing has not sent the reply, so the slot stays held.
+            if !this.reply_noted && matches!(this.gate, Gate::Open) && *n > 0 {
                 // The first bytes written once the key exchange message is passed on are the key exchange reply.
                 this.reply_noted = true;
                 this.ctx.reply_sent.notify_one();
@@ -1700,6 +1701,8 @@ mod tests {
         Pending,
         /// At most one byte per write.
         OneByte,
+        /// Completes without moving any byte.
+        Zero,
         Fail,
         Panic,
     }
@@ -1734,6 +1737,7 @@ mod tests {
                     let one = data.len().min(1);
                     Pin::new(&mut self.inner).poll_write(cx, &data[..one])
                 }
+                WriteMode::Zero => Poll::Ready(Ok(0)),
                 WriteMode::Fail => Poll::Ready(Err(std::io::Error::new(
                     std::io::ErrorKind::ConnectionReset,
                     "test: the write fails",
@@ -1818,6 +1822,13 @@ mod tests {
         assert!(matches!(
             write_once(&mut tap, b"reply").await,
             Poll::Ready(Err(_))
+        ));
+        assert!(!signalled().await);
+        // A completed write that moves no byte is not the reply either.
+        *mode.lock().unwrap() = WriteMode::Zero;
+        assert!(matches!(
+            write_once(&mut tap, b"reply").await,
+            Poll::Ready(Ok(0))
         ));
         assert!(!signalled().await);
         // Part of it written is enough: the reply exists by then.
