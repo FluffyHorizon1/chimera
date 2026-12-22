@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. Crate semver and how sche
 
 ## Unreleased
 
+### Added
+
+- SSH decoy: a limit on how often one source may start a key exchange, per address and per IPv6 prefix (a /64 by default), with new settings `ssh.handshake_start_burst` (10), `ssh.handshake_starts_per_minute` (15), `ssh.handshake_start_burst_per_prefix` (20), `ssh.handshake_starts_per_minute_per_prefix` (30) and `ssh.handshake_rate_max_tracked` (16384), documented in `docs/CONFIG.md`. A session over the limit ends before its key exchange with the existing `session.end` reason `max_attempts`; event formats are unchanged. Memory for the limit is bounded.
+
 ### Changed
 
 - SSH decoy: a key exchange slot is now given back as soon as the decoy has written its key exchange reply, instead of being held until the key exchange is over or `ssh.handshake_slot_ms` passes (which stays the upper bound, and the session still ends the hold). The session itself goes on under its existing limits. A packet after the key exchange offer that declares more than 16 KiB (larger than any key exchange message the decoy accepts) now ends the session at once as a protocol error, without taking a slot. The same applies to an offer that announces a guessed key exchange packet (`first_kex_packet_follows`) or cannot be read, and to any packet after the offer other than the key exchange message (`SSH_MSG_KEX_ECDH_INIT`). If a slot reaches `ssh.handshake_slot_ms` with no reply written, the session ends on its next read. Other limits, settings, defaults and events are unchanged (`docs/CONFIG.md`).
@@ -31,7 +35,6 @@ given back 1 s after it was granted (was 5 s). Check a custom `[ssh]` configurat
 
 ### Added
 
-- SSH decoy: a limit on how often one source may start a key exchange, per address and per IPv6 prefix (a /64 by default), with new settings `ssh.handshake_start_burst` (10), `ssh.handshake_starts_per_minute` (15), `ssh.handshake_start_burst_per_prefix` (20), `ssh.handshake_starts_per_minute_per_prefix` (30) and `ssh.handshake_rate_max_tracked` (16384), documented in `docs/CONFIG.md`. A session over the limit ends before its key exchange with the existing `session.end` reason `max_attempts`; event formats are unchanged. Memory for the limit is bounded.
 - `bumble-bee-bridge` (lab only): spool retention with `spool.max_total_bytes` (256 MiB) and `spool.max_age_days` (7), which removes expired day files at start and when the day changes, removes the oldest day files first to stay under the total, and counts what it removes. A day file that cannot be removed stays counted, is logged once, and does not block pruning of newer day files. An intake read timeout, `intake.read_timeout_secs` (300), closes and counts idle connections. New day files are owner-only from creation on Windows too, and a symbolic link at a day-file path is refused (`docs/BUMBLE_BEE.md`).
 - Release assets get build provenance: the owner-approved upload job in `release.yml` attests every binary, SBOM and `SHA256SUMS` with `actions/attest-build-provenance` (pinned by commit SHA). Check a download with `gh attestation verify <file> --repo FluffyHorizon1/chimera` (`docs/RELEASING.md`). Earlier releases have no attestations.
 - Windows binaries carry a version resource (product name, file and product version, description, build commit), embedded at build time with the `winresource` build-dependency (MIT; Windows hosts only). Release and draft-artefact builds fail without it, and the `Draft artefacts` workflow checks it.

@@ -142,7 +142,7 @@ shipping-aware retention (`spool.ship_state_dir`), files the shipper has not sen
 | `ssh.handshake_starts_per_minute` | 15 | 1..=60000 | The rate at which one address's key exchange budget refills, per minute (token bucket of `ssh.handshake_start_burst`). |
 | `ssh.handshake_start_burst_per_prefix` | 20 | `ssh.handshake_start_burst`..=10000 | Key exchanges all IPv6 addresses of one `ssh.handshake_ipv6_prefix` prefix (a /64 by default) may start back to back together, on top of each address's own limit. IPv4 sources are limited per address only. |
 | `ssh.handshake_starts_per_minute_per_prefix` | 30 | `ssh.handshake_starts_per_minute`..=60000 | The rate at which one IPv6 prefix's key exchange budget refills, per minute. |
-| `ssh.handshake_rate_max_tracked` | 16384 | 64..=1048576 | Sources whose key exchange budget is tracked, per table (addresses, IPv6 prefixes). When a table is full, the least recently seen source is forgotten and starts afresh if it returns, so memory stays bounded however many sources connect. |
+| `ssh.handshake_rate_max_tracked` | 16384 | 64..=1048576 | Sources whose key exchange budget is tracked, per table (addresses, IPv6 prefixes). When a table is full, the least recently seen source is forgotten and starts afresh if it returns, so memory stays bounded however many sources connect. On a 64-bit build a full table is about 212 bytes per tracked bucket (the map entry and its place in the recency order). Both tables together are about 424 bytes times this setting: about 6.6 MiB at the default 16384, and about 424 MiB when both tables are full at 1048576. |
 
 ### `[metrics]`
 
