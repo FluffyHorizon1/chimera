@@ -79,6 +79,12 @@ health view and never mapped, alerted on, correlated or partially parsed. In ord
   events of the session the sensor dropped for exceeding 64 KiB. The SIEM shows it in detail only when
   non-zero and never uses it to change severity. Strict parse: a JSON integer from 1 to 2^32−1; absent
   means 0; an explicit 0 or any other value fails parse and is not coerced.
+  `reason` is a closed set copied unchanged into `deception.session.end` detail. Accepted values are
+  `client_closed`, `idle_timeout`, `session_timeout`, `max_attempts`, `byte_limit`, `sensor_shutdown`,
+  `io_error`, `protocol_error`, `max_requests`, and the additive value `rate_limited` (#273, agreed in
+  SecureSeaHorseSIEM#55, `9be9011`). `rate_limited` means the SSH decoy ended the session because a per-source
+  or per-prefix key-exchange start rate was reached. `max_attempts` remains the per-session authentication
+  attempt cap. Any other string, including `session.rejected`'s `rate_limit`, is rejected. Severity stays `low`.
 - `sensor.health` (**agreed, counter set field rev 1**; #123, PR #128): each `events_dropped_*` counter that is
   present (`queue_full`, `daily_cap`, `error`, `oversized_unreported`, `budget`). A sensor-health signal, not a
   security one: it updates only the per-sensor health view (lab and production, labelled by `environment`) and

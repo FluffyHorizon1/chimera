@@ -791,12 +791,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tap<S> {
                         );
                     }
                     let decoy = Arc::clone(&this.ctx.decoy);
-                    // A source over its key exchange start rate ends here, before any slot or key exchange work.
+                    // A source over its key exchange start rate ends here, before any slot or key exchange work,
+                    // with `rate_limited` (not the per-session `max_attempts` cap).
                     if let Err(limited) = decoy
                         .handshake_rate
                         .try_start(this.ctx.src.ip, Instant::now())
                     {
-                        this.ctx.lock().end = Some(EndReason::MaxAttempts);
+                        this.ctx.lock().end = Some(EndReason::RateLimited);
                         tracing::debug!(
                             decoy = "ssh",
                             src = %this.ctx.src.ip,
@@ -1749,7 +1750,7 @@ mod tests {
         assert!(conn.task.is_finished(), "the session goes on");
         assert_eq!(started.elapsed(), Duration::ZERO);
         ended(conn.task).await;
-        assert_eq!(rig.ended(), vec![EndReason::MaxAttempts]);
+        assert_eq!(rig.ended(), vec![EndReason::RateLimited]);
         // Still every global slot held, and this source never took one of its own.
         assert_eq!(rig.global_free(), 0);
         assert_eq!(rig.source_free("192.0.2.40"), 2);
@@ -1767,7 +1768,7 @@ mod tests {
         settle().await;
         assert!(early.task.is_finished(), "still over the rate");
         ended(early.task).await;
-        assert_eq!(rig.ended(), vec![EndReason::MaxAttempts]);
+        assert_eq!(rig.ended(), vec![EndReason::RateLimited]);
         assert_eq!(rig.global_free(), 1, "the freed slot was not taken");
         assert_eq!(rig.source_free("192.0.2.40"), 2);
 
@@ -1788,6 +1789,116 @@ mod tests {
         drop(held);
         again.task.abort();
         first.task.abort();
+    }
+
+    /// One address may start `burst` key exchanges; one IPv6 prefix may start `per_prefix`. Refill is one a minute,
+    /// and these tests do not advance the clock, so a used bucket stays empty.
+    fn rate_config(burst: u32, per_prefix: u32) -> SshConfig {
+        SshConfig {
+            handshake_start_burst: burst,
+            handshake_starts_per_minute: 1,
+            handshake_start_burst_per_prefix: per_prefix,
+            handshake_starts_per_minute_per_prefix: 1,
+            ..config(8, 2, SLOT_MS)
+        }
+    }
+
+    /// Identification line and key exchange offer, with the server's banner already read.
+    async fn offered(rig: &Rig, ip: &str) -> Conn {
+        let mut conn = rig.open(ip);
+        conn.client.write_all(&offer()).await.unwrap();
+        let _ = received(&mut conn.client).await;
+        conn
+    }
+
+    /// The client's key exchange message. `true` when the decoy answers (the start was allowed).
+    async fn kex_answered(conn: &mut Conn) -> bool {
+        conn.client.write_all(&kex_message()).await.unwrap();
+        !received(&mut conn.client).await.is_empty()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_key_exchange_over_the_address_rate_ends_rate_limited_without_a_slot() {
+        let mut rig = rig(rate_config(1, 10));
+        let mut first = offered(&rig, "192.0.2.40").await;
+        assert!(
+            kex_answered(&mut first).await,
+            "the first key exchange is allowed"
+        );
+        assert!(!first.task.is_finished());
+        assert!(rig.all_free(&["192.0.2.40"]));
+        let mut second = offered(&rig, "192.0.2.40").await;
+        assert!(
+            !kex_answered(&mut second).await,
+            "the address's next key exchange is answered"
+        );
+        assert!(
+            second.task.is_finished(),
+            "the refused session ends at once"
+        );
+        ended(second.task).await;
+        assert!(rig.all_free(&["192.0.2.40"]), "a refusal takes no slot");
+        let mut other = offered(&rig, "192.0.2.41").await;
+        assert!(
+            kex_answered(&mut other).await,
+            "another address is unaffected"
+        );
+        drop(first.client);
+        drop(other.client);
+        ended(first.task).await;
+        ended(other.task).await;
+        let reasons = rig.ended();
+        assert_eq!(
+            reasons
+                .iter()
+                .filter(|r| **r == EndReason::RateLimited)
+                .count(),
+            1
+        );
+        assert!(reasons.iter().all(|r| *r != EndReason::MaxAttempts));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_key_exchange_over_the_prefix_rate_ends_rate_limited() {
+        let mut rig = rig(rate_config(1, 1));
+        let mut first = offered(&rig, "2001:db8:1:2::1").await;
+        assert!(
+            kex_answered(&mut first).await,
+            "the first address of the prefix is allowed"
+        );
+        assert!(rig.all_free(&["2001:db8:1:2::1"]));
+        let mut second = offered(&rig, "2001:db8:1:2::2").await;
+        assert!(
+            !kex_answered(&mut second).await,
+            "another address of the same prefix is answered"
+        );
+        assert!(
+            second.task.is_finished(),
+            "the refused session ends at once"
+        );
+        ended(second.task).await;
+        assert!(
+            rig.all_free(&["2001:db8:1:2::2"]),
+            "a prefix refusal takes no slot"
+        );
+        let mut other = offered(&rig, "2001:db8:1:3::1").await;
+        assert!(
+            kex_answered(&mut other).await,
+            "a neighbouring prefix is unaffected"
+        );
+        drop(first.client);
+        drop(other.client);
+        ended(first.task).await;
+        ended(other.task).await;
+        let reasons = rig.ended();
+        assert_eq!(
+            reasons
+                .iter()
+                .filter(|r| **r == EndReason::RateLimited)
+                .count(),
+            1
+        );
+        assert!(reasons.iter().all(|r| *r != EndReason::MaxAttempts));
     }
 
     /// How [`TestStream`] treats writes.

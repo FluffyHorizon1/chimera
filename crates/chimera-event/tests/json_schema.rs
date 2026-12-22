@@ -207,6 +207,25 @@ fn built_events() -> Vec<Event> {
             events_dropped: 0,
         }),
         EventBody::SessionEnd(SessionEnd {
+            reason: EndReason::RateLimited,
+            duration_ms: 1,
+            bytes_in: 0,
+            bytes_out: 0,
+            auth_attempts: 0,
+            raw_input: RawCapture {
+                b64: String::new(),
+                captured_bytes: 0,
+                total_bytes: 0,
+                sha256: String::new(),
+                hmac_sha256: None,
+                key_id: None,
+            },
+            telnet: None,
+            http: None,
+            ssh: None,
+            events_dropped_oversized: None,
+        }),
+        EventBody::SessionEnd(SessionEnd {
             reason: EndReason::MaxRequests,
             duration_ms: 10,
             bytes_in: 5,
@@ -508,6 +527,38 @@ fn schema_rejects_what_the_encoding_forbids() {
         mutate(&mut v);
         assert!(validator.check(&v).is_err(), "schema should reject: {name}");
     }
+}
+
+/// #273, the wire string agreed in SecureSeaHorseSIEM#55 (`9be9011`): `rate_limited`, not `rate_limit`.
+#[test]
+fn session_end_reason_rate_limited_validates() {
+    let validator = Validator::new();
+    let mut value = session_end_example();
+    value["data"]["reason"] = json!("rate_limited");
+    validator
+        .check(&value)
+        .unwrap_or_else(|e| panic!("rate_limited does not validate: {e}"));
+    let line = serde_json::to_string(&value).unwrap();
+    let event = Event::from_json(&line).unwrap_or_else(|e| panic!("rate_limited: {e}"));
+    let EventBody::SessionEnd(end) = &event.body else {
+        panic!("session.end");
+    };
+    assert_eq!(end.reason, EndReason::RateLimited);
+    assert_eq!(
+        serde_json::to_value(EndReason::RateLimited).unwrap(),
+        json!("rate_limited")
+    );
+    let back = serde_json::to_value(&event).unwrap();
+    validator.check(&back).unwrap();
+
+    // session.rejected's reason is a different string and is not a session.end reason.
+    value["data"]["reason"] = json!("rate_limit");
+    assert!(
+        validator.check(&value).is_err(),
+        "rate_limit must not validate"
+    );
+    let rejected = serde_json::to_string(&value).unwrap();
+    assert!(Event::from_json(&rejected).is_err());
 }
 
 fn session_end_example() -> Value {

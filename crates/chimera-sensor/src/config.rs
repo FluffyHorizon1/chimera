@@ -686,7 +686,7 @@ pub struct SshConfig {
     /// per-prefix key exchange rate, 32..=128.
     pub handshake_ipv6_prefix: u8,
     /// Key exchanges one address (IPv4, or a whole IPv6 address) may start back to back, 1..=10000. A session over the
-    /// limit ends before its key exchange ([`crate::handshake_rate`]).
+    /// limit ends before its key exchange with `session.end` reason `rate_limited` ([`crate::handshake_rate`]).
     pub handshake_start_burst: u32,
     /// The rate, per minute, at which one address may start key exchanges once its burst is used, 1..=60000.
     pub handshake_starts_per_minute: u32,
