@@ -1191,6 +1191,10 @@ pub enum EndReason {
     ProtocolError,
     /// The per-connection request limit was reached (HTTP keep-alive).
     MaxRequests,
+    /// The per-source or per-prefix SSH key-exchange start rate was reached (#273, SecureSeaHorseSIEM#55).
+    /// Distinct from `max_attempts` (the per-session authentication attempt cap) and from `session.rejected`'s
+    /// `rate_limit` (a connection opened too fast to be accepted).
+    RateLimited,
 }
 
 /// A bounded prefix of the raw bytes the peer sent, protocol framing included.
