@@ -6,7 +6,8 @@ All notable changes to this project are recorded here. Crate semver and how sche
 
 ### Added
 
-- SSH decoy: a limit on how often one source may start a key exchange, per address and per IPv6 prefix (a /64 by default), with new settings `ssh.handshake_start_burst` (10), `ssh.handshake_starts_per_minute` (15), `ssh.handshake_start_burst_per_prefix` (20), `ssh.handshake_starts_per_minute_per_prefix` (30) and `ssh.handshake_rate_max_tracked` (16384), documented in `docs/CONFIG.md`. A session over the limit ends before its key exchange with the existing `session.end` reason `max_attempts`; event formats are unchanged. The `handshake_rate_max_tracked` ceiling dropped from 1048576 to 131072, and a configuration above 131072 is refused at validation.
+- SSH decoy: a limit on how often one source may start a key exchange, per address and per IPv6 prefix (a /64 by default), with new settings `ssh.handshake_start_burst` (10), `ssh.handshake_starts_per_minute` (15), `ssh.handshake_start_burst_per_prefix` (20), `ssh.handshake_starts_per_minute_per_prefix` (30) and `ssh.handshake_rate_max_tracked` (16384), documented in `docs/CONFIG.md`. A session over the limit ends before its key exchange with `session.end` reason `rate_limited` (#273). The `handshake_rate_max_tracked` ceiling dropped from 1048576 to 131072, and a configuration above 131072 is refused at validation.
+- `session.end` reason `rate_limited` (#273, agreed with the SIEM in SecureSeaHorseSIEM#55, `9be9011`): an additive `chimera.event/1` value. The SSH decoy emits it when a per-source or per-prefix key-exchange start rate ends a session before the key exchange. `max_attempts` stays the per-session authentication attempt cap. Existing reason values are unchanged.
 
 ### Changed
 

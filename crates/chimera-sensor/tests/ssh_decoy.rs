@@ -1269,7 +1269,7 @@ async fn bursts_of_key_exchanges_from_two_addresses_are_cut_while_others_log_in(
             EventBody::SessionEnd(end) => Some(end),
             _ => None,
         })
-        .filter(|end| end.reason == EndReason::MaxAttempts && end.auth_attempts == 0)
+        .filter(|end| end.reason == EndReason::RateLimited && end.auth_attempts == 0)
         .count();
     assert_eq!(refused, 2 * (12 - 6));
 }

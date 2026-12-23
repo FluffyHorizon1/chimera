@@ -385,7 +385,7 @@ raises the alert for the attempt (SecureSeaHorseSIEM#28).
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `reason` | string | `client_closed` (the client closed, or asked to), `idle_timeout`, `session_timeout`, `max_attempts`, `byte_limit`, `sensor_shutdown`, `io_error`, `protocol_error` (not parseable as the decoy's protocol, or using framing the decoy does not support, such as chunked HTTP bodies) or `max_requests` |
+| `reason` | string | `client_closed` (the client closed, or asked to), `idle_timeout`, `session_timeout`, `max_attempts`, `byte_limit`, `sensor_shutdown`, `io_error`, `protocol_error` (not parseable as the decoy's protocol, or using framing the decoy does not support, such as chunked HTTP bodies), `max_requests` or `rate_limited` (additive, #273, agreed in SecureSeaHorseSIEM#55: the SSH decoy ended the session because a per-source or per-prefix key-exchange start rate was reached). `rate_limited` is not `max_attempts` (the per-session authentication attempt cap) and not `session.rejected`'s `rate_limit`. Existing values are unchanged. |
 | `duration_ms` | integer | Session length |
 | `bytes_in`, `bytes_out` | integer | Bytes received and sent |
 | `auth_attempts` | integer | Attempts recorded in the session |
@@ -505,6 +505,9 @@ in the sensor's state directory) and takes part in SSH authentication, where eve
 - both are captured exactly like the other decoys' passwords (same mode, same key and `key_id`, over the exact bytes
   received), so cross-decoy reuse and the suppression list work unchanged; `attempt` counts both together, up to
   `ssh.max_attempts` (1–10, default 3), then the session ends with `max_attempts`;
+- a session the decoy refuses because that source's key-exchange start rate is used up (per address, or per IPv6
+  prefix) ends before the key exchange with `rate_limited` (#273, agreed in SecureSeaHorseSIEM#55), with no
+  `auth.attempt`;
 - "publickey" offers are counted in `session.end` `ssh.publickey_offers`, with up to 8 key fingerprints (rev 2);
 - `session.end` `raw_input` is always empty for SSH (`captured_bytes` 0, no hash; `total_bytes` counts the bytes
   received): the stream is encrypted and, decrypted, carries passwords.

@@ -13,7 +13,8 @@
 //!   IPv4 sources are counted per address only.
 //!
 //! A key exchange is allowed only if both buckets hold a token, and then takes one from each, so a refusal by one
-//! limit never uses up the other. A refused session ends before its key exchange.
+//! limit never uses up the other. A refused session ends before its key exchange, with `session.end` reason
+//! `rate_limited` ([`chimera_event::EndReason::RateLimited`]).
 //!
 //! Memory is bounded: each of the two tables holds at most `ssh.handshake_rate_max_tracked` buckets. When a new
 //! source needs room, the least recently seen bucket is forgotten (that source starts afresh with a full bucket if it

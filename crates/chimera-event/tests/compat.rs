@@ -328,6 +328,17 @@ fn cases() -> Vec<(&'static str, Event)> {
     bodies.push(EventBody::SensorHeartbeat(SensorHeartbeat {
         interval_secs: 300,
     }));
+    // #273 (agreed, SecureSeaHorseSIEM#55): additive session.end reason. Appended so earlier records keep their
+    // event_id, seq and bytes. The SSH decoy emits this when a key-exchange start rate ends the session.
+    bodies.push(EventBody::SessionEnd(SessionEnd {
+        ssh: Some(SshSummary {
+            kexinit_bytes: std::num::NonZeroU32::new(512).unwrap(),
+            publickey_offers: None,
+            publickey_sha256: None,
+            publickey_sha256_truncated: false,
+        }),
+        ..session_end(EndReason::RateLimited, false)
+    }));
 
     let ts = parse_rfc3339("2026-11-28T18:45:26.014Z").unwrap();
     let session = Uuid::parse_str("01a22379-f95c-710a-8918-45bbf10579c0").unwrap();
