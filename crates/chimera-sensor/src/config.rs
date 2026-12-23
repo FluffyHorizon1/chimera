@@ -696,8 +696,8 @@ pub struct SshConfig {
     /// The rate, per minute, at which one IPv6 prefix may start key exchanges once its burst is used,
     /// `handshake_starts_per_minute`..=60000.
     pub handshake_starts_per_minute_per_prefix: u32,
-    /// Sources tracked for the key exchange rate, per table (addresses, IPv6 prefixes), 64..=1048576. When a table is
-    /// full, the least recently seen source is forgotten.
+    /// Sources tracked for the key exchange rate, per table (addresses, IPv6 prefixes), 64..=131072. When a table is
+    /// full, the least recently seen source is forgotten. 131072 keeps both full tables under 64 MiB.
     pub handshake_rate_max_tracked: usize,
 }
 
@@ -820,8 +820,8 @@ impl SshConfig {
             "ssh.handshake_starts_per_minute_per_prefix must be ssh.handshake_starts_per_minute..=60000"
         );
         ensure!(
-            (64..=1_048_576).contains(&self.handshake_rate_max_tracked),
-            "ssh.handshake_rate_max_tracked must be 64..=1048576"
+            (64..=131_072).contains(&self.handshake_rate_max_tracked),
+            "ssh.handshake_rate_max_tracked must be 64..=131072"
         );
         let version = self.server_version();
         // RFC 4253 section 4.2: `SSH-2.0-softwareversion SP comments`, at most 255 bytes with CR LF; the software
