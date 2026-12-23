@@ -55,6 +55,8 @@ jobs:
     name: check tag
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
     steps:
@@ -88,18 +90,24 @@ jobs:
     defaults:
       run:
         shell: bash
+    permissions:
+      contents: read
     steps:
-      - name: Check out the calling workflow's commit (draft build)
-        if: needs.resolve.outputs.tag == ''
+      # No `ref:` on actions/checkout. A caller-supplied ref here is an untrusted checkout, and the cargo steps
+      # that follow it are then a default-branch cache poisoning path for workflow_dispatch. The caller's own
+      # commit (a pull request dry run, a push to main, or a tag push) is already the workflow SHA. A release
+      # tag, validated above, is fetched by name afterwards.
+      - name: Check out the calling workflow's commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Check out the release tag
         if: needs.resolve.outputs.tag != ''
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: refs/tags/${{ needs.resolve.outputs.tag }}
-          persist-credentials: false
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          git fetch --depth 1 origin "tag ${TAG}"
+          git checkout --detach "tags/${TAG}"
       - name: Build release binaries
         env:
           # The commit shown by `--version` (#42). Only exported when the caller gives one; otherwise the build reads it from git.
@@ -146,18 +154,20 @@ jobs:
     needs: resolve
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    permissions:
+      contents: read
     steps:
-      - name: Check out the calling workflow's commit (draft build)
-        if: needs.resolve.outputs.tag == ''
+      - name: Check out the calling workflow's commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Check out the release tag
         if: needs.resolve.outputs.tag != ''
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: refs/tags/${{ needs.resolve.outputs.tag }}
-          persist-credentials: false
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          git fetch --depth 1 origin "tag ${TAG}"
+          git checkout --detach "tags/${TAG}"
       - name: Install cargo-cyclonedx
         run: cargo install cargo-cyclonedx --version "$CARGO_CYCLONEDX_VERSION" --locked
       - name: Generate CycloneDX SBOMs (one per binary and target)
