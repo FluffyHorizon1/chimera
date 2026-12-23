@@ -1146,6 +1146,11 @@ fn handshake_settings_are_validated() {
         ),
         (2, 6, 2, 6, 64)
     );
+    let ceiling = parse("handshake_rate_max_tracked = 131072\n")
+        .unwrap()
+        .ssh
+        .unwrap();
+    assert_eq!(ceiling.handshake_rate_max_tracked, 131_072);
     let ok = parse(
         "handshake_slots = 16\nhandshake_slots_per_source = 1\nhandshake_slot_ms = 500\n\
          handshake_ipv6_prefix = 56\n",
