@@ -43,6 +43,7 @@ use uuid::Uuid;
 use crate::admission::Admission;
 use crate::capture::{self, PasswordPolicy};
 use crate::config::SshConfig;
+use crate::handshake_rate::HandshakeRate;
 use crate::server::{self, Common, Decoy, io_end_reason, stopped};
 use crate::sink::EventSink;
 
@@ -399,6 +400,8 @@ pub struct SshDecoy {
     handshake_slots: Arc<Semaphore>,
     /// Per-source semaphores, keyed by [`handshake_source`].
     source_slots: Mutex<HashMap<IpAddr, Arc<Semaphore>>>,
+    /// How often each address and IPv6 prefix may start a key exchange.
+    handshake_rate: HandshakeRate,
 }
 
 impl SshDecoy {
@@ -427,6 +430,7 @@ impl SshDecoy {
         let key = crate::ssh_host_key::ephemeral().expect("generating an SSH host key");
         let russh = Arc::new(russh_config(&config, key));
         let handshake_slots = Arc::new(Semaphore::new(config.handshake_slots));
+        let handshake_rate = HandshakeRate::from_config(&config);
         Self {
             config,
             policy,
@@ -434,6 +438,7 @@ impl SshDecoy {
             common,
             handshake_slots,
             source_slots: Mutex::new(HashMap::new()),
+            handshake_rate,
         }
     }
 
@@ -786,6 +791,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tap<S> {
                         );
                     }
                     let decoy = Arc::clone(&this.ctx.decoy);
+                    // A source over its key exchange start rate ends here, before any slot or key exchange work.
+                    if let Err(limited) = decoy
+                        .handshake_rate
+                        .try_start(this.ctx.src.ip, Instant::now())
+                    {
+                        this.ctx.lock().end = Some(EndReason::MaxAttempts);
+                        tracing::debug!(
+                            decoy = "ssh",
+                            src = %this.ctx.src.ip,
+                            session_id = %this.ctx.id,
+                            ?limited,
+                            "ssh: key exchange start rate reached"
+                        );
+                        return Poll::Ready(Err(std::io::Error::other(
+                            "key exchange start rate reached",
+                        )));
+                    }
                     this.gate = Gate::Waiting(decoy.acquire_handshake_slot(this.ctx.src.ip));
                 }
                 if let Gate::Waiting(wait) = &mut this.gate {
@@ -1691,6 +1713,81 @@ mod tests {
         assert!(received(&mut conn.client).await.is_empty());
         drop(held);
         assert!(rig.all_free(&["192.0.2.33"]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_over_rate_session_ends_at_once_without_a_slot_while_every_global_slot_is_held() {
+        let mut cfg = config(8, 2, SLOT_MS);
+        // One start, then the next is over the rate. The per-prefix burst stays above it.
+        cfg.handshake_start_burst = 1;
+        let mut rig = rig(cfg);
+        // Spend that one start while slots are free, through a real key exchange.
+        let mut first = rig.open("192.0.2.40");
+        first.client.write_all(&offer()).await.unwrap();
+        let _ = received(&mut first.client).await;
+        first.client.write_all(&kex_message()).await.unwrap();
+        assert!(
+            !received(&mut first.client).await.is_empty(),
+            "the allowed start gets a reply"
+        );
+        assert!(rig.all_free(&["192.0.2.40"]));
+
+        // Every global slot is held by other sources. A session that asked for one would wait.
+        let mut held = Vec::new();
+        for n in 1..=8 {
+            held.push(rig.take(&format!("192.0.2.{n}")).await);
+        }
+        assert_eq!(rig.global_free(), 0);
+        assert_eq!(rig.source_free("192.0.2.40"), 2);
+
+        let started = Instant::now();
+        let mut conn = rig.open("192.0.2.40");
+        conn.client.write_all(&offer()).await.unwrap();
+        let _ = received(&mut conn.client).await;
+        conn.client.write_all(&kex_message()).await.unwrap();
+        settle().await;
+        assert!(conn.task.is_finished(), "the session goes on");
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        ended(conn.task).await;
+        assert_eq!(rig.ended(), vec![EndReason::MaxAttempts]);
+        // Still every global slot held, and this source never took one of its own.
+        assert_eq!(rig.global_free(), 0);
+        assert_eq!(rig.source_free("192.0.2.40"), 2);
+        assert!(received(&mut conn.client).await.is_empty());
+
+        // The default refill is 15 tokens a minute, so one token takes 4 s. A moment early it is
+        // still refused, even after a slot is free.
+        tokio::time::advance(Duration::from_millis(3999)).await;
+        drop(held.pop());
+        assert_eq!(rig.global_free(), 1);
+        let mut early = rig.open("192.0.2.40");
+        early.client.write_all(&offer()).await.unwrap();
+        let _ = received(&mut early.client).await;
+        early.client.write_all(&kex_message()).await.unwrap();
+        settle().await;
+        assert!(early.task.is_finished(), "still over the rate");
+        ended(early.task).await;
+        assert_eq!(rig.ended(), vec![EndReason::MaxAttempts]);
+        assert_eq!(rig.global_free(), 1, "the freed slot was not taken");
+        assert_eq!(rig.source_free("192.0.2.40"), 2);
+
+        // The token is back, and the free slot lets the next handshake in. The reply gives the slot back.
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let resumed = Instant::now();
+        let mut again = rig.open("192.0.2.40");
+        again.client.write_all(&offer()).await.unwrap();
+        let _ = received(&mut again.client).await;
+        again.client.write_all(&kex_message()).await.unwrap();
+        assert!(
+            !received(&mut again.client).await.is_empty(),
+            "admission resumes after the refill"
+        );
+        assert_eq!(resumed.elapsed(), Duration::ZERO);
+        assert_eq!(rig.global_free(), 1);
+        assert_eq!(rig.source_free("192.0.2.40"), 2);
+        drop(held);
+        again.task.abort();
+        first.task.abort();
     }
 
     /// How [`TestStream`] treats writes.

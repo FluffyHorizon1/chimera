@@ -162,6 +162,13 @@ failure_delay_ms = 500
 # handshake_slots_per_source = 2
 # handshake_slot_ms = 1000
 # handshake_ipv6_prefix = 64
+# How often a source may start a key exchange: back to back, then per minute, per address and per IPv6 prefix
+# (handshake_ipv6_prefix bits); sources tracked per table. Over the limit, a session ends before its key exchange.
+# handshake_start_burst = 10
+# handshake_starts_per_minute = 15
+# handshake_start_burst_per_prefix = 20
+# handshake_starts_per_minute_per_prefix = 30
+# handshake_rate_max_tracked = 16384   # 64..=131072; both full tables are about 53 MiB at the ceiling
 
 # Local runtime metrics (#25, docs/METRICS.md). Off by default. Counters only: no event content or addresses.
 [metrics]

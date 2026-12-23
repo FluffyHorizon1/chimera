@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. Crate semver and how sche
 
 ## Unreleased
 
+### Added
+
+- SSH decoy: a limit on how often one source may start a key exchange, per address and per IPv6 prefix (a /64 by default), with new settings `ssh.handshake_start_burst` (10), `ssh.handshake_starts_per_minute` (15), `ssh.handshake_start_burst_per_prefix` (20), `ssh.handshake_starts_per_minute_per_prefix` (30) and `ssh.handshake_rate_max_tracked` (16384), documented in `docs/CONFIG.md`. A session over the limit ends before its key exchange with the existing `session.end` reason `max_attempts`; event formats are unchanged. The `handshake_rate_max_tracked` ceiling dropped from 1048576 to 131072, and a configuration above 131072 is refused at validation.
+
 ### Changed
 
 - SSH decoy: a key exchange slot is now given back as soon as the decoy has written its key exchange reply, instead of being held until the key exchange is over or `ssh.handshake_slot_ms` passes (which stays the upper bound, and the session still ends the hold). The session itself goes on under its existing limits. A packet after the key exchange offer that declares more than 16 KiB (larger than any key exchange message the decoy accepts) now ends the session at once as a protocol error, without taking a slot. The same applies to an offer that announces a guessed key exchange packet (`first_kex_packet_follows`) or cannot be read, and to any packet after the offer other than the key exchange message (`SSH_MSG_KEX_ECDH_INIT`). If a slot reaches `ssh.handshake_slot_ms` with no reply written, the session ends on its next read. Other limits, settings, defaults and events are unchanged (`docs/CONFIG.md`).
