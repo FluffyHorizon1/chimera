@@ -1754,8 +1754,39 @@ mod tests {
         assert_eq!(rig.global_free(), 0);
         assert_eq!(rig.source_free("192.0.2.40"), 2);
         assert!(received(&mut conn.client).await.is_empty());
+
+        // The default refill is 15 tokens a minute, so one token takes 4 s. A moment early it is
+        // still refused, even after a slot is free.
+        tokio::time::advance(Duration::from_millis(3999)).await;
+        drop(held.pop());
+        assert_eq!(rig.global_free(), 1);
+        let mut early = rig.open("192.0.2.40");
+        early.client.write_all(&offer()).await.unwrap();
+        let _ = received(&mut early.client).await;
+        early.client.write_all(&kex_message()).await.unwrap();
+        settle().await;
+        assert!(early.task.is_finished(), "still over the rate");
+        ended(early.task).await;
+        assert_eq!(rig.ended(), vec![EndReason::MaxAttempts]);
+        assert_eq!(rig.global_free(), 1, "the freed slot was not taken");
+        assert_eq!(rig.source_free("192.0.2.40"), 2);
+
+        // The token is back, and the free slot lets the next handshake in. The reply gives the slot back.
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let resumed = Instant::now();
+        let mut again = rig.open("192.0.2.40");
+        again.client.write_all(&offer()).await.unwrap();
+        let _ = received(&mut again.client).await;
+        again.client.write_all(&kex_message()).await.unwrap();
+        assert!(
+            !received(&mut again.client).await.is_empty(),
+            "admission resumes after the refill"
+        );
+        assert_eq!(resumed.elapsed(), Duration::ZERO);
+        assert_eq!(rig.global_free(), 1);
+        assert_eq!(rig.source_free("192.0.2.40"), 2);
         drop(held);
-        assert!(rig.all_free(&["192.0.2.40"]));
+        again.task.abort();
         first.task.abort();
     }
 

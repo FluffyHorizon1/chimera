@@ -1180,7 +1180,7 @@ fn handshake_settings_are_validated() {
         "handshake_starts_per_minute = 40\nhandshake_starts_per_minute_per_prefix = 39\n",
         "handshake_starts_per_minute_per_prefix = 60001\n",
         "handshake_rate_max_tracked = 63\n",
-        "handshake_rate_max_tracked = 1048577\n",
+        "handshake_rate_max_tracked = 131073\n",
     ] {
         assert!(parse(bad).is_err(), "{bad}");
     }
