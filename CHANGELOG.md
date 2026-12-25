@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. Crate semver and how sche
 
 ## Unreleased
 
+### Changed
+
+- SSH decoy: a key exchange slot is now given back as soon as the decoy has written its key exchange reply, instead of being held until the key exchange is over or `ssh.handshake_slot_ms` passes (which stays the upper bound, and the session still ends the hold). The session itself goes on under its existing limits. A packet after the key exchange offer that declares more than 16 KiB (larger than any key exchange message the decoy accepts) now ends the session at once as a protocol error, without taking a slot. The same applies to an offer that announces a guessed key exchange packet (`first_kex_packet_follows`) or cannot be read, and to any packet after the offer other than the key exchange message (`SSH_MSG_KEX_ECDH_INIT`). If a slot reaches `ssh.handshake_slot_ms` with no reply written, the session ends on its next read. Other limits, settings, defaults and events are unchanged (`docs/CONFIG.md`).
+
 ## 0.2.1 — pre-release (not yet tagged)
 
 The workspace crate version is `0.2.1`. The tag and the release are created separately, and only on the owner's
