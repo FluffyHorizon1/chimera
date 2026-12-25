@@ -30,14 +30,6 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
-  # Windows builds must embed the version resource (tools/build-version.rs); a missing resource compiler fails.
-  CHIMERA_REQUIRE_VERSION_RESOURCE: "1"
-  # Pinned and installed with --locked; bump deliberately.
-  CARGO_CYCLONEDX_VERSION: 0.5.10
-
 # Third-party actions are pinned to full commit SHAs (the release tag is in the comment); update them deliberately.
 # No build cache is used here, so a release is always built from a clean tree.
 jobs:
@@ -78,83 +70,23 @@ jobs:
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
-  build:
-    name: build (${{ matrix.target }})
+  # The build and SBOM steps are the shared build-artefacts.yml, the same recipe the draft-artefacts workflow runs (#46).
+  artefacts:
+    name: build assets
     needs: resolve
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            ext: ""
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-            ext: .exe
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: refs/tags/${{ needs.resolve.outputs.tag }}
-          persist-credentials: false
-      - name: Build release binaries
-        run: cargo build --release --locked --target "${{ matrix.target }}" -p chimera-sensor -p chimera-ship
-      - name: Stage assets
-        env:
-          TAG: ${{ needs.resolve.outputs.tag }}
-          TARGET: ${{ matrix.target }}
-          EXT: ${{ matrix.ext }}
-        run: |
-          mkdir -p dist
-          for bin in chimera-sensor chimera-ship; do
-            cp "target/$TARGET/release/$bin$EXT" "dist/$bin-$TAG-$TARGET$EXT"
-          done
-          ls -l dist
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: bin-${{ matrix.target }}
-          path: dist/
-          if-no-files-found: error
-          retention-days: 7
-
-  sbom:
-    name: sbom
-    needs: resolve
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: refs/tags/${{ needs.resolve.outputs.tag }}
-          persist-credentials: false
-      - name: Install cargo-cyclonedx
-        run: cargo install cargo-cyclonedx --version "$CARGO_CYCLONEDX_VERSION" --locked
-      - name: Generate CycloneDX SBOMs (one per binary and target)
-        env:
-          TAG: ${{ needs.resolve.outputs.tag }}
-        run: |
-          mkdir -p dist
-          for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
-            cargo cyclonedx --format json --spec-version 1.5 --describe binaries --target "$target" --target-in-filename
-            for bin in chimera-sensor chimera-ship; do
-              mv "crates/$bin/${bin}_bin_${target}.cdx.json" "dist/$bin-$TAG-$target.cdx.json"
-            done
-          done
-          ls -l dist
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: sbom
-          path: dist/
-          if-no-files-found: error
-          retention-days: 7
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-artefacts.yml
+    with:
+      tag: ${{ needs.resolve.outputs.tag }}
+      label: ${{ needs.resolve.outputs.tag }}
+      binaries-name: bin
+      sbom-name: sbom
+      retention-days: 7
 
   upload:
     name: upload assets
-    needs: [resolve, build, sbom]
+    needs: [resolve, artefacts]
     if: needs.resolve.outputs.release-exists == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
