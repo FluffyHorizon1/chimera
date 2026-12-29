@@ -446,28 +446,30 @@ pub const KEX_ALGORITHMS: &[kex::Name] = &[
 ];
 
 fn russh_config(config: &SshConfig, key: PrivateKey) -> russh::server::Config {
-    russh::server::Config {
-        preferred: russh::Preferred {
-            kex: std::borrow::Cow::Borrowed(KEX_ALGORITHMS),
-            ..russh::Preferred::DEFAULT
-        },
-        server_id: russh::SshId::Standard(config.server_version().into()),
-        methods: MethodSet::from(
-            &[
-                MethodKind::Password,
-                MethodKind::KeyboardInteractive,
-                MethodKind::PublicKey,
-            ][..],
-        ),
-        auth_rejection_time: config.failure_delay(),
-        // The first "none" request only asks which methods exist.
-        auth_rejection_time_initial: Some(Duration::ZERO),
-        keys: vec![key],
-        max_auth_attempts: MAX_AUTH_REQUESTS,
-        inactivity_timeout: Some(config.idle_timeout()),
-        nodelay: true,
-        ..Default::default()
-    }
+    // russh 0.67 marks `server::Config` `#[non_exhaustive]`, so it is built from `Default` and then
+    // filled in. That keeps the library defaults this decoy relies on, including `max_channels`
+    // (1024) and the refusal of a rekey before authentication.
+    let mut server = russh::server::Config::default();
+    server.preferred = russh::Preferred {
+        kex: std::borrow::Cow::Borrowed(KEX_ALGORITHMS),
+        ..russh::Preferred::DEFAULT
+    };
+    server.server_id = russh::SshId::Standard(config.server_version().into());
+    server.methods = MethodSet::from(
+        &[
+            MethodKind::Password,
+            MethodKind::KeyboardInteractive,
+            MethodKind::PublicKey,
+        ][..],
+    );
+    server.auth_rejection_time = config.failure_delay();
+    // The first "none" request only asks which methods exist.
+    server.auth_rejection_time_initial = Some(Duration::ZERO);
+    server.keys = vec![key];
+    server.max_auth_attempts = MAX_AUTH_REQUESTS;
+    server.inactivity_timeout = Some(config.idle_timeout());
+    server.nodelay = true;
+    server
 }
 
 impl Decoy for SshDecoy {
