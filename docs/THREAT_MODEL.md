@@ -125,7 +125,7 @@ issue tracker or a documented reason.
   confinement (3.6), per-sensor keys and revocation (3.3), and not reusing a revoked key.
 - **Source address trust:** events record the TCP peer address; spoofing of established TCP sessions is outside the
   decoy's control.
-- **Release signing and provenance (ADR 0006)** is proposed, and release assets are not yet signed. The draft-artefacts workflow is signed keylessly on `main` (#45, build-only), but `release.yml` stays unsigned until the ADR is accepted by the owner.
+- **Release signing and provenance (ADR 0006)** is proposed, and release assets are not yet signed. The draft-artefacts workflow (#46) is signed keylessly on `main` (#45, build-only, never published), but `release.yml` stays unsigned (it carries build provenance only) until the ADR is accepted by the owner.
 - **Landlock limits:** its network rules are per TCP port, not per address, and cover TCP only. A host name in the shipper's `siem.host` also opens TCP port 53 on any address (use the IP address to avoid it), and UDP is not covered, so the host firewall remains the egress control ([DEPLOYMENT.md](DEPLOYMENT.md#in-process-landlock-confinement-111)).
 - **Published container ports:** a container port published on every host interface is internet exposure, and Docker's own forwarding rules bypass host firewalls such as ufw. The documented example publishes on the loopback only; anything wider needs the #49 decision.
 - **Windows confinement:** Landlock is Linux only. On Windows the supported confinement is the service account and file permissions; there is no in-process sandbox yet.
