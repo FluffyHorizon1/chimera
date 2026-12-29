@@ -552,10 +552,11 @@ async fn confirmed_unconfirmed_and_duplicate_batches_keep_batch_seq_gap_free() {
     siem.state.behaviour.lock().unwrap().silent_after_batch = 1;
     let work = tempfile::tempdir().unwrap();
     let spool = work.path().join("spool");
+    let state_dir = work.path().join("state");
     let lines: Vec<String> = (0..70).map(event_line).collect();
     append(&spool, DAY1, &lines);
 
-    let mut config = siem.config(&pki, spool.clone(), work.path().join("state"));
+    let mut config = siem.config(&pki, spool.clone(), state_dir.clone());
     config.ship.ack_timeout_secs = 1;
     let run = start(config);
     let want: HashSet<String> = event_ids(&lines).into_iter().collect();
@@ -565,6 +566,16 @@ async fn confirmed_unconfirmed_and_duplicate_batches_keep_batch_seq_gap_free() {
                 .into_iter()
                 .collect::<HashSet<_>>()
                 == want
+        })
+        .await
+    );
+    // Wait for the shipper's own commit, not the mock's receipt: the mock records a batch when it reads it, before
+    // the shipper has its confirmation and has saved next_batch_seq. Stopping in that window leaves the last batch
+    // uncommitted by design (it is resent on the next start), which is not what this test checks (#281).
+    // 70 records: batches of 32, 32 and 6, so the committed cursor is next_batch_seq == 3.
+    assert!(
+        wait_until(10, || {
+            state::load(&state_dir).is_ok_and(|s| s.next_batch_seq == 3)
         })
         .await
     );
@@ -602,7 +613,7 @@ async fn confirmed_unconfirmed_and_duplicate_batches_keep_batch_seq_gap_free() {
     let distinct: Vec<String> = by_seq.values().flatten().cloned().collect();
     assert_eq!(event_ids(&distinct).len(), lines.len());
     // The committed cursor matches the last distinct batch_seq.
-    let committed = state::load(&work.path().join("state")).unwrap();
+    let committed = state::load(&state_dir).unwrap();
     assert_eq!(committed.next_batch_seq, *seqs.last().unwrap() + 1);
 }
 
