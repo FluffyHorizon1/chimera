@@ -12,7 +12,7 @@ request (checklist item 3.2 in [SECURITY_REVIEW_CHECKLIST.md](../SECURITY_REVIEW
 
 | Crate | Used by | For | Note |
 | --- | --- | --- | --- |
-| `russh` 0.65.4 | `chimera-sensor` | The SSH decoy's transport (server side only) | [russh.md](russh.md) |
+| `russh` 0.67.1 | `chimera-sensor` | The SSH decoy's transport (server side only) | [russh.md](russh.md) |
 | `landlock` 0.4.8 | `chimera-sensor`, `chimera-ship` | In-process Landlock confinement | [landlock.md](landlock.md) |
 | `md-5` 0.11.0 | `chimera-sensor` | The HASSH fingerprint of an SSH client's key exchange offer | [md-5.md](md-5.md) |
 

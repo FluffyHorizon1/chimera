@@ -6,6 +6,12 @@ All notable changes to this project are recorded here. Crate semver and how sche
 
 ### Changed
 
+- Dependencies: `russh` 0.67.1 (from 0.66.2). The SSH decoy still offers the same key exchanges, ciphers, MACs and
+  host key, and the event schema is unchanged. `russh::server::Config` is now built from `Default` because the type
+  is non-exhaustive. The library's 0.67 protections stay in effect: a rekey starts only after authentication (the
+  decoy never authenticates, so a later client `KEXINIT` is answered with `SSH_MSG_UNIMPLEMENTED`), at most 1024
+  channels per connection, and Diffie-Hellman groups 15-18 stay off the default list. The decoy already offered no
+  Diffie-Hellman group. The fuzz lockfile is updated to the same `russh` release.
 - Keyless signing of draft artefacts (#45): the non-required `Draft artefacts` workflow signs its Linux and Windows binaries, SBOMs and checksums with Sigstore (cosign) on pushes to `main` and by hand (not on pull requests), using GitHub OIDC (no signing key or secret). `release.yml` stays unsigned. See `docs/RELEASING.md`.
 - Non-required `Draft artefacts` workflow (#46): Linux and Windows release binaries, a CycloneDX SBOM per binary and target, and `SHA256SUMS` on every push to `main` and by hand, kept as workflow artefacts only (never a release). It runs the same reusable build recipe as `release.yml` (`.github/workflows/build-artefacts.yml`), and `crates/chimera-sensor/tests/workflow_hygiene.rs` checks that it stays read-only and that actions stay pinned by commit SHA. See `docs/RELEASING.md`.
 
