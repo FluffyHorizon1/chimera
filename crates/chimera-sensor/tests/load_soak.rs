@@ -506,6 +506,11 @@ async fn ssh_load_and_soak_limits_hold() {
                 session_timeout_secs: 20,
                 max_sessions: SSH_MAX_SESSIONS,
                 max_sessions_per_source: DECOY_MAX_PER_SOURCE,
+                // This test loads the sessions, not the key exchange start limits.
+                handshake_start_burst: 10_000,
+                handshake_starts_per_minute: 60_000,
+                handshake_start_burst_per_prefix: 10_000,
+                handshake_starts_per_minute_per_prefix: 60_000,
                 ..SshConfig::default()
             },
             "test-tenant".into(),

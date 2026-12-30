@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. Crate semver and how sche
 
 ## Unreleased
 
+### Added
+
+- SSH decoy: a limit on how often one source may start a key exchange, per address and per IPv6 prefix (a /64 by default), with new settings `ssh.handshake_start_burst` (10), `ssh.handshake_starts_per_minute` (15), `ssh.handshake_start_burst_per_prefix` (20), `ssh.handshake_starts_per_minute_per_prefix` (30) and `ssh.handshake_rate_max_tracked` (16384), documented in `docs/CONFIG.md`. A session over the limit ends before its key exchange with the existing `session.end` reason `max_attempts`; event formats are unchanged. The `handshake_rate_max_tracked` ceiling dropped from 1048576 to 131072, and a configuration above 131072 is refused at validation.
+
 ### Changed
 
 - Dependencies: `russh` 0.67.1 (from 0.66.2). The SSH decoy still offers the same key exchanges, ciphers, MACs and

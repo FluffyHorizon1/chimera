@@ -162,9 +162,14 @@ async fn read_server_hello(s: &mut TcpStream) -> Vec<u8> {
     seen
 }
 
+/// Quick refusals, and key exchange start limits out of the way (tests of those set their own).
 fn fast() -> SshConfig {
     SshConfig {
         failure_delay_ms: 0,
+        handshake_start_burst: 10_000,
+        handshake_starts_per_minute: 60_000,
+        handshake_start_burst_per_prefix: 10_000,
+        handshake_starts_per_minute_per_prefix: 60_000,
         ..SshConfig::default()
     }
 }
@@ -1113,6 +1118,39 @@ fn handshake_settings_are_validated() {
     assert_eq!(ssh.handshake_slots_per_source, 2);
     assert_eq!(ssh.handshake_slot_ms, 1000);
     assert_eq!(ssh.handshake_ipv6_prefix, 64);
+    assert_eq!(
+        (
+            ssh.handshake_start_burst,
+            ssh.handshake_starts_per_minute,
+            ssh.handshake_start_burst_per_prefix,
+            ssh.handshake_starts_per_minute_per_prefix,
+            ssh.handshake_rate_max_tracked
+        ),
+        (10, 15, 20, 30, 16_384)
+    );
+    let rate = parse(
+        "handshake_start_burst = 2\nhandshake_starts_per_minute = 6\n\
+         handshake_start_burst_per_prefix = 2\nhandshake_starts_per_minute_per_prefix = 6\n\
+         handshake_rate_max_tracked = 64\n",
+    )
+    .unwrap()
+    .ssh
+    .unwrap();
+    assert_eq!(
+        (
+            rate.handshake_start_burst,
+            rate.handshake_starts_per_minute,
+            rate.handshake_start_burst_per_prefix,
+            rate.handshake_starts_per_minute_per_prefix,
+            rate.handshake_rate_max_tracked
+        ),
+        (2, 6, 2, 6, 64)
+    );
+    let ceiling = parse("handshake_rate_max_tracked = 131072\n")
+        .unwrap()
+        .ssh
+        .unwrap();
+    assert_eq!(ceiling.handshake_rate_max_tracked, 131_072);
     let ok = parse(
         "handshake_slots = 16\nhandshake_slots_per_source = 1\nhandshake_slot_ms = 500\n\
          handshake_ipv6_prefix = 56\n",
@@ -1138,7 +1176,142 @@ fn handshake_settings_are_validated() {
         "handshake_slot_ms = 5001\n",
         "handshake_ipv6_prefix = 31\n",
         "handshake_ipv6_prefix = 129\n",
+        "handshake_start_burst = 0\n",
+        "handshake_start_burst = 10001\n",
+        "handshake_starts_per_minute = 0\n",
+        "handshake_starts_per_minute = 60001\n",
+        "handshake_start_burst = 30\nhandshake_start_burst_per_prefix = 29\n",
+        "handshake_start_burst_per_prefix = 10001\n",
+        "handshake_starts_per_minute = 40\nhandshake_starts_per_minute_per_prefix = 39\n",
+        "handshake_starts_per_minute_per_prefix = 60001\n",
+        "handshake_rate_max_tracked = 63\n",
+        "handshake_rate_max_tracked = 131073\n",
     ] {
         assert!(parse(bad).is_err(), "{bad}");
     }
+}
+
+/// Whether the decoy closes `s` within `within` (a session ended before its key exchange), rather than keeping it
+/// open after its reply.
+#[cfg(target_os = "linux")]
+async fn closed_within(mut s: TcpStream, within: Duration) -> bool {
+    let mut buf = [0u8; 4096];
+    let read_to_end = async {
+        loop {
+            match s.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    };
+    timeout(within, read_to_end).await.is_ok()
+}
+
+/// A decoy whose sources may start `burst` key exchanges back to back, then `per_minute` a minute.
+#[cfg(target_os = "linux")]
+async fn start_rate_limited(burst: u32, per_minute: u32) -> Harness {
+    start_wide_with(SshConfig {
+        failure_delay_ms: 0,
+        handshake_start_burst: burst,
+        handshake_starts_per_minute: per_minute,
+        handshake_start_burst_per_prefix: burst,
+        handshake_starts_per_minute_per_prefix: per_minute,
+        ..SshConfig::default()
+    })
+    .await
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn bursts_of_key_exchanges_from_two_addresses_are_cut_while_others_log_in() {
+    // Six back to back per address, then one a minute: the test never sees a refill. The third address makes five
+    // logins in all, inside its own six.
+    let mut h = start_rate_limited(6, 1).await;
+    let addr = h.addr;
+    // Two addresses each start 12 key exchanges at once, while four complete logins come from a third address.
+    let floods: Vec<_> = [[127, 0, 10, 1], [127, 0, 10, 2]]
+        .into_iter()
+        .flat_map(|src| {
+            (0..12).map(move |_| {
+                tokio::spawn(async move {
+                    let s = stall_after_kex_message(addr, src).await;
+                    closed_within(s, Duration::from_millis(1500)).await
+                })
+            })
+        })
+        .collect();
+    let logins: Vec<_> = (0..4)
+        .map(|_| tokio::spawn(async move { legitimate_attempt(addr).await }))
+        .collect();
+    for l in logins {
+        let took = l.await.unwrap();
+        assert!(took < Duration::from_secs(4), "waited {took:?}");
+    }
+    let mut cut = 0;
+    for f in floods {
+        if f.await.unwrap() {
+            cut += 1;
+        }
+    }
+    // All but the six allowed per address.
+    assert_eq!(cut, 2 * (12 - 6));
+    // The legitimate address still has budget left afterwards.
+    legitimate_attempt(addr).await;
+    let mut events = Vec::new();
+    while let Ok(Some(e)) = timeout(Duration::from_millis(500), h.events.recv()).await {
+        events.push(e);
+    }
+    events.extend(h.stop().await);
+    validate(&events);
+    let refused = events
+        .iter()
+        .filter_map(|e| match &e.body {
+            EventBody::SessionEnd(end) => Some(end),
+            _ => None,
+        })
+        .filter(|end| end.reason == EndReason::MaxAttempts && end.auth_attempts == 0)
+        .count();
+    assert_eq!(refused, 2 * (12 - 6));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_address_over_its_key_exchange_rate_recovers_once_its_bucket_refills() {
+    // One back to back, then one a second.
+    let h = start_rate_limited(1, 60).await;
+    let src = [127, 0, 11, 1];
+    let first = stall_after_kex_message(h.addr, src).await;
+    let second = stall_after_kex_message(h.addr, src).await;
+    assert!(
+        closed_within(second, Duration::from_millis(700)).await,
+        "second key exchange not cut"
+    );
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let third = stall_after_kex_message(h.addr, src).await;
+    assert!(
+        !closed_within(third, Duration::from_millis(700)).await,
+        "refilled key exchange cut"
+    );
+    drop(first);
+    h.stop().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_default_key_exchange_rate_lets_a_short_burst_through() {
+    let h = start_wide_with(SshConfig {
+        failure_delay_ms: 0,
+        ..SshConfig::default()
+    })
+    .await;
+    // As many complete logins in a row from one address as the default burst.
+    for _ in 0..chimera_sensor::handshake_rate::DEFAULT_START_BURST {
+        legitimate_attempt(h.addr).await;
+    }
+    // The next key exchange from that address is cut; another address is unaffected.
+    let s = stall_after_kex_message(h.addr, [127, 0, 0, 1]).await;
+    assert!(closed_within(s, Duration::from_millis(1500)).await);
+    let other = stall_after_kex_message(h.addr, [127, 0, 12, 1]).await;
+    assert!(!closed_within(other, Duration::from_millis(700)).await);
+    h.stop().await;
 }
