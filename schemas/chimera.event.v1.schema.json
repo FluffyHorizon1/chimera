@@ -136,6 +136,11 @@
           "const": "max_requests",
           "description": "The per-connection request limit was reached (HTTP keep-alive).",
           "type": "string"
+        },
+        {
+          "const": "rate_limited",
+          "description": "The per-source or per-prefix SSH key-exchange start rate was reached (#273, SecureSeaHorseSIEM#55).\nDistinct from `max_attempts` (the per-session authentication attempt cap) and from `session.rejected`'s\n`rate_limit` (a connection opened too fast to be accepted).",
+          "type": "string"
         }
       ]
     },

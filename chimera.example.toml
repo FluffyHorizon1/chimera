@@ -163,7 +163,8 @@ failure_delay_ms = 500
 # handshake_slot_ms = 1000
 # handshake_ipv6_prefix = 64
 # How often a source may start a key exchange: back to back, then per minute, per address and per IPv6 prefix
-# (handshake_ipv6_prefix bits); sources tracked per table. Over the limit, a session ends before its key exchange.
+# (handshake_ipv6_prefix bits); sources tracked per table. Over the limit, a session ends before its key exchange
+# with session.end reason rate_limited.
 # handshake_start_burst = 10
 # handshake_starts_per_minute = 15
 # handshake_start_burst_per_prefix = 20
