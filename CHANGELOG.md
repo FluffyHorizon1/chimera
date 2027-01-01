@@ -21,10 +21,10 @@ All notable changes to this project are recorded here. Crate semver and how sche
 - Non-required `Draft artefacts` workflow (#46): Linux and Windows release binaries, a CycloneDX SBOM per binary and target, and `SHA256SUMS` on every push to `main` and by hand, kept as workflow artefacts only (never a release). It runs the same reusable build recipe as `release.yml` (`.github/workflows/build-artefacts.yml`), and `crates/chimera-sensor/tests/workflow_hygiene.rs` checks that it stays read-only and that actions stay pinned by commit SHA. See `docs/RELEASING.md`.
 - SSH decoy: a key exchange slot is now given back as soon as the decoy has written its key exchange reply, instead of being held until the key exchange is over or `ssh.handshake_slot_ms` passes (which stays the upper bound, and the session still ends the hold). The session itself goes on under its existing limits. A packet after the key exchange offer that declares more than 16 KiB (larger than any key exchange message the decoy accepts) now ends the session at once as a protocol error, without taking a slot. The same applies to an offer that announces a guessed key exchange packet (`first_kex_packet_follows`) or cannot be read, and to any packet after the offer other than the key exchange message (`SSH_MSG_KEX_ECDH_INIT`). If a slot reaches `ssh.handshake_slot_ms` with no reply written, the session ends on its next read. Other limits, settings, defaults and events are unchanged (`docs/CONFIG.md`).
 
-## 0.2.1 — pre-release (not yet tagged)
+## 0.2.1 — 2026-12-22 (pre-release)
 
-The workspace crate version is `0.2.1`. The tag and the release are created separately, and only on the owner's
-explicit go. Nothing is published to crates.io or other registries.
+GitHub pre-release, tagged `v0.2.1` on the owner's go. Release assets carry build provenance attestations (see
+`docs/RELEASING.md`). Nothing is published to crates.io or other registries. The workspace crate version is `0.2.1`.
 
 ### Upgrade note
 
